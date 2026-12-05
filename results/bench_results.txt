@@ -1,0 +1,16 @@
+level=9  sweep step=30deg  (sizes include the 24 byte header)
+
+file              bytes    zlib   sweep       dir  predict   axis     shape  shipped    gain
+--------------------------------------------------------------------------------------------
+text.bin         161752   43920   43944      0/90    43944      z   32x5055    43944     -24  roundtrip=ok 8.9s
+              sweeps beating original order: 0/62  worst sweep +60901  shapes tested: 12
+table.csv        157372   42894   42918      0/90    42918      z   32x4918    42918     -24  roundtrip=ok 8.9s
+              sweeps beating original order: 0/62  worst sweep +46390  shapes tested: 12
+raster.bin       262144  180503  180527      0/90   125692    avg   512x512   125692   54811  roundtrip=ok 14.1s
+              sweeps beating original order: 0/62  worst sweep +58053  shapes tested: 11
+volume3d.bin     262144   74217   63327     180/0    10654      x  1024x256    10654   63563  roundtrip=ok 15.7s
+              sweeps beating original order: 16/62  worst sweep +170913  shapes tested: 11
+noise.bin        200000  200071  200095     0/-90   200095      x     59x59   200095     -24  roundtrip=ok 10.4s
+              sweeps beating original order: 0/62  worst sweep +24  shapes tested: 12
+--------------------------------------------------------------------------------------------
+TOTAL           1043412  541605                                              423303  118302

@@ -1,0 +1,15 @@
+level=9  predictor chosen by deflate proxy (top 1) + raw bytes; (N, candidates, literal model) chosen per file from ((3, 2, 0, 3), (8, 4, 0, 3), (3, 2, 1, 3), (3, 2, 1, 6))
+literal model 0 = residual magnitude model, 1 = order-N byte context model
+sizes are containers including the 24 byte header; the plain-deflate fallback applies to the ROLZ pipeline too
+
+file              bytes    zlib    lzma pred+deflate     rolz  N/K/L/M  axis     shape  vs defl  vs lzma
+--------------------------------------------------------------------------------------------------------
+text.bin         161752   43920   39188        43944    43944  3/4/1/3     z   32x5055     0.0%   -12.1%  roundtrip=ok
+table.csv        157372   42894   16980        42918    39949  3/4/1/6     z   32x4918     6.9%  -135.3%  roundtrip=ok
+raster.bin       262144  180503  143748       125692   114511  3/4/0/3   avg   512x512     8.9%    20.3%  roundtrip=ok
+volume3d.bin     262144   74217   26556        10654    10513 8/16/0/3     x  1024x256     1.3%    60.4%  roundtrip=ok
+noise.bin        200000  200071  200072       200095   200095  3/4/1/3     x     16x16     0.0%    -0.0%  roundtrip=ok
+--------------------------------------------------------------------------------------------------------
+TOTAL           1043412  541605  426544       423303   409012                              3.4%     4.1%
+
+total bench time 112.1s

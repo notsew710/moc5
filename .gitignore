@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+corpus/
+*.moc5
+*.moc5r
+.DS_Store

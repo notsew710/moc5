@@ -1,0 +1,16 @@
+level=9  predictor chosen by deflate proxy (top 1) + raw bytes; rc context length chosen per file from (0, 4, 8)
+sizes are containers including the 24 byte header; the plain-deflate fallback is applied to both pipelines
+
+file              bytes    zlib    lzma pred+deflate  rc N=0  rc auto  N  axis     shape  vs defl  vs zlib
+----------------------------------------------------------------------------------------------------------
+text.bin         161752   43920   39188        43944   43944    43944  4     z   32x5055     0.0%    -0.1%  roundtrip=ok
+table.csv        157372   42894   16980        42918   42918    42918  4     z   32x4918     0.0%    -0.1%  roundtrip=ok
+raster.bin       262144  180503  143748       125692  113898   113898  0   avg   512x512     9.4%    36.9%  roundtrip=ok
+volume3d.bin     262144   74217   26556        10654   74241    23167  8     x  1024x256  -117.4%    68.8%  roundtrip=ok
+noise.bin        200000  200071  200072       200095  200095   200095  0   raw     59x59     0.0%    -0.0%  roundtrip=ok
+----------------------------------------------------------------------------------------------------------
+TOTAL           1043412  541605  426544       423303  475096   424022                       -0.2%    21.7%
+
+reference: lzma (xz container) total 426544 bytes; rc+predict total 424022 bytes (+0.6% vs lzma)
+
+total bench time 51.6s

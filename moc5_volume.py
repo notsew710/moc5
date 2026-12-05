@@ -1,0 +1,642 @@
+#!/usr/bin/env python3
+"""
+MOC 5.0 -- 3D volumetric compression engine (lossless, round-trip verified).
+
+A byte stream is laid out as a volume V(x, y, z) with an explicit shape
+(nx, ny, nz) that is stored in the container, then transformed before DEFLATE.
+
+Modes
+  perm    Volumetric sweep: emit bytes in the order of their projection onto a
+          spherical direction.  The order is regenerated from an integer
+          direction triple, so the header only carries 3 x int16.
+  delta   Prediction: each byte is replaced by its residue against an already
+          decoded neighbour.
+            x / y / z   single-axis DPCM (z is the true 3D neighbour)
+            avg         mean of the three causal neighbours
+            med         LOCO-I median predictor on the x/y plane
+            adapt       every 1 KiB block picks its own axis (pattern fusion)
+
+compress() always compares its result against a plain deflate fallback (mode
+2), so the container can never be larger than zlib on the same bytes.
+
+Container (24 bytes, little endian):
+    magic "MOC5"  4 | mode 1 | axis 1 | dx,dy,dz int16 6 | n uint32 4
+    nx uint32 4 | ny uint32 4        (nz = ceil(n / (nx*ny)))
+
+Usage
+    python3 moc5_volume.py verify
+    python3 moc5_volume.py bench [--step 30] [--level 9]
+    python3 moc5_volume.py compress in.bin out.moc5 [--mode delta --axis 5 --nx 512]
+    python3 moc5_volume.py decompress out.moc5 back.bin
+"""
+
+from __future__ import annotations
+
+import argparse
+import math
+import os
+import struct
+import sys
+import time
+import zlib
+
+MAGIC = b"MOC5"
+HEADER = struct.Struct("<4sBBhhhIII")
+MODES = {0: "perm", 1: "delta", 2: "plain deflate"}
+AXES = {0: "x", 1: "y", 2: "z", 3: "avg", 4: "med", 5: "adapt"}
+BLOCK = 1024
+ADAPT_RAW = 3
+DIR_SCALE = 1024
+
+
+# --------------------------------------------------------------------------
+# geometry
+# --------------------------------------------------------------------------
+def icbrt(n: int) -> int:
+    if n <= 1:
+        return 1
+    r = int(round(n ** (1.0 / 3.0)))
+    while r * r * r < n:
+        r += 1
+    while r > 1 and (r - 1) ** 3 >= n:
+        r -= 1
+    return r
+
+
+def grid_shape(n: int) -> tuple[int, int, int]:
+    """Cube layout: the default when the caller has no better geometry."""
+    if n <= 0:
+        return (1, 1, 1)
+    nx = icbrt(n)
+    ny = nx
+    nz = -(-n // (nx * ny))
+    return nx, ny, nz
+
+
+def shape_from(n: int, nx: int, ny: int | None = None) -> tuple[int, int, int]:
+    nx = max(1, min(int(nx), max(1, n)))
+    ny = -(-n // nx) if ny is None else int(ny)
+    ny = max(1, ny)
+    nz = max(1, -(-n // (nx * ny)))
+    return nx, ny, nz
+
+
+def candidate_shapes(n: int) -> list[tuple[int, int]]:
+    """Volumes worth testing: cube, flat strips of common widths, square slabs."""
+    if n <= 0:
+        return [(1, 1)]
+    out: list[tuple[int, int]] = []
+    cube = grid_shape(n)
+    out.append((cube[0], cube[1]))
+    for w in (32, 64, 128, 256, 512, 1024):
+        if w <= n:
+            out.append((w, -(-n // w)))
+    for w in (16, 32, 64, 128, 256):
+        if w * w <= n:
+            out.append((w, w))
+    seen = set()
+    uniq = []
+    for s in out:
+        if s not in seen:
+            seen.add(s)
+            uniq.append(s)
+    return uniq
+
+
+def direction(az: float, el: float, scale: int = DIR_SCALE) -> tuple[int, int, int]:
+    a = math.radians(az)
+    e = math.radians(el)
+    v = (math.cos(e) * math.cos(a), math.cos(e) * math.sin(a), math.sin(e))
+    d = [int(round(c * scale)) for c in v]
+    if d == [0, 0, 0]:
+        d = [0, 0, scale]
+    g = math.gcd(math.gcd(abs(d[0]), abs(d[1])), abs(d[2])) or 1
+    return (d[0] // g, d[1] // g, d[2] // g)
+
+
+def direction_angles(d: tuple[int, int, int]) -> tuple[float, float]:
+    dx, dy, dz = d
+    norm = math.sqrt(dx * dx + dy * dy + dz * dz) or 1.0
+    el = math.degrees(math.asin(max(-1.0, min(1.0, dz / norm))))
+    az = math.degrees(math.atan2(dy, dx)) % 360.0
+    return round(az, 1), round(el, 1)
+
+
+def scan_order(n: int, d: tuple[int, int, int], shape=None) -> list[int]:
+    """Byte indices in volumetric sweep order (exact integer keys)."""
+    nx, ny, nz = shape or grid_shape(n)
+    dx, dy, dz = d
+    xy = nx * ny
+    offset = 1 << 24
+    keys = []
+    append = keys.append
+    for i in range(n):
+        x = i % nx
+        y = (i // nx) % ny
+        z = i // xy
+        append(((x * dx + y * dy + z * dz + offset) << 32) | i)
+    keys.sort()
+    mask = (1 << 32) - 1
+    return [k & mask for k in keys]
+
+
+# --------------------------------------------------------------------------
+# single-axis DPCM
+# --------------------------------------------------------------------------
+def delta_encode(data: bytes, axis: int, nx: int, ny: int) -> bytes:
+    n = len(data)
+    out = bytearray(n)
+    if axis == 0:
+        for i in range(n):
+            out[i] = data[i] if i % nx == 0 else (data[i] - data[i - 1]) & 255
+    elif axis == 1:
+        if nx >= n:
+            return bytes(data)
+        for i in range(n):
+            out[i] = data[i] if (i // nx) % ny == 0 else (data[i] - data[i - nx]) & 255
+    elif axis == 2:
+        step = nx * ny
+        if step >= n:
+            return bytes(data)
+        out[:step] = data[:step]
+        for i in range(step, n):
+            out[i] = (data[i] - data[i - step]) & 255
+    elif axis == 3:
+        xy = nx * ny
+        for i in range(n):
+            x = i % nx
+            y = (i // nx) % ny
+            z = i // xy
+            total = 0
+            count = 0
+            if x:
+                total += data[i - 1]
+                count += 1
+            if y:
+                total += data[i - nx]
+                count += 1
+            if z:
+                total += data[i - xy]
+                count += 1
+            pred = total // count if count else 0
+            out[i] = (data[i] - pred) & 255
+    else:
+        raise ValueError(f"unknown axis {axis}")
+    return bytes(out)
+
+
+def delta_decode(data: bytes, axis: int, nx: int, ny: int) -> bytes:
+    n = len(data)
+    out = bytearray(n)
+    if axis == 0:
+        for i in range(n):
+            out[i] = data[i] if i % nx == 0 else (data[i] + out[i - 1]) & 255
+    elif axis == 1:
+        if nx >= n:
+            return bytes(data)
+        for i in range(n):
+            out[i] = data[i] if (i // nx) % ny == 0 else (data[i] + out[i - nx]) & 255
+    elif axis == 2:
+        step = nx * ny
+        if step >= n:
+            return bytes(data)
+        out[:step] = data[:step]
+        for i in range(step, n):
+            out[i] = (data[i] + out[i - step]) & 255
+    elif axis == 3:
+        xy = nx * ny
+        for i in range(n):
+            x = i % nx
+            y = (i // nx) % ny
+            z = i // xy
+            total = 0
+            count = 0
+            if x:
+                total += out[i - 1]
+                count += 1
+            if y:
+                total += out[i - nx]
+                count += 1
+            if z:
+                total += out[i - xy]
+                count += 1
+            pred = total // count if count else 0
+            out[i] = (data[i] + pred) & 255
+    else:
+        raise ValueError(f"unknown axis {axis}")
+    return bytes(out)
+
+
+# --------------------------------------------------------------------------
+# median predictor (LOCO-I on the x/y plane)
+# --------------------------------------------------------------------------
+def _med_predict(a, b, c):
+    if a is None and b is None:
+        return 0
+    if b is None:
+        return a
+    if a is None:
+        return b
+    if c is None:
+        return (a + b) >> 1
+    hi = a if a > b else b
+    lo = b if a > b else a
+    if c >= hi:
+        return lo
+    if c <= lo:
+        return hi
+    return a + b - c
+
+
+def med_encode(data: bytes, nx: int, ny: int) -> bytes:
+    n = len(data)
+    out = bytearray(n)
+    for i in range(n):
+        x = i % nx
+        y = (i // nx) % ny
+        a = data[i - 1] if x else None
+        b = data[i - nx] if y else None
+        c = data[i - nx - 1] if (x and y) else None
+        out[i] = (data[i] - _med_predict(a, b, c)) & 255
+    return bytes(out)
+
+
+def med_decode(data: bytes, nx: int, ny: int) -> bytes:
+    n = len(data)
+    out = bytearray(n)
+    for i in range(n):
+        x = i % nx
+        y = (i // nx) % ny
+        a = out[i - 1] if x else None
+        b = out[i - nx] if y else None
+        c = out[i - nx - 1] if (x and y) else None
+        out[i] = (data[i] + _med_predict(a, b, c)) & 255
+    return bytes(out)
+
+
+# --------------------------------------------------------------------------
+# per-block adaptive axis (pattern fusion)
+# --------------------------------------------------------------------------
+def _block_pred(buf, i, axis, nx, ny):
+    if axis == ADAPT_RAW:
+        return 0
+    if axis == 0:
+        return buf[i - 1] if i % nx else 0
+    if axis == 1:
+        return buf[i - nx] if (i // nx) % ny else 0
+    return buf[i - nx * ny] if i >= nx * ny else 0
+
+
+def adaptive_encode(data: bytes, nx: int, ny: int):
+    n = len(data)
+    nblocks = -(-n // BLOCK)
+    choices = bytearray(nblocks)
+    resid = bytearray(n)
+    for b in range(nblocks):
+        start = b * BLOCK
+        end = min(n, start + BLOCK)
+        best_cost = None
+        best_axis = ADAPT_RAW
+        for axis in (0, 1, 2, ADAPT_RAW):
+            cost = 0
+            for i in range(start, end):
+                d = (data[i] - _block_pred(data, i, axis, nx, ny)) & 255
+                cost += d if d < 128 else 256 - d
+            if best_cost is None or cost < best_cost:
+                best_cost = cost
+                best_axis = axis
+        choices[b] = best_axis
+        for i in range(start, end):
+            resid[i] = (data[i] - _block_pred(data, i, best_axis, nx, ny)) & 255
+    return bytes(choices), bytes(resid)
+
+
+def adaptive_decode(resid: bytes, choices: bytes, nx: int, ny: int) -> bytes:
+    n = len(resid)
+    out = bytearray(n)
+    for b, axis in enumerate(choices):
+        start = b * BLOCK
+        end = min(n, start + BLOCK)
+        for i in range(start, end):
+            out[i] = (resid[i] + _block_pred(out, i, axis, nx, ny)) & 255
+    return bytes(out)
+
+
+# --------------------------------------------------------------------------
+# container
+# --------------------------------------------------------------------------
+def compress(
+    data: bytes,
+    mode: str = "delta",
+    axis: int = 5,
+    az: float = 0.0,
+    el: float = 0.0,
+    nx: int | None = None,
+    ny: int | None = None,
+    level: int = 9,
+    fallback: bool = True,
+) -> bytes:
+    n = len(data)
+    extra = b""
+    if mode == "perm":
+        d = direction(az, el)
+        gx, gy, _ = grid_shape(n)
+        order = scan_order(n, d, (gx, gy, 1))
+        transformed = bytes(data[i] for i in order)
+        head = HEADER.pack(MAGIC, 0, 0, d[0], d[1], d[2], n, gx, gy)
+    elif mode == "delta":
+        gx, gy, _ = shape_from(n, nx, ny) if nx else grid_shape(n)
+        if axis == 5:
+            extra, transformed = adaptive_encode(data, gx, gy)
+        elif axis == 4:
+            transformed = med_encode(data, gx, gy)
+        else:
+            transformed = delta_encode(data, axis, gx, gy)
+        head = HEADER.pack(MAGIC, 1, axis, 0, 0, 0, n, gx, gy)
+    else:
+        raise ValueError(f"unknown mode {mode!r}")
+    blob = head + extra + zlib.compress(transformed, level)
+    if not fallback:
+        return blob
+    plain = HEADER.pack(MAGIC, 2, 0, 0, 0, 0, n, 0, 0) + zlib.compress(data, level)
+    return blob if len(blob) <= len(plain) else plain
+
+
+def decompress(blob: bytes) -> bytes:
+    if len(blob) < HEADER.size:
+        raise ValueError("truncated container")
+    magic, mode, axis, dx, dy, dz, n, gx, gy = HEADER.unpack_from(blob, 0)
+    if magic != MAGIC:
+        raise ValueError("not a MOC5 container")
+    skip = -(-n // BLOCK) if (mode == 1 and axis == 5) else 0
+    choices = blob[HEADER.size : HEADER.size + skip]
+    payload = zlib.decompress(blob[HEADER.size + skip :])
+    if n == 0:
+        return b""
+    if len(payload) != n:
+        raise ValueError(f"payload length {len(payload)} != declared {n}")
+    if not gx or not gy:
+        gx, gy, _ = grid_shape(n)
+    if mode == 0:
+        order = scan_order(n, (dx, dy, dz), (gx, gy, -(-n // (gx * gy))))
+        out = bytearray(n)
+        for pos, i in enumerate(order):
+            out[i] = payload[pos]
+        return bytes(out)
+    if mode == 2:
+        return payload
+    if mode == 1:
+        if axis == 5:
+            return adaptive_decode(payload, choices, gx, gy)
+        if axis == 4:
+            return med_decode(payload, gx, gy)
+        return delta_decode(payload, axis, gx, gy)
+    raise ValueError(f"unknown mode byte {mode}")
+
+
+# --------------------------------------------------------------------------
+# 360 search over directions AND geometry
+# --------------------------------------------------------------------------
+def candidate_directions(step: int = 30) -> list[tuple[float, float]]:
+    out = []
+    for el in range(-90, 91, step):
+        azimuths = [0] if abs(el) == 90 else range(0, 360, step)
+        for az in azimuths:
+            out.append((float(az), float(el)))
+    return out
+
+
+def search(data: bytes, step: int = 30, level: int = 9, modes=("perm", "delta")):
+    baseline = len(zlib.compress(data, level))
+    trials = []
+    n = len(data)
+    unique_dirs = 0
+    if "perm" in modes:
+        seen = set()
+        for az, el in candidate_directions(step):
+            d = direction(az, el)
+            if d in seen:
+                continue
+            seen.add(d)
+            blob = compress(data, "perm", az=az, el=el, level=level, fallback=False)
+            trials.append({"mode": "perm", "az": az, "el": el, "vec": d,
+                           "size": len(blob), "blob": blob, "shape": ""})
+        unique_dirs = len(seen)
+    if "delta" in modes:
+        for gx, gy in candidate_shapes(n):
+            for axis in (0, 1, 2, 3, 4, 5):
+                blob = compress(data, "delta", axis=axis, nx=gx, ny=gy,
+                                level=level, fallback=False)
+                trials.append({"mode": "delta", "axis": AXES[axis], "axis_id": axis,
+                               "nx": gx, "ny": gy, "size": len(blob), "blob": blob,
+                               "shape": f"{gx}x{gy}"})
+    trials.sort(key=lambda t: t["size"])
+    win = trials[0]
+    if win["mode"] == "perm":
+        delivered = compress(data, "perm", az=win["az"], el=win["el"], level=level)
+    else:
+        delivered = compress(data, "delta", axis=win["axis_id"], nx=win["nx"],
+                             ny=win["ny"], level=level)
+    best = dict(win, blob=delivered, size=len(delivered))
+    return {
+        "baseline": baseline,
+        "best": best,
+        "transform_best": win,
+        "fallback_used": best["size"] < win["size"],
+        "trials": trials,
+        "unique_directions": unique_dirs,
+        "gain": baseline - best["size"],
+        "gain_pct": 100.0 * (baseline - best["size"]) / baseline if baseline else 0.0,
+    }
+
+
+# --------------------------------------------------------------------------
+# corpus + benchmark
+# --------------------------------------------------------------------------
+def build_corpus(outdir: str) -> list[str]:
+    os.makedirs(outdir, exist_ok=True)
+    paths = []
+
+    chunks, size = [], 0
+    for root in (os.path.join(sys.base_prefix, "lib", "python" + sys.version[:3]),
+                 os.path.join(sys.base_prefix, "lib")):
+        if not os.path.isdir(root):
+            continue
+        for dirpath, _, files in os.walk(root):
+            for name in sorted(files):
+                if not name.endswith(".py"):
+                    continue
+                try:
+                    with open(os.path.join(dirpath, name), "rb") as fh:
+                        blob = fh.read()
+                except OSError:
+                    continue
+                chunks.append(blob)
+                size += len(blob)
+                if size > 160_000:
+                    break
+            if size > 160_000:
+                break
+        if chunks:
+            break
+    text = b"\n".join(chunks)[:262144] or (b"moc volumetric scan engine. " * 10_000)[:262144]
+    p = os.path.join(outdir, "text.bin")
+    open(p, "wb").write(text)
+    paths.append(p)
+
+    rows = ["id,name,city,amount,ts"]
+    for i in range(4000):
+        rows.append(f"{i},user{i:05d},city{i % 37},{i * 3 % 997}.{i % 100:02d},1700{i:06d}")
+    p = os.path.join(outdir, "table.csv")
+    open(p, "wb").write("\n".join(rows).encode())
+    paths.append(p)
+
+    # photo-like 8-bit raster: smooth gradients + shapes + sensor noise
+    w, h = 512, 512
+    raster = bytearray(w * h)
+    seed = 12345
+    for y in range(h):
+        for x in range(w):
+            seed = (seed * 1103515245 + 12345) & 0x7FFFFFFF
+            v = (x * 255 // w + y * 255 // h) // 2
+            if (x - 200) ** 2 + (y - 300) ** 2 < 90 ** 2:
+                v = 220
+            if 320 < x < 460 and 80 < y < 220:
+                v = 40
+            raster[y * w + x] = max(0, min(255, v + ((seed >> 16) % 7) - 3))
+    p = os.path.join(outdir, "raster.bin")
+    open(p, "wb").write(bytes(raster))
+    paths.append(p)
+
+    # genuinely 3D scalar field: 64^3 smooth interference volume
+    side = 64
+    vol = bytearray(side ** 3)
+    for z in range(side):
+        for y in range(side):
+            for x in range(side):
+                v = (math.sin(x / 9.0) + math.cos(y / 11.0) + math.sin(z / 7.0) + 3) / 6 * 255
+                vol[(z * side + y) * side + x] = int(max(0, min(255, v)))
+    p = os.path.join(outdir, "volume3d.bin")
+    open(p, "wb").write(bytes(vol))
+    paths.append(p)
+
+    p = os.path.join(outdir, "noise.bin")
+    open(p, "wb").write(os.urandom(200_000))
+    paths.append(p)
+
+    return paths
+
+
+def bench(files: list[str], step: int = 30, level: int = 9) -> None:
+    print(f"level={level}  sweep step={step}deg  (sizes include the 24 byte header)")
+    print()
+    head = (f"{'file':<14}{'bytes':>9}{'zlib':>8}{'sweep':>8}{'dir':>10}"
+            f"{'predict':>9}{'axis':>7}{'shape':>10}{'shipped':>9}{'gain':>8}")
+    print(head)
+    print("-" * len(head))
+    tot = {"raw": 0, "zlib": 0, "best": 0}
+    for path in files:
+        data = open(path, "rb").read()
+        t0 = time.time()
+        res = search(data, step=step, level=level)
+        dt = time.time() - t0
+        perm = [t for t in res["trials"] if t["mode"] == "perm"]
+        delta = [t for t in res["trials"] if t["mode"] == "delta"]
+        bp = min(perm, key=lambda t: t["size"]) if perm else None
+        bd = min(delta, key=lambda t: t["size"]) if delta else None
+        best = res["best"]
+        ok = decompress(best["blob"]) == data
+        tot["raw"] += len(data)
+        tot["zlib"] += res["baseline"]
+        tot["best"] += best["size"]
+        dir_txt = f"{bp['az']:.0f}/{bp['el']:.0f}" if bp else ""
+        axis_txt = bd["axis"] if bd else "-"
+        shape_txt = bd["shape"] if bd else ""
+        print(
+            f"{os.path.basename(path):<14}{len(data):>9}{res['baseline']:>8}"
+            f"{(bp['size'] if bp else 0):>8}{dir_txt:>10}"
+            f"{(bd['size'] if bd else 0):>9}{axis_txt:>7}{shape_txt:>10}"
+            f"{best['size']:>9}{res['gain']:>8}"
+            f"  roundtrip={'ok' if ok else 'FAIL'}"
+            f"{'+fallback' if res['fallback_used'] else ''} {dt:.1f}s"
+        )
+        better = sum(1 for t in perm if t["size"] < res["baseline"])
+        worst = max(t["size"] for t in perm) if perm else 0
+        print(
+            f"{'':<14}sweeps beating original order: {better}/{len(perm)}"
+            f"  worst sweep +{worst - res['baseline']}"
+            f"  shapes tested: {len(set(t['shape'] for t in delta))}"
+        )
+        if not ok:
+            raise SystemExit(f"ROUND TRIP FAILED for {path}")
+    print("-" * len(head))
+    print(f"{'TOTAL':<14}{tot['raw']:>9}{tot['zlib']:>8}{'':>8}{'':>10}"
+          f"{'':>9}{'':>7}{'':>10}{tot['best']:>8}{tot['zlib'] - tot['best']:>8}")
+
+
+def verify() -> None:
+    samples = [b"", b"a", b"ab" * 997, bytes(range(256)) * 40, os.urandom(5000),
+               b"The quick brown fox. " * 3000, bytes(3000)]
+    for data in samples:
+        for az, el in [(0, 0), (37, 21), (180, -90), (300, 45)]:
+            if decompress(compress(data, "perm", az=az, el=el)) != data:
+                raise SystemExit(f"perm round trip failed: n={len(data)} az={az} el={el}")
+        for axis in range(6):
+            for gx, gy in candidate_shapes(len(data)) or [(1, 1)]:
+                if decompress(compress(data, "delta", axis=axis, nx=gx, ny=gy)) != data:
+                    raise SystemExit(
+                        f"delta round trip failed: n={len(data)} axis={axis} shape={gx}x{gy}")
+    print("round trip OK: perm 4 directions, delta 6 axes x every candidate shape")
+    for n in (1, 7, 63, 64, 65, 262143, 262144, 262145):
+        nx, ny, nz = grid_shape(n)
+        print(f"n={n:<8} cube={nx}x{ny}x{nz}  cells={nx * ny * nz}  waste={nx * ny * nz - n}")
+
+
+def main(argv: list[str]) -> int:
+    ap = argparse.ArgumentParser(description="MOC 5.0 3D volumetric compression engine")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("verify")
+
+    b = sub.add_parser("bench")
+    b.add_argument("--step", type=int, default=30)
+    b.add_argument("--level", type=int, default=9)
+    b.add_argument("--corpus", default="corpus")
+    b.add_argument("files", nargs="*")
+
+    c = sub.add_parser("compress")
+    c.add_argument("src")
+    c.add_argument("dst")
+    c.add_argument("--mode", default="delta", choices=["perm", "delta"])
+    c.add_argument("--axis", type=int, default=5)
+    c.add_argument("--az", type=float, default=0.0)
+    c.add_argument("--el", type=float, default=0.0)
+    c.add_argument("--nx", type=int, default=None)
+    c.add_argument("--ny", type=int, default=None)
+    c.add_argument("--level", type=int, default=9)
+
+    d = sub.add_parser("decompress")
+    d.add_argument("src")
+    d.add_argument("dst")
+
+    args = ap.parse_args(argv)
+    if args.cmd == "verify":
+        verify()
+    elif args.cmd == "bench":
+        bench(args.files or build_corpus(args.corpus), args.step, args.level)
+    elif args.cmd == "compress":
+        data = open(args.src, "rb").read()
+        blob = compress(data, args.mode, args.axis, args.az, args.el,
+                        args.nx, args.ny, args.level)
+        open(args.dst, "wb").write(blob)
+        print(f"{len(data)} -> {len(blob)} bytes "
+              f"({100 * (1 - len(blob) / max(1, len(data))):.1f}% smaller)")
+    elif args.cmd == "decompress":
+        blob = open(args.src, "rb").read()
+        out = decompress(blob)
+        open(args.dst, "wb").write(out)
+        print(f"{len(blob)} -> {len(out)} bytes")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

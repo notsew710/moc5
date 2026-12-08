@@ -1,0 +1,60 @@
+TRAVERSAL SHAPES AGAINST THE SPHERE
+===================================
+Question: the perm path sweeps the volume along a spherical direction.  Are
+other traversal shapes -- space-filling curves, snakes, radial shells -- better?
+
+Method: every shape is an order of the byte indices.  The measurement is the
+size of zlib.compress(bytes(data[i] for i in order), 9), which is exactly what
+mode 0 ships, plus plain deflate on the file as the identity baseline.  Each
+order was inverted and compared with the input; none failed.  Sizes are exact
+and deterministic; no repeats needed.
+
+runs/shapes_probe.py, corpus files, harnesses in runs/ (gitignored).
+
+SHAPE FAMILIES  (mode 0, deflate -9 on the permuted bytes)
+----------------------------------------------------------
+  file           bytes   identity   morton   tiled8    snake    radial    cyl   col-major  sphere best
+  text.bin      161752     43920   100500   100500    56551    104579  103771    104765       43920  (0,90)
+  table.csv     157372     42894    63802    63802    50874     91468   89732     75154       42894  (0,90)
+  raster.bin    262144    180503   223389   223389   183485    249453  221394    203575      180503  (0,90)
+  volume3d.bin  262144     74217   179153   179153    83687    176401  210966     66513       63303  (180,0)
+
+  sphere best = 62 directions on the cube (30 degree step), best of the sweep.
+  (0,90) on a cube is an axis-aligned order, i.e. the identity permutation --
+  which is why the sphere "wins" those rows by exactly 0.
+
+  No family beats the sphere on any file.  On volume3d the sphere is the only
+  family that wins at all (-10 914 B, -14.7 % against deflate); column-major is
+  second (-7 704).  On the other three files every curve loses, and the best
+  sweep direction simply reproduces the identity order.
+
+GRID SHAPE OF THE SWEEP  (11 shapes x 14 directions, coarse sweep)
+------------------------------------------------------------------
+  volume3d.bin   best 63303 B at 64x64x64   (next: 64x4096x1, also 63303)
+  raster.bin     best 178665 B at 512x512x1 (-1838 B, -1.0 % vs identity)
+                                        (64x64x64 and every strip: 180503)
+
+  The cube is the best grid on volume3d, and the only shape that beats identity
+  on raster is its natural 512x512 image shape, by 1 %.  The engine always
+  sweeps a cube, so that 1 % is not reachable today, and it is 1 % of a mode
+  nothing ships.
+
+WHAT SHIPS, FOR SCALE  (moc5_rc mode 4, default grid)
+-----------------------------------------------------
+  file           shipped   best perm (this probe)   shipped is
+  text.bin         40473   43920                   1.09x smaller
+  table.csv        17087   42894                   2.51x smaller
+  raster.bin      112853   178665                  1.58x smaller
+  volume3d.bin     10513   63303                   6.02x smaller
+
+  Mode 0 is not the codec.  Even the best traversal found here is 1.1x to 6x
+  larger than what MOC5 already ships, so a shape change cannot move the
+  shipped numbers: the sweep would have to beat the predictor + ROLZ path,
+  and deflate on a permutation of the same bytes does not.
+
+VERDICT
+-------
+  No shape change shipped.  The sphere is the best of the families tested, it
+  wins only where the data is genuinely volumetric (volume3d), and the shipped
+  codec does not use it.  Shape is not the lever for size; the predictor and
+  literal model are.

@@ -3470,6 +3470,70 @@ not a streaming coder.
 - The browser run above, with the browser console empty and both fetches 200. The page's 3D preview and
 the validation of `moc5_lab.html` are unchanged by this part.
 
+## Part 37. Shapes other than the sphere, measured
+
+### 1. What the sphere is, and what it is not
+
+The sweep lives in `moc5_volume.py`: `scan_order` lays the bytes on a grid and emits them sorted by
+their projection onto an integer direction, and `candidate_directions` walks a 30° lattice of
+azimuth and elevation — the sphere. Mode 0 (`perm` + deflate) ships that permutation. It is worth
+saying plainly what this part confirmed: **the shipped codec is not mode 0**. `moc5_rc`'s mode 4
+residualises with neighbour predictors and codes with ROLZ + literal models, and it never calls
+`scan_order`.
+
+So "try other shapes" has two possible meanings, and both were measured: the traversal curve, and
+the grid the sweep runs on.
+
+### 2. Other curves, same bytes, same deflate
+
+`runs/shapes_probe.py` tries Morton, tiled Morton (8³ bricks), a serpentine, radial shells, a
+cylindrical order and column-major against the 62-direction sphere and against plain deflate. Every
+order is inverted and compared with the input, so a shape that could not round-trip would be
+reported rather than measured; none failed. Sizes are exact, so one run per cell is enough.
+
+| file | identity (deflate) | best curve | sphere best |
+| :--- | ---: | ---: | ---: |
+| `text.bin` | 43 920 | 56 551 (snake) | 43 920 |
+| `table.csv` | 42 894 | 50 874 (snake) | 42 894 |
+| `raster.bin` | 180 503 | 183 485 (snake) | 180 503 |
+| `volume3d.bin` | 74 217 | 66 513 (column-major) | **63 303** (−14.7 %) |
+
+No family beats the sphere anywhere. On `volume3d` the sphere is the only one that wins at all; on
+the other three files its best direction `(0, 90)` is an axis-aligned order — the identity
+permutation — which is why those rows differ by exactly zero. Morton, tiled Morton, radial and
+cylindrical are worse everywhere, by 2× and more on the text files.
+
+### 3. The grid shape the sweep runs on
+
+The engine always lays the bytes on a cube. `runs/shapegrid_probe.py` tries all eleven
+`candidate_shapes` with a coarse 14-direction sweep: the cube is best on `volume3d.bin` (63 303 B),
+and on `raster.bin` its natural 512×512 image shape is the only thing that beats identity —
+178 665 B against 180 503, 1.0 %. That 1 % is (a) on the only file where the sweep does not tie
+identity, (b) in the mode nothing ships, and (c) unreachable without teaching `perm` a shape
+parameter, since `compress` ignores `nx`/`ny` there. It is not worth a header change.
+
+### 4. Why no shape change shipped
+
+The decisive number is the gap to the codec. On the same four files, mode 4 ships 40 473, 17 087,
+112 853 and 10 513 B — 1.09×, 2.51×, 1.58× and **6.02×** smaller than the best permutation found
+here. A traversal can only help a coder that was going to compress these bytes anyway; deflate on a
+reordering of them is not that coder. The sweep was already judged unproductive in Part 2 except on
+genuinely volumetric data, and this part finds nothing that changes that judgement.
+
+What would be a real shape experiment is a predictor that runs *along* a curve — a Hilbert-ordered
+neighbour, say — inside mode 4, so the ROLZ path sees the curve's locality. That is a new axis type
+and a new decoder path, not a reordering, and it is not attempted here.
+
+### Verification
+
+- `runs/shapes_probe.py` over the four corpus files — the table in section 2; every order inverted
+  exactly (`ok` on every row), and the 512×512 winner re-checked separately (`inverts: True`).
+- `runs/shapegrid_probe.py` over `volume3d.bin` and `raster.bin` — section 3, 11 shapes each.
+- Sizes are `zlib.compress(..., 9)` on exact byte permutations, deterministic, so no repeats; the
+  shipped sizes in section 4 are the ones already recorded in `results/lz_results.txt`.
+- No engine code changed in this part, so `python3 tests.py` was not re-run for it; the working tree
+  is the Part 35/36 tree plus this record. Raw output is `results/shapes_results.txt`.
+
 ## Verification
 
 `python3 tests.py` — 30 tests, OK (13–14 s here). `MOC5_NO_C=1 python3 tests.py` — 30 run, 2 skipped,

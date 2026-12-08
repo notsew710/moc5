@@ -38,6 +38,26 @@ WHAT THE TESTS COVER (tests.py, class StreamTests)
   - a stream with 9 bytes cut from the trailer is rejected
   - one flipped byte inside a record is rejected ("block at N bytes does not decode")
 
+RATIO BY FILE TYPE  (stream = 1 MiB blocks, deflate level 6, no search;
+                     whole-file = the in-memory container, MOC5 search, jobs 2)
+--------------------------------------------------------------------
+  file            bytes   stream   ratio    MB/s   whole-file   ratio  rt
+  picture.png    179773   172242    4.2%   33.0       170050    5.4%  ok
+  bundle.zip      26553    26610   -0.2%   43.8        26569   -0.1%  ok
+  bundle.gz       25423    25488   -0.3%   54.3        25463   -0.2%  ok
+  paper.pdf       33427     4686   86.0%   87.3         3440   89.7%  ok
+  records.json   125490    13027   89.6%  112.1        10194   91.9%  ok
+  noise.bin      200000   200065   -0.0%   47.0       200095   -0.0%  ok
+  text.bin       161752    44251   72.6%   32.1        40473   75.0%  ok
+  table.csv      157372    46414   70.5%   37.7        17087   89.1%  ok
+  raster.bin     262144   180568   31.1%   19.8       112853   56.9%  ok
+  volume3d.bin   262144    74402   71.6%   43.7        10513   96.0%  ok
+
+  A negative ratio means the container is a few bytes larger than the input
+  (framing); those blocks were stored, not compressed.
+  The 1 GiB text run reached 73.1 % against 72.6 % here: with 1 MiB blocks
+  the writer sees longer matches than it does on a 158 KB file.
+
 LIMITS
 ------
   - the lab page still caps an upload at 4 MiB (it reads the file into an ArrayBuffer)

@@ -65,13 +65,14 @@ print(json.dumps(out))
 '''
 
 
-def run(directory: str, files, repeat: int):
+def run(directory: str, files, repeat: int, jobs: int = 1):
     with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False) as fh:
         fh.write(CHILD)
         child = fh.name
     try:
         res = subprocess.run([sys.executable, child, json.dumps(files), str(repeat)],
-                             cwd=directory, capture_output=True, text=True, check=True)
+                             cwd=directory, capture_output=True, text=True, check=True,
+                             env=dict(os.environ, MOC5_JOBS=str(jobs)))
     finally:
         os.unlink(child)
     return json.loads(res.stdout.strip().splitlines()[-1])
@@ -85,9 +86,11 @@ def main(argv):
     ap.add_argument("--json", default=None, help="also write the raw rows here")
     ap.add_argument("--compare", default=None,
                     help="directory of the other build, to print both side by side")
+    ap.add_argument("--jobs", type=int, default=1,
+                    help="worker processes for the search (sets MOC5_JOBS in the child)")
     args = ap.parse_args(argv)
     files = [os.path.abspath(f) for f in (args.files or FILES)]
-    rows = run(args.dir, files, args.repeat)
+    rows = run(args.dir, files, args.repeat, args.jobs)
     for r in rows:
         if not r["roundtrip"]:
             raise SystemExit(f"ROUND TRIP FAILED: {r['file']}")
@@ -106,7 +109,7 @@ def main(argv):
             json.dump(rows, fh, indent=1)
     if not args.compare:
         return 0
-    other = run(args.compare, files, args.repeat)
+    other = run(args.compare, files, args.repeat, args.jobs)
     for r in other:
         if not r["roundtrip"]:
             raise SystemExit(f"ROUND TRIP FAILED in {args.compare}: {r['file']}")

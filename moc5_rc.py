@@ -631,6 +631,9 @@ LZ_SHIFTS = ((1, 5, 4, 17), (2, 4, 4, 17), (1, 4, 5, 17))
 # Part 24 has the measurements; both are size-neutral on the corpus.
 INCOMPRESSIBLE_MIN = 1 << 14   # below this the deflate probe costs more than it saves
 PROBE_BYTES = 1 << 16          # prefix used to predict the extra candidates
+JOBS = max(1, int(os.environ.get("MOC5_JOBS", "1") or 1))   # parallel search workers
+PARALLEL_MIN = 1 << 17         # break-even measured at ~100 KB: below it the hand-off costs more
+PAR_KEY = ("parallel",)        # spend bucket for the wall time of a parallel grid
 PROBE_KEY = "probe"            # spend key for the probe itself (never a combo)
 
 # Local refinement, after the grid has picked a winner.  The grid carries only
@@ -1636,6 +1639,12 @@ def decode_lz(stream: bytes, n: int, nx: int, ny: int,
     return bytes(out)
 
 
+def _enc_task(task):
+    """One candidate encode, for the worker processes of a parallel grid."""
+    resid, gx, gy, od, sb, lm, mm, sh, axis, ctxs = task
+    return encode_lz(resid, gx, gy, od, sb, lm, mm, sh, axis=axis, ctxs=ctxs)
+
+
 def _shifts_for(lit_mode: int, shift_tries) -> tuple:
     """The mixed literal models search the shift sets; older ones take the default."""
     return shift_tries if lit_mode >= 2 else (DEFAULT_SHIFTS,)
@@ -1643,13 +1652,42 @@ def _shifts_for(lit_mode: int, shift_tries) -> tuple:
 
 def _lz_search(resid: bytes, choices: bytes, axis: int, n: int, gx: int, gy: int,
                combos, shift_tries, cache: dict | None = None,
-               spend: dict | None = None, ctxs=None):
+               spend: dict | None = None, ctxs=None, jobs: int | None = None,
+               par_key=None):
     """Smallest (blob, combo, shift) over `combos`.
 
     `cache` memoises encodes by candidate, which is how the default and size
     grids are measured for the price of the larger one: every candidate they
     share is encoded once.
+
+    `jobs` (default: the JOBS global, from MOC5_JOBS) > 1 hands the missing
+    encodes to worker processes.  A grid is a batch of independent encodes that
+    take one bytes object in and return one bytes object, which is the shape
+    process parallelism suits; threads would buy nothing, since the pure-Python
+    coder and the C literal core both hold the GIL.  Only the *encode* moves:
+    the selection loop below still runs in the original order, so a parallel
+    grid returns the same container byte for byte.  Below PARALLEL_MIN the
+    process hand-off costs more than it saves, so short inputs stay sequential.
     """
+    specs = []
+    for od, sb, lm, mm_len in combos:
+        for sh in _shifts_for(lm, shift_tries):
+            key = (od, sb, lm, mm_len, sh)
+            if cache is None or key not in cache:
+                specs.append((key, od, sb, lm, mm_len, sh))
+    want = min(JOBS if jobs is None else jobs, len(specs))
+    fresh: dict = {}
+    if want > 1 and n >= PARALLEL_MIN and len(specs) > 1:
+        from concurrent.futures import ProcessPoolExecutor
+        t0 = time.perf_counter()
+        tasks = [(resid, gx, gy, od, sb, lm, mm, sh, axis, ctxs)
+                 for _k, od, sb, lm, mm, sh in specs]
+        with ProcessPoolExecutor(max_workers=want) as pool:
+            for spec, stream in zip(specs, pool.map(_enc_task, tasks)):
+                fresh[spec[0]] = stream
+        if spend is not None:
+            bucket = PAR_KEY if par_key is None else par_key
+            spend[bucket] = spend.get(bucket, 0.0) + time.perf_counter() - t0
     best = None
     for od, sb, lm, mm_len in combos:
         ctrl = SHIFT_FLAG if lm >= 2 else 0
@@ -1658,14 +1696,17 @@ def _lz_search(resid: bytes, choices: bytes, axis: int, n: int, gx: int, gy: int
             key = (od, sb, lm, mm_len, sh)
             blob = cache.get(key) if cache is not None else None
             if blob is None:
-                t0 = time.perf_counter()
                 prefix = pack_shifts(sh) if lm >= 2 else b""
-                blob = head + choices + prefix + encode_lz(resid, gx, gy, od, sb, lm,
-                                                          mm_len, sh, axis=axis,
-                                                          ctxs=ctxs)
-                if spend is not None:
-                    combo = (od, sb, lm, mm_len)
-                    spend[combo] = spend.get(combo, 0.0) + time.perf_counter() - t0
+                stream = fresh.get(key)
+                if stream is not None:
+                    blob = head + choices + prefix + stream
+                else:
+                    t0 = time.perf_counter()
+                    blob = head + choices + prefix + encode_lz(
+                        resid, gx, gy, od, sb, lm, mm_len, sh, axis=axis, ctxs=ctxs)
+                    if spend is not None:
+                        combo = (od, sb, lm, mm_len)
+                        spend[combo] = spend.get(combo, 0.0) + time.perf_counter() - t0
                 if cache is not None:
                     cache[key] = blob
             if best is None or len(blob) < len(best[0]):
@@ -1743,7 +1784,7 @@ def _refine(resid: bytes, choices: bytes, axis: int, n: int, gx: int, gy: int,
 def lz_best(data: bytes, axis: int = AXIS_NONE, nx: int | None = None,
             ny: int | None = None, grids=(LZ_COMBOS, LZ_COMBOS_SIZE),
             level: int = 9, shifts=None, spend: dict | None = None,
-            gate: dict | None = None, refine: bool = True):
+            gate: dict | None = None, refine: bool = True, jobs: int | None = None):
     """Best entry of each grid in `grids`, for one predictor geometry.
 
     Returns [(blob, combo, shift, (axis, gx, gy))] in the order of `grids`.
@@ -1769,8 +1810,8 @@ def lz_best(data: bytes, axis: int = AXIS_NONE, nx: int | None = None,
     geom = (axis, gx, gy)
     verdict = None if gate is None else gate.get("keep")
     out = [_lz_search(resid, choices, axis, n, gx, gy, grids[0], shift_tries, cache,
-                      spend, ctxs) + (geom,)]
-    for combos in grids[1:]:
+                      spend, ctxs, jobs, (PAR_KEY, 0)) + (geom,)]
+    for gi, combos in enumerate(grids[1:], 1):
         extras = tuple(c for c in combos if c not in grids[0])
         if extras and verdict is None:      # decide before paying, not after
             if n < PROBE_BYTES:
@@ -1786,7 +1827,7 @@ def lz_best(data: bytes, axis: int = AXIS_NONE, nx: int | None = None,
                 gate["keep"] = verdict
         out.append(out[0] if extras and not verdict else
                    _lz_search(resid, choices, axis, n, gx, gy, combos, shift_tries,
-                              cache, spend, ctxs) + (geom,))
+                              cache, spend, ctxs, jobs, (PAR_KEY, gi)) + (geom,))
     if not refine:
         return out
     refined: list = []
@@ -2029,7 +2070,7 @@ def best_time(fn, repeat: int = 3):
 
 def lz_best_file(data: bytes, top: int = 1, grids=(LZ_COMBOS, LZ_COMBOS_SIZE),
                  level: int = 9, spend: dict | None = None,
-                 ranked: list | None = None):
+                 ranked: list | None = None, jobs: int | None = None):
     """Best entry of each grid in `grids`, over the top-ranked geometry and raw bytes.
 
     Returns `None` for every grid when `incompressible(data)`: no candidate is
@@ -2047,7 +2088,7 @@ def lz_best_file(data: bytes, top: int = 1, grids=(LZ_COMBOS, LZ_COMBOS_SIZE),
     gate: dict = {}             # filled with "keep" by the first geometry probed
     for axis, gx, gy in geoms:
         for i, entry in enumerate(lz_best(data, axis, gx, gy, grids, level=level,
-                                          spend=spend, gate=gate)):
+                                          spend=spend, gate=gate, jobs=jobs)):
             if best[i] is None or len(entry[0]) < len(best[i][0]):
                 best[i] = entry
     return best
@@ -2070,6 +2111,9 @@ def lzbench(files, level: int = 9, top: int = 1, grid: str = "both") -> None:
           "by deflate -1: the search was skipped")
     print("enc s is the time spent encoding this grid's candidates; ranking and the deflate "
           "proxy are per file, not per grid")
+    if JOBS > 1:
+        print(f"search runs on {JOBS} worker processes (--jobs); enc s is wall time, "
+              f"and the container is unchanged")
     print("dec MB/s is the fastest of three decodes of the container that actually ships\n")
     head = (f"{'file':<14}{'grid':>8}{'bytes':>9}{'zlib':>8}{'lzma':>8}{'pred+deflate':>13}"
             f"{'rolz':>9}{'enc s':>7}{'dec MB/s':>9}{'N/K/L/M':>9}{'shifts':>12}{'axis':>6}"
@@ -2117,6 +2161,7 @@ def lzbench(files, level: int = 9, top: int = 1, grid: str = "both") -> None:
             enc = sum(dt for combo, dt in spend.items()
                       if isinstance(combo, tuple) and len(combo) == 4 and combo in combos)
             enc += spend.get((REFINE_KEY, gi), 0.0)
+            enc += spend.get((PAR_KEY, gi), 0.0)
             if any(c not in LZ_COMBOS for c in combos):     # probe serves the extra grid
                 enc += spend.get(PROBE_KEY, 0.0)
 
@@ -2196,6 +2241,8 @@ def main(argv: list[str]) -> int:
                     default="both",
                     help="candidate grid: the default 6, the size-mode 12, the "
                          "pre-Part-32 8 (literal model 2 included), or both")
+    lb.add_argument("--jobs", type=int, default=None,
+                    help="worker processes for the candidate search (default MOC5_JOBS, or 1)")
     lb.add_argument("files", nargs="*")
 
     c = sub.add_parser("compress")
@@ -2208,11 +2255,15 @@ def main(argv: list[str]) -> int:
                    help="ranked predictor geometries to try, plus the raw bytes")
     c.add_argument("--level", type=int, default=9,
                    help="deflate level of the fallback container")
+    c.add_argument("--jobs", type=int, default=None,
+                   help="worker processes for the candidate search (default MOC5_JOBS, or 1)")
     d = sub.add_parser("decompress")
     d.add_argument("src")
     d.add_argument("dst")
 
     args = ap.parse_args(argv)
+    if getattr(args, "jobs", None):
+        globals()["JOBS"] = max(1, args.jobs)
     if args.cmd == "selfcheck":
         selfcheck()
     elif args.cmd == "bench":

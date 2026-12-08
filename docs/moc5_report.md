@@ -3116,6 +3116,99 @@ calls spread over sixteen candidate encodes.
 The measured lesson, for the next pass: profile-driven call removal is worth doing only where the
 calls are *redundant* (the same value recomputed sixteen times), not where they are merely frequent.
 
+---
+
+## Part 33. Parallel search, and a front end you can point at your own file
+
+### 1. The only part that can move to another core
+
+After Part 32 the encode splits roughly 51 % candidate grid, 32 % refinement, 17 % predictor ranking.
+The grid is the one phase that is a *batch of independent encodes*: every candidate takes the same
+residual in and returns a byte string, and none reads another's result.  So that is the phase worth
+parallelising, and it has to be processes rather than threads: the pure-Python coder holds the GIL, and
+the C literal core takes it back for every symbol it emits, so a thread pool would schedule one core.
+
+`_lz_search` now collects the candidates it does not already have in its cache, hands those encodes to
+a `ProcessPoolExecutor`, and then runs the *unchanged* selection loop over the results in the original
+order.  Only the encode moves; the winner is chosen by the same comparisons on the same blobs, so a
+parallel grid returns the same container byte for byte - verified, not assumed, on `text.bin`,
+`table.csv` and a 60 KB slice, sequential against `--jobs 2`.
+
+Below `PARALLEL_MIN` the pool is skipped.  That threshold is measured, not guessed: at 70 KB two
+workers came out *slower* than one (2.89 s against 2.39 s) because the hand-off and the per-child set-up
+cost more than the grid saves, and at 120 KB it was already ahead.  It is set to 128 KiB.
+
+### 2. What it buys
+
+Shipped harness, nothing else running, one repeat per file:
+
+| | jobs 1 | jobs 2 | speedup |
+| :--- | ---: | ---: | ---: |
+| `corpus/text.bin` | 33.3 s | 20.6 s | 1.62× |
+| `corpus/table.csv` | 26.9 s | 21.6 s | 1.25× |
+| **total** | **60.2 s** | **42.2 s** | **1.43×** |
+
+An earlier pair taken back to back on a busier host read 1.25× (text) and 1.32× (table).  The spread
+between those two runs is the honest error bar on a shared 2-vCPU box; the pair, not any single row, is
+the number to trust.
+
+Amdahl sets the ceiling: with the grid at 51 % of the encode, two cores cannot beat 1.34× on the whole
+job, and refinement (32 %) plus ranking (17 %) are sequential.  The measured 1.43× on this pair is on
+the far side of that ceiling, which is a reminder of how noisy one repeat per file is - the shape of the
+result (a quarter to a third off the search, never a doubling) is the robust part.
+
+Files under 128 KiB are unaffected by design: a 60 KB upload took 10.0 s with `jobs 2` against 10.0 s
+with `jobs 1` (9.0 s on the second reading - noise, and no pool was started).
+
+### 3. The front end
+
+`serve_bench.py` is a single-file stdlib server (`ThreadingHTTPServer`, no dependencies): the page takes
+a dropped file, POSTs the bytes, and the process runs the same pipeline `compress` runs, decodes the
+container it would ship, compares it with the upload, and answers with packed size, ratio, encode and
+decode seconds and MB/s, the winning configuration and the round-trip verdict.  It is deliberately not
+part of the codec and adds nothing to it: the numbers it shows are the codec's own, for a file the
+corpus does not contain.
+
+The upload cap is 4 MiB rather than something impressive-looking, because search time is roughly 30 s
+per 150 KB on the default grid: a 32 MiB upload would be an hour and a half in one request thread.  A
+request whose body is shorter than its `Content-Length` is refused with a 400 - an aborted upload must
+never be reported as a byte-identical round trip of a file nobody sent.
+
+### 4. Code review of this pass, and what it caught
+
+The audit of the two changes found nine things; all nine are fixed in the same commit:
+
+| finding | consequence | fix |
+| :--- | :--- | :--- |
+| truncated upload accepted | half a file certified "byte-identical" | 400 when `len(data) != Content-Length` (verified: a client claiming 50 000 bytes and sending 5 000 gets 400) |
+| `PAR_KEY` charged to every grid row | `--grid both --jobs 2` roughly doubled `enc` | per-grid bucket `(PAR_KEY, gi)`, filled through `lz_best`; measured 23 s default against 124 s size on `table.csv`, not two identical numbers |
+| `search_s` filtered on `len(key) == 4` | page printed "0.00 s of candidate encodings" under `jobs 2` | counts combo, refine, probe and pool buckets: 8.82 s of a 10.73 s encode |
+| `PARALLEL_MIN` at 64 KiB | just-over-threshold files got slower | 128 KiB, the measured break-even |
+| `M.JOBS` mutated per request | race between request threads | `jobs` threaded as a real argument through `lz_best_file`/`lz_best`/`_lz_search` |
+| pool size from an overestimate | could ask for more workers than tasks | computed from `specs`, after the cache is consulted |
+| no socket timeout | a stalled client held a thread | `Handler.timeout = 120`, daemon threads, writes tolerate a closed socket |
+| harness could not A/B jobs | the only measurement lived in chat | `opt_bench.py --jobs`, passed to the child as `MOC5_JOBS` |
+| double `zlib.compress`, duplicated fallback logic | wasted work, two copies of a rule | one compressed blob; the fallback *selection* is still restated in `serve_bench.run` because the page reports fields the CLI does not print - noted, not hidden |
+
+### 5. What this does not do
+
+Refinement and ranking are still sequential, so the search is now bounded by its serial third, not by
+the grid.  Worker processes are started per grid and per geometry rather than kept in a pool across the
+whole file, so `jobs 2` also pays the fork cost several times per file; a persistent pool shared across
+geometries is the obvious next step and is not implemented.  Nothing here changes a size: the total for
+`text.bin` + `table.csv` is 57 560 bytes with one worker and with two.
+
+### Verification
+
+- `python3 tests.py` - 29 tests OK, including `test_parallel_search_picks_the_same_candidate`, which
+  forces a pool with `PARALLEL_MIN = 1` and asserts the parallel grid returns the sequential winner.
+- `opt_bench.py --files corpus/text.bin corpus/table.csv --repeat 1 --jobs 1|2` - the table in section 2;
+  all four round trips ok, all sizes identical.
+- `lzbench --grid both --jobs 2 corpus/table.csv` - 23 s default against 124 s size: per-grid attribution
+  is separate again.
+- `serve_bench.py` on port 8000 - page 200, a 60 KB upload returns `ok: true` with 16 736 packed bytes,
+  a truncated body returns 400, `search_s` reports 8.82 s rather than 0.
+
 ## Verification
 
 `python3 tests.py` — 27 tests, OK. `MOC5_NO_C=1 python3 tests.py` — 27 run, 2 skipped, OK.

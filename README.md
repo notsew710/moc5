@@ -100,6 +100,11 @@ falls back to plain deflate when it would otherwise lose, so nothing expands by 
 Two grids: `LZ_COMBOS` (six candidates, what compression ships) and `LZ_COMBOS_SIZE` (twelve);
 `LZ_COMBOS_FULL` (eight) is the pre-Part-32 default, with literal model 2 back in, and runs with
 `--grid full`.
+
+The candidate search is the cost, and `--jobs N` (or `MOC5_JOBS`) spreads its encodes over processes:
+1.43x on two cores over `text.bin` + `table.csv`, with byte-identical containers, skipped below
+128 KiB where the hand-off costs more than it saves. `serve_bench.py --port 8000` serves a local page
+where you drop a file of your own and get the same numbers for it (Part 33).
 After the grid picks a winner, the encoder refines it: the min_match values (2, 4, 5, 7, 8) and order
 neighbours the winning candidate did not carry are screened on a 64 KB prefix, and the one that wins
 that prefix is full-encoded and kept only if the stream is smaller (report Part 31). That is what

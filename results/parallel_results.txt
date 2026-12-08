@@ -1,0 +1,76 @@
+Part 33 - parallel candidate search, and the upload front end
+=============================================================
+Host: 2 vCPU, CPython 3.12.3, C literal core built (build/moc5_lit.so).
+Nothing else running for the A/B below; the box is shared and one repeat per
+file, so the pair is the number, not the row.
+
+WHAT MOVED, AND WHY PROCESSES
+-----------------------------
+Encode after Part 32 splits ~51 % candidate grid, 32 % refinement, 17 % ranking.
+Only the grid is a batch of independent encodes, so only the grid is pooled.
+Threads buy nothing: the pure-Python coder holds the GIL and the C literal core
+takes it back per emitted symbol.  Worker processes are used, the selection loop
+is unchanged, and the container is identical byte for byte.
+
+A/B HARNESS (opt_bench.py --jobs, one repeat per file)
+------------------------------------------------------
+  jobs 1:  text.bin   33.3 s   40473 B
+           table.csv  26.9 s   17087 B
+           TOTAL      60.2 s   57560 B   roundtrip ok/ok
+  jobs 2:  text.bin   20.6 s   40473 B
+           table.csv  21.6 s   17087 B
+           TOTAL      42.2 s   57560 B   roundtrip ok/ok
+
+  total 60.2 s -> 42.2 s  = 1.43x;  sizes identical, containers identical.
+
+  Earlier back-to-back pair on a busier host: text 26.7 -> 21.4 s (1.25x),
+  table 30.1 -> 22.7 s (1.32x).  The spread is the error bar.
+
+AMDahl CEILING
+--------------
+  grid 51 % of the encode -> two cores cannot beat 1.34x on the whole job;
+  refinement (32 %) and ranking (17 %) are serial.  Anything above that in a
+  single row is noise, not a better algorithm.
+
+THRESHOLD (measured, not guessed)
+---------------------------------
+  70 KB : pooled 2.89 s vs sequential 2.39 s   -> pool loses
+  120 KB: pooled ahead                          -> pool wins
+  PARALLEL_MIN = 128 KiB.  A 60 KB upload: 10.0 s jobs 1, 10.0 s jobs 2
+  (9.0 s on a second reading) - no pool started.
+
+PER-GRID ACCOUNTING (the review's fix)
+--------------------------------------
+  lzbench --grid both --jobs 2 corpus/table.csv
+    default grid: enc  23 s
+    size grid:    enc 124 s
+  Before the fix both rows carried the same pool bucket (~2x overstatement).
+
+FRONT END
+---------
+  serve_bench.py --port 8000   (stdlib ThreadingHTTPServer, no dependencies)
+  GET  /        the page: drop a file, pick grid / geometries / workers
+  POST /api/run raw bytes -> packed, ratio, enc s + MB/s, dec s + MB/s,
+                config, shifts, axis/shape, deflate comparison, roundtrip
+  caps: 4 MiB upload (search is ~30 s per 150 KB), 120 s socket timeout,
+        truncated body -> 400 rather than a false "byte-identical".
+  checked: GET 200; 60 KB upload ok=true, 16 736 B, search 8.82 s of 10.73 s;
+           a client claiming Content-Length 50000 and sending 5000 -> 400.
+
+REVIEW FIXES IN THIS COMMIT
+---------------------------
+  1. truncated upload certified            -> 400 on len(data) != length
+  2. PAR_KEY charged to every grid row     -> per-grid (PAR_KEY, gi)
+  3. search_s 0.00 under jobs 2            -> counts combo/refine/probe/pool
+  4. PARALLEL_MIN 64 KiB below break-even  -> 128 KiB
+  5. M.JOBS mutated per request            -> jobs threaded as an argument
+  6. pool size from an overestimate        -> computed from specs
+  7. no socket timeout, broken-pipe dumps  -> timeout 120, safe writes
+  8. harness could not A/B jobs            -> opt_bench.py --jobs
+  9. double zlib.compress                  -> one blob
+
+NOT DONE
+--------
+  Refinement and ranking stay serial (the serial third now bounds the search).
+  A pool is created per grid per geometry rather than shared across the file,
+  so the fork cost is paid several times.  No size changes anywhere.

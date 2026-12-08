@@ -118,6 +118,21 @@ class CoderTests(unittest.TestCase):
                                   grids=(R.LZ_COMBOS, R.LZ_COMBOS_SIZE))
         self.assertLessEqual(len(size[0]), len(default[0]))
 
+    def test_parallel_search_picks_the_same_candidate(self):
+        """`jobs` moves encodes into other processes and nothing else: the grid
+        must return the same container, byte for byte, as the sequential one."""
+        data = TEXT[:8000]
+        seq = R.lz_best(data, R.AXIS_NONE, grids=(R.LZ_COMBOS,), refine=False)[0]
+        keep = R.PARALLEL_MIN
+        try:
+            R.PARALLEL_MIN = 1          # 8 KB would never reach a pool otherwise
+            par = R.lz_best(data, R.AXIS_NONE, grids=(R.LZ_COMBOS,), refine=False,
+                            jobs=2)[0]
+        finally:
+            R.PARALLEL_MIN = keep
+        self.assertEqual(par[0], seq[0])
+        self.assertEqual(par[1], seq[1])
+
     def test_full_grid_keeps_literal_model_2(self):
         """Part 32 demotes literal model 2 instead of deleting it: `LZ_COMBOS_FULL`
         still carries it, still round-trips, and must never ship larger than the

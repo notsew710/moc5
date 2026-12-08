@@ -659,6 +659,25 @@ def incompressible(data: bytes) -> bool:
     """
     return len(data) >= INCOMPRESSIBLE_MIN and len(zlib.compress(data, 1)) >= len(data)
 
+
+# Fast mode (opt-in, Part 40).  A file that deflate barely shrinks is either
+# already packed (PNG, JPEG, ZIP, MP4) or close to random.  The search still
+# wins a little there, but it pays for it: on a 180 KB PNG it took 52.8 s to
+# finish 1.2 % smaller than deflate -9.  This gate trades that 1.2 % for a
+# search that costs a second, so it stays off unless the caller asks for it.
+FAST_GAIN = 0.10
+
+
+def not_worth_searching(data: bytes, gain: float = FAST_GAIN) -> bool:
+    """True when deflate level 1 takes less than `gain` of `data`.
+
+    One zlib pass at level 1, about 30 ms on a 4 MiB file, so it is cheap
+    enough to run before every fast-mode search.  Only fast mode calls it: the
+    default path still searches every file whose bytes deflate can touch.
+    """
+    n = len(data)
+    return n >= INCOMPRESSIBLE_MIN and len(zlib.compress(data, 1)) > n * (1.0 - gain)
+
 # Literal-model shift set: 2 control bytes, four 4-bit fields, present only when
 # lit_mode is 2 or 3.  The fixed header has no room (mode 4 uses all three shorts), so
 # the flag that says "these bytes exist" lives in the spare bits of `packed`:
@@ -2115,16 +2134,20 @@ def best_time(fn, repeat: int = 3):
 
 def lz_best_file(data: bytes, top: int = 1, grids=(LZ_COMBOS, LZ_COMBOS_SIZE),
                  level: int = 9, spend: dict | None = None,
-                 ranked: list | None = None, jobs: int | None = None):
+                 ranked: list | None = None, jobs: int | None = None,
+                 fast: bool = False):
     """Best entry of each grid in `grids`, over the top-ranked geometry and raw bytes.
 
     Returns `None` for every grid when `incompressible(data)`: no candidate is
     tried, and the caller ships the deflate fallback it would have chosen anyway.
+    `fast` adds the second gate, `not_worth_searching(data)`: already-packed
+    files skip the search too, at the cost of the last 1-2 % the search would
+    have found on them (Part 40).
     `ranked` hands in an existing `rank_predictors` result, so a caller that has
     already ranked the file does not pay for the proxy sweep a second time.
     With `jobs` > 1 each grid hands its own encodes to a pool of workers.
     """
-    if incompressible(data):
+    if incompressible(data) or (fast and not_worth_searching(data)):
         return [None] * len(grids)
     if ranked is None:
         ranked = rank_predictors(data)
@@ -2303,6 +2326,11 @@ def main(argv: list[str]) -> int:
                    help="deflate level of the fallback container")
     c.add_argument("--jobs", type=int, default=None,
                    help="worker processes for the candidate search (default MOC5_JOBS, or 1)")
+    c.add_argument("--fast", action="store_true",
+                   help="skip the search when deflate level 1 takes less than "
+                        "%d %% of the file (packed formats); the container is then "
+                        "the deflate fallback, at most 1-2 %% larger (Part 40)"
+                        % int(FAST_GAIN * 100))
     d = sub.add_parser("decompress")
     d.add_argument("src")
     d.add_argument("dst")
@@ -2321,7 +2349,8 @@ def main(argv: list[str]) -> int:
         data = open(args.src, "rb").read()
         grids = GRIDS[args.grid]
         plain = HEADER.pack(MAGIC, 2, 0, 0, 0, 0, len(data), 0, 0) + zlib.compress(data, args.level)
-        entry = lz_best_file(data, args.top, grids, level=args.level)[0]
+        entry = lz_best_file(data, args.top, grids, level=args.level,
+                             fast=getattr(args, "fast", False))[0]
         if entry is None or len(entry[0]) > len(plain):
             blob, chosen = plain, "deflate"
         else:

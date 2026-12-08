@@ -3652,10 +3652,70 @@ candidates, literal model 2 among them — and not something this part changes.
 - `runs/e2e_one.py` / the same measurement inline (`runs/probebase`) — section 4; identical sizes and
   round trips.
 
+## Part 40. Any file type: a fast path for packed formats
+
+### 1. What already held
+
+The container is exact for any bytes. The search only proposes a candidate, and the caller ships the
+deflate fallback when the search loses, so a file of any type round-trips. Two gates already end the
+search early: a file `incompressible` (deflate level 1 takes not one byte) runs no candidate at all
+(Part 24). With real files of each kind that covers ZIP, GZIP and random bytes: 0.0 s of search, the same
+fallback container.
+
+### 2. What did not: files deflate can only shave
+
+A PNG is already deflated, so the whole file barely shrinks. But "barely" is not "nothing": level 1 took
+5.6 % of a 179 773-byte PNG, the gate let the search through, and the search spent 52.8 s to finish 1.2 %
+under deflate -9. On the page that is the minutes-long wait with no result.
+
+Ten types, one run each, `--jobs 2`, every container round-tripped:
+
+| type | bytes | deflate -1 gain | deflate -9 + header | MOC5 | vs deflate -9 | search |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| PNG | 179 773 | 5.60 % | 172 201 | 170 050 | 1.2 % | 52.8 s |
+| ZIP | 26 553 | -0.02 % | 26 569 | — | skipped | 0.0 s |
+| GZIP | 25 423 | -0.06 % | 25 463 | — | skipped | 0.0 s |
+| random | 200 000 | -0.04 % | 200 095 | — | skipped | 0.0 s |
+| PDF (text streams) | 33 427 | 84.44 % | 4 561 | 3 440 | 24.6 % | 11.1 s |
+| JSON | 125 490 | 86.00 % | 12 528 | 10 194 | 18.6 % | 39.4 s |
+| text | 161 752 | 67.09 % | 43 944 | 40 473 | 7.9 % | 20.8 s |
+| CSV | 157 372 | 69.92 % | 42 918 | 17 087 | 60.2 % | 70.7 s |
+| raster | 262 144 | 32.81 % | 180 527 | 112 853 | 37.5 % | 39.8 s |
+| volume | 262 144 | 63.51 % | 74 241 | 9 325 | 87.4 % | 35.8 s |
+
+### 3. The change
+
+`not_worth_searching(data)` is one zlib pass at level 1, about 30 ms on a 4 MiB file. It is true when that
+pass takes less than `FAST_GAIN` (10 %) of the file. `lz_best_file(..., fast=True)` adds it to the old gate;
+the default path does not call it, so no default container changes. Fast mode is `--fast` on
+`moc5_rc.py compress`, `?fast=1` on `/api/run` (the reply carries `X-MOC-Skip: 1`), and a "fast mode" box on
+the lab page, on by default.
+
+### 4. What it costs and saves
+
+The 179 773-byte PNG: 52.8 s and 170 050 B exact, against 0.03 s and 172 201 B in fast mode, which is
+1.25 % larger and still 4.2 % under the PNG itself. `records.json` (86 % gain) and `text.bin` (67 %) are
+unchanged: they are far above the gate, search as before, and return the same 10 194 and 40 473 bytes. No
+file that compresses well takes the fast path.
+
+### 5. What is not here
+
+No format-specific transform. The gate reads bytes, not names: no JPEG re-coding, no PDF stream splitting,
+no archive re-entry, no extension table. The roadmap in the request (media, archives, 3D, models) is one
+part per row, and each part needs the measurement this one has.
+
+### Verification
+
+- `python3 tests.py` — 32 tests OK (16.2 s), including
+  `test_fast_mode_skips_a_packed_file_and_the_default_does_not`, which forces the gate on for a 24 000-byte
+  buffer with two repeats and checks that the default still searches it.
+- `MOC5_NO_C=1 python3 tests.py` — 32 run, 2 skipped, OK.
+- `/api/run?fast=1` with a 179 773-byte PNG — 0.03 s wall, 172 201 B, `X-MOC-Skip: 1`, decoded equal.
+- Headless page, `noise.bin` sample — box on, row `MOC 5.0 (fast, search skipped)`, 58.64 KB, PASS.
+
 ## Verification
 
-`python3 tests.py` — 31 tests, OK (13 s here). `MOC5_NO_C=1 python3 tests.py` — 31 run, 2 skipped,
-OK (16 s).
+`python3 tests.py` — 32 tests, OK (16 s here). `MOC5_NO_C=1 python3 tests.py` — 32 run, 2 skipped, OK.
 `test_size_grid_is_opt_in` now asserts that every default candidate is in the size grid (a subset test;
 the grids are no longer a prefix of one another, because the dropped candidates sit in the middle of
 the old tuple) and that no shipped candidate carries literal model 2. Its behavioural checks are

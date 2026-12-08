@@ -51,6 +51,7 @@ cmp myfile.bin back.bin && echo "lossless"
 
 python3 moc5_rc.py compress myfile.bin out.moc5r                # ROLZ + literal model, default grid
 python3 moc5_rc.py compress myfile.bin out.moc5s --grid size    # the 12-candidate size grid
+python3 moc5_rc.py compress photo.png out.moc5f --fast           # packed files skip the search (Part 40)
 python3 moc5_rc.py decompress out.moc5r back.bin                # reads modes 2, 3 and 4
 
 # 4. run the regression tests
@@ -105,6 +106,11 @@ The candidate search is the cost, and `--jobs N` (or `MOC5_JOBS`) spreads its en
 1.43x on two cores over `text.bin` + `table.csv`, with byte-identical containers, skipped below
 128 KiB where the hand-off costs more than it saves. Each grid starts its own pool; sharing one across a
 whole file was measured as a wash and reverted, because a pool costs only 0.01–0.14 s to start (Part 34).
+
+Any file works, because the container is exact for any bytes: when the search loses, the file ships as
+deflate. A file deflate cannot shrink skips the search already. `--fast` (Part 40) also skips it when
+deflate level 1 takes less than 10 % — a PNG, JPEG, archive or video — which trades the last 1–2 % the
+search would find there for an answer in about a second. At `?fast=1` the lab page uses that path.
 Refinement's 64 KiB screening encodes go to a pool of their own too, 1.4–1.6× on that phase (Part 35),
 and so does the size-grid prefix probe, 1.9–2.0× (Part 39).
 `serve_bench.py --port 8000` serves the lab page at `/` (`lab/index.html`; `/simple` is the plain card

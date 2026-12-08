@@ -49,15 +49,17 @@ def search_seconds(spend: dict) -> float:
     return total + spend.get(M.PROBE_KEY, 0.0)
 
 
-def run(data: bytes, grid: str = "default", top: int = 1, jobs: int = 1) -> dict:
+def run(data: bytes, grid: str = "default", top: int = 1, jobs: int = 1,
+        fast: bool = False) -> dict:
     n = len(data)
     zblob = zlib.compress(data, 9)
     plain = M.HEADER.pack(M.MAGIC, 2, 0, 0, 0, 0, n, 0, 0) + zblob
     spend: dict = {}
     t0 = time.perf_counter()
     entry = M.lz_best_file(data, top, M.GRIDS[grid], level=9, spend=spend,
-                           jobs=max(1, min(jobs, 8)))[0]
+                           jobs=max(1, min(jobs, 8)), fast=fast)[0]
     enc = time.perf_counter() - t0
+    skipped = entry is None
     if entry is None or len(entry[0]) > len(plain):
         blob, chosen = plain, "deflate fallback"
         axis = shape = shifts = None
@@ -84,6 +86,8 @@ def run(data: bytes, grid: str = "default", top: int = 1, jobs: int = 1) -> dict
         "shifts": "/".join(str(v) for v in shifts) if shifts else None,
         "grid": grid,
         "jobs": max(1, min(jobs, 8)),
+        "fast": fast,
+        "skipped": skipped,
         "ok": out == data,
         "zlib": len(zblob) + M.HEADER.size,
         "container": blob,
@@ -338,8 +342,9 @@ class Handler(BaseHTTPRequestHandler):
             top = max(1, min(int(q.get("top", ["1"])[0]), 4))
         except ValueError:
             return self._send(400, b"bad jobs/top", "text/plain")
+        fast = q.get("fast", ["0"])[0] == "1"
         try:
-            res = run(data, grid, top, jobs)
+            res = run(data, grid, top, jobs, fast)
         except Exception as exc:                      # report, do not 500 blindly
             return self._send(500, f"codec error: {exc}".encode(), "text/plain")
         res["name"] = q.get("name", ["upload.bin"])[0][:120]
@@ -353,10 +358,12 @@ class Handler(BaseHTTPRequestHandler):
                 "X-MOC-Deflate": str(res["zlib"]),
                 "X-MOC-Jobs": str(res["jobs"]),
                 "X-MOC-Grid": res["grid"],
+                "X-MOC-Skip": "1" if res["skipped"] else "0",
                 "X-MOC-Name": res["name"].encode("ascii", "replace").decode(),
                 "Access-Control-Expose-Headers":
                     "X-MOC-Bytes, X-MOC-Packed, X-MOC-Enc-Ms, X-MOC-Dec-Ms, "
-                    "X-MOC-Ok, X-MOC-Deflate, X-MOC-Jobs, X-MOC-Grid, X-MOC-Name",
+                    "X-MOC-Ok, X-MOC-Deflate, X-MOC-Jobs, X-MOC-Grid, X-MOC-Skip, "
+                    "X-MOC-Name",
             })
             return
         res.pop("container", None)      # bytes are not JSON; ?raw=1 carries them

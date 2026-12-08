@@ -340,6 +340,14 @@ td.fail {
     <button class="btn secondary" id="reset">
       Reset
     </button>
+    <label class="fastmode" style="display:flex;align-items:center;
+      gap:8px;font-size:12px;color:#9fb3c8;cursor:pointer"
+      title="Skip the search when deflate cannot shrink the file: a
+      photograph or an archive comes back in a second instead of minutes,
+      at most 1-2 % larger.">
+      <input id="fast" type="checkbox" checked>
+      fast mode: skip the search on packed files
+    </label>
   </div>
   <div class="progress">
     <i id="bar"></i>
@@ -595,9 +603,9 @@ async function probeEngine() {
 }
 // One MOC 5.0 run: the container comes back as the response body, the
 // measurements as headers, so the search is paid for once.
-async function engineRow(bytes, name) {
+async function engineRow(bytes, name, fast) {
   const query = new URLSearchParams({
-    name, raw: "1", jobs: "2"
+    name, raw: "1", jobs: "2", fast: fast ? "1" : "0"
   });
   const started = performance.now();
   const response = await fetch(
@@ -613,7 +621,8 @@ async function engineRow(bytes, name) {
   const blob = await response.blob();
   const headers = response.headers;
   return {
-    name: "MOC 5.0",
+    name: headers.get("X-MOC-Skip") === "1"
+      ? "MOC 5.0 (fast, search skipped)" : "MOC 5.0",
     size: Number(headers.get("X-MOC-Packed")),
     ms: Number(headers.get("X-MOC-Enc-Ms")),
     wall: performance.now() - started,
@@ -731,12 +740,14 @@ $("run").addEventListener("click", async () => {
     // The search is slow and grows with the file: about 8 s for 60 KB at two
     // workers, minutes for a photograph.  Show an estimate, then a clock, so a
     // long search does not look like a frozen page.
+    const fastOn = $("fast").checked;
     const estimate = Math.max(
       2, Math.round(input.length / 150000 * 20));
     const engineStart = performance.now();
     setStatus(
-      "MOC 5.0: about " + estimate + " s of search for " +
-      fmt(input.length), 5);
+      (fastOn ? "MOC 5.0 (fast): about " : "MOC 5.0: about ") +
+      estimate + " s of search for " + fmt(input.length) +
+      (fastOn ? "; packed files skip it" : ""), 5);
     const ticker = setInterval(() => {
       const secs = Math.round(
         (performance.now() - engineStart) / 1000);
@@ -746,7 +757,7 @@ $("run").addEventListener("click", async () => {
         Math.min(45, 5 + 40 * secs / estimate));
     }, 1000);
     try {
-      rows.push(await engineRow(input, currentFile.name));
+      rows.push(await engineRow(input, currentFile.name, fastOn));
     } catch (error) {
       rows.push({
         name: "MOC 5.0", size: null, ms: null,

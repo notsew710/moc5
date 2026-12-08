@@ -153,6 +153,27 @@ class CoderTests(unittest.TestCase):
             R.PARALLEL_MIN = keep
         self.assertEqual(par, seq)
 
+    def test_fast_mode_skips_a_packed_file_and_the_default_does_not(self):
+        """Fast mode is opt-in: it skips the search when deflate level 1 takes
+        under FAST_GAIN of the file, while the default searches those bytes."""
+        rng = random.Random(9001)
+        body = bytearray(rng.randbytes(24_000))
+        block = rng.randbytes(800)
+        body[8_000:8_800] = block            # one repeat: deflate prices it in
+        body[16_000:16_800] = block
+        data = bytes(body)
+        gain = 1 - len(zlib.compress(data, 1)) / len(data)
+        self.assertGreater(gain, 0.0)
+        self.assertLess(gain, R.FAST_GAIN)   # the case the gate exists for
+        self.assertIsNone(R.lz_best_file(data, 1, fast=True)[0])
+        exact = R.lz_best_file(data, 1, grids=(R.LZ_COMBOS,))[0]
+        self.assertIsNotNone(exact)          # the default still searches
+        self.assertEqual(R.decompress_lz(exact[0]), data)
+        plain = (R.HEADER.pack(R.MAGIC, 2, 0, 0, 0, 0, len(data), 0, 0)
+                 + zlib.compress(data, 9))
+        self.assertEqual(R.decompress_lz(plain), data)
+        self.assertLess(min(len(exact[0]), len(plain)), len(data))
+
     def test_parallel_refine_picks_the_same_candidate(self):
         """Refinement screens its candidates in a pool when `jobs` > 1; the entry
         it returns must be the sequential one, byte for byte."""

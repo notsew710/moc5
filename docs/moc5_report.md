@@ -3792,9 +3792,97 @@ MOC5 search makes.
 - `MOC5_NO_C=1 python3 tests.py` — 36 run, 2 skipped, OK.
 - The two rows in section 2: CLI run with `cmp` and the trailer checksum.
 
+## Part 42. The three routes to first place
+
+### 1. Where this starts
+
+Part 41's chart gave Brotli 19 points, MOC5 16 and GZIP 7 on seven files. Three routes were named: ship
+the best of both codecs, improve MOC5's model for text, and test more 3D data. All three are done here;
+two of them ship and one is a measured negative.
+
+### 2. Route 1: Brotli as one more candidate (shipped)
+
+Container mode 5 is a bare Brotli payload, quality 11, behind the same 24-byte header. `brotli_blob()`
+builds it; `compress_lz`, the CLI and `serve_bench.run` keep the smallest of the search's winner, the
+definede fallback and this blob; `decompress_lz` reads the mode and hands the payload to Brotli. The
+module is optional: without it nothing changes and a mode 5 file reports that Brotli is missing.
+
+| file | MOC5 search | Brotli 11 | container | container vs Brotli |
+| :--- | ---: | ---: | ---: | ---: |
+| volume3d | 10 513 | 31 747 | **10 513** | MOC5 wins by 66.9 % |
+| slices.bin (uint16) | 295 857 | 349 507 | **295 857** | MOC5 wins by 15.4 % |
+| voxels.bin | 12 637 | 16 575 | **12 637** | MOC5 wins by 23.8 % |
+| raster | 112 853 | 148 342 | **112 853** | MOC5 wins by 23.9 % |
+| text | 40 473 | 36 968 | 36 992 | +24 B (+0.07 %) |
+| CSV | 17 087 | 14 599 | 14 623 | +24 B (+0.16 %) |
+| JSON | 10 194 | 8 356 | 8 380 | +24 B (+0.29 %) |
+| PDF (text) | 3 440 | 2 340 | 2 364 | +24 B (+1.03 %) |
+| PNG | 170 050 | 166 167 | 166 191 | +24 B (+0.01 %) |
+| mesh.obj | 19 075 | 18 911 | 18 935 | +24 B (+0.13 %) |
+| cloud.ply | 230 682 | 227 276 | 227 300 | +24 B (+0.01 %) |
+| points.las | 152 418 | 139 805 | 139 829 | +24 B (+0.02 %) |
+
+The +24 bytes is the container header and nothing else: where Brotli wins, the container carries Brotli's
+own payload. So MOC5 is no longer beaten by more than its framing on any file — four outright wins
+(10.5 KB against 31.7 KB is the largest) and eight ties decided by one header. Through the server, a
+60 000-byte text sample came back as 14 692 B, mode 5, decoded equal.
+
+The cost is real: every encode that reaches the comparison now pays Brotli quality 11, about 0.7 MB/s on
+this host. Fast mode still skips the search on packed files, but the Brotli pass runs on them too.
+
+### 3. Route 3: a 3D test set (new measurements)
+
+Five deterministic files (`corpus3d/make3d.py`, 1.84 MB total), each measured with the whole-file search at
+`--jobs 2`, Brotli 11 and GZIP 9; every container round-tripped.
+
+| file | bytes | MOC5 | Brotli 11 | GZIP 9 | winner |
+| :--- | ---: | ---: | ---: | ---: | :--- |
+| voxels.bin | 262 144 | **12 637** | 16 575 | 35 268 | MOC5, 23.8 % |
+| slices.bin | 884 736 | **295 857** | 349 507 | 441 802 | MOC5, 15.4 % |
+| points.las | 249 227 | 152 418 | **139 805** | 180 284 | Brotli, 8.3 % |
+| cloud.ply (float32) | 252 119 | 230 682 | **227 276** | 232 998 | Brotli, 1.5 % |
+| mesh.obj (ASCII) | 192 363 | 19 075 | **18 911** | 40 602 | Brotli, 0.9 % |
+
+The pattern: voxel grids and uint16 volumes favour MOC5; ASCII meshes, float point clouds and integer
+point records favour Brotli. GZIP wins none of the five. These are synthetic files, so they say what these
+formats do, not what a real scanner produces.
+
+### 4. Route 2: the model experiment (neutral)
+
+Three measurements, all on `corpus/text.bin` and `records.json`, all round-tripped:
+
+- All three shipped grids return the same 40 473 B on text; the size grid makes `table.csv` worse
+  (18 706 against 17 087). More candidates are not the answer.
+- Six extra arms with `slot_bits` 3 (eight candidate matches per context instead of four) at orders 3 and
+  8 and literal models 0, 1, 2, 3 win nothing: text stays 40 473 and JSON stays 10 194, and the winner is
+  still the shipped `(3, 2, 3, 8)` refinement. The extra encodes cost 3 s on text.
+- On the raw geometry, literal model 3 beats model 2 (42 122 against 43 648 B), but both lose to the
+  shipped pipeline's 40 473, so that is a fact about the arms, not a route to a smaller file.
+
+Conclusion: the 9.5 % text gap and the 47 % PDF gap are not search effort or mixer width. Brotli's static
+dictionary and its long-range match finder are the difference. That is a research project with an unknown
+outcome, not a tuning change, and this part does not claim it.
+
+### 5. The chart now
+
+With mode 5 in the container, on the twelve files measured: four outright wins for MOC5 (volume, slices,
+voxels, raster), eight files where Brotli's payload ships inside the container and the container is 24
+bytes larger, and no file where any codec beats the container by more than that header. Brotli still wins
+a strict size ranking on those eight by 0.01–1.03 %, so the honest summary is "level with Brotli on text-like
+data, ahead on geometric data", not "first everywhere".
+
+### Verification
+
+- `python3 tests.py` — 38 tests OK (18.8 s), including two new ones: mode 5 round-trips, and the container
+  is never larger than `Brotli + 24`.
+- `MOC5_NO_C=1 python3 tests.py` — 38 run, 2 skipped, OK.
+- The 12 rows in section 2: sizes from the same session as Parts 40–41, all round-tripped.
+- `/api/run?fast=1` with a 60 000-byte text sample: 14 692 B, mode 5, `X-MOC-Ok: 1`.
+- The 3D rows in section 3: `results/threed_results.txt`.
+
 ## Verification
 
-`python3 tests.py` — 36 tests, OK (16 s here). `MOC5_NO_C=1 python3 tests.py` — 36 run, 2 skipped, OK.
+`python3 tests.py` — 38 tests, OK (19 s here). `MOC5_NO_C=1 python3 tests.py` — 38 run, 2 skipped, OK.
 `test_size_grid_is_opt_in` now asserts that every default candidate is in the size grid (a subset test;
 the grids are no longer a prefix of one another, because the dropped candidates sit in the middle of
 the old tuple) and that no shipped candidate carries literal model 2. Its behavioural checks are

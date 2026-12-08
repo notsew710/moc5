@@ -68,6 +68,10 @@ def run(data: bytes, grid: str = "default", top: int = 1, jobs: int = 1,
         chosen = f"ROLZ order {od}, {1 << sb} slots, literal model {lit}, min match {mm}"
         axis = "raw" if ax == M.AXIS_NONE else M.AXES[ax]
         shape = f"{gx}x{gy}" if gx else "-"
+    br = M.brotli_blob(data)
+    if br is not None and len(br) < len(blob):
+        blob, chosen = br, f"brotli q{M.BROTLI_QUALITY}"
+        axis = shape = shifts = None
     t1 = time.perf_counter()
     out = M.decompress_lz(blob)
     dec = time.perf_counter() - t1

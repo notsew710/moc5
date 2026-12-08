@@ -120,6 +120,12 @@ sha256 trailer, so the input can be as large as the disk while the process holds
 1.07 GB of text: 73.1 % smaller at 32.3 MB/s, 22–25 MiB peak RSS, rebuilt byte for byte. That path does not
 search (a few KB/s per block would never finish a large file); `--codec moc5` tries it on blocks up to
 256 KiB.
+
+The container now carries Brotli as one more candidate (Part 42): mode 5 is a bare Brotli payload at
+quality 11, and `compress_lz` ships whichever of the search's winner, deflate and Brotli is smallest. Where
+Brotli wins, the container is Brotli plus its 24-byte header, and nothing more. Decoding mode 5 needs the
+`brotli` module; without it the rest of the codec is unchanged. The price is time: every encode that
+reaches the comparison pays about 0.7 MB/s for Brotli quality 11.
 Refinement's 64 KiB screening encodes go to a pool of their own too, 1.4–1.6× on that phase (Part 35),
 and so does the size-grid prefix probe, 1.9–2.0× (Part 39).
 `serve_bench.py --port 8000` serves the lab page at `/` (`lab/index.html`; `/simple` is the plain card

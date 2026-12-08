@@ -463,6 +463,28 @@ class GateTests(unittest.TestCase):
                          "a skipped size grid ships the default grid's container")
 
 
+class BrotliTests(unittest.TestCase):
+    """Mode 5: Brotli is one more candidate, so the container can never grow."""
+
+    def test_brotli_container_round_trips(self):
+        if R._brotli is None:
+            self.skipTest("brotli module not installed")
+        blob = R.brotli_blob(TEXT)
+        self.assertEqual(R.HEADER.unpack_from(blob, 0)[1], R.BROTLI_MODE)
+        self.assertEqual(R.decompress_lz(blob), TEXT)
+
+    def test_container_keeps_the_smallest_candidate(self):
+        if R._brotli is None:
+            self.skipTest("brotli module not installed")
+        import brotli
+        data = TEXT * 2
+        blob = R.compress_lz(data)
+        self.assertEqual(R.decompress_lz(blob), data)
+        self.assertLessEqual(
+            len(blob),
+            len(brotli.compress(data, quality=R.BROTLI_QUALITY)) + R.HEADER.size)
+
+
 class StreamTests(unittest.TestCase):
     """The block stream: any size, constant memory, and loud failures."""
 

@@ -94,9 +94,21 @@ from moc5_volume import (
     shape_from,
 )
 
+try:                      # optional: one more candidate for the container
+    import brotli as _brotli
+except Exception:         # pragma: no cover - the module is optional
+    _brotli = None
+
 NCTX = 16
 TOP = 1 << 24
 MASK32 = 0xFFFFFFFF
+
+# Container mode 5: a bare Brotli payload, no transform (Part 42).  It competes
+# with the search and the deflate fallback, so the container never ships more
+# bytes than Brotli alone would.  Quality 11 is Brotli's smallest setting and
+# its slowest: about 0.7 MB/s on this host.
+BROTLI_MODE = 5
+BROTLI_QUALITY = 11
 AXIS_NONE = 255          # container value for "no prediction, code raw bytes"
 
 HASH_BITS = 20
@@ -1935,7 +1947,22 @@ def compress_lz(data: bytes, axis: int = 4, nx: int | None = None,
     best = _lz_search(resid, choices, axis, n, gx, gy, tries, shift_tries)[0]
     if not fallback:
         return best
-    return best if len(best) <= len(plain) else plain
+    out = best if len(best) <= len(plain) else plain
+    br = brotli_blob(data)
+    return out if br is None or len(out) <= len(br) else br
+
+
+def brotli_blob(data: bytes, quality: int = BROTLI_QUALITY) -> bytes | None:
+    """The container with a Brotli payload, or None when brotli is not installed.
+
+    Mode 5 is a candidate like the deflate fallback: `compress_lz` keeps the
+    smallest of the search's winner, deflate and this, so MOC 5.0 is never
+    larger than Brotli on the same bytes (Part 42).
+    """
+    if _brotli is None:
+        return None
+    return (HEADER.pack(MAGIC, BROTLI_MODE, 0, 0, 0, 0, len(data), 0, 0)
+            + _brotli.compress(data, quality=quality))
 
 
 def decompress_lz(blob: bytes) -> bytes:
@@ -1950,6 +1977,14 @@ def decompress_lz(blob: bytes) -> bytes:
         raise ValueError("not a MOC5 container")
     if mode == 2:
         return zlib.decompress(blob[HEADER.size:])
+    if mode == BROTLI_MODE:
+        if _brotli is None:
+            raise ValueError(
+                "brotli container: install the brotli module to decode it")
+        out = _brotli.decompress(blob[HEADER.size:])
+        if len(out) != n:
+            raise ValueError(f"decoded {len(out)} bytes, expected {n}")
+        return out
     if n == 0:
         return b""
     skip = -(-n // BLOCK) if axis == 5 else 0
@@ -2359,6 +2394,9 @@ def main(argv: list[str]) -> int:
                       f"{'-' if not od else ('raw' if ax == AXIS_NONE else AXES[ax])} "
                       f"{gx or '-'}x{gy or '-'}"
                       + (f" shifts {'/'.join(str(v) for v in sh)}" if lit >= 2 else ""))
+        br = brotli_blob(data)
+        if br is not None and len(br) < len(blob):
+            blob, chosen = br, f"brotli q{BROTLI_QUALITY}"
         open(args.dst, "wb").write(blob)
         print(f"{len(data)} -> {len(blob)} bytes "
               f"({100 * (1 - len(blob) / max(1, len(data))):.1f}% smaller) [{chosen}]")

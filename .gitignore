@@ -11,3 +11,5 @@ runs/
 
 # local secrets
 .env
+corpus3d/*
+!corpus3d/make3d.py

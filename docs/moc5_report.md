@@ -2940,3 +2940,154 @@ there is no prefix to screen with, so the grid's answer stands
 Every size in this part round-trips through `decompress_lz` on both the C and the pure-Python path
 (`MOC5_NO_C=1`), and the C/Python byte-equality test over 1D and 2D geometries still passes, so the
 refinement changed which configuration ships, never how a configuration is coded.
+
+# Part 32 — the speed pass: profile, one candidate dropped, same bytes
+
+## 1. What the profile said
+
+`python3 -m cProfile -o /tmp/prof.out moc5_rc.py compress corpus/table.csv /tmp/t.moc5` — 79 635 191
+calls in 67.2 s of profiled time (about 65 s wall on this host). The largest single entry was not the
+range coder and not the ROLZ loop:
+
+| tottime | calls | function |
+| ---: | ---: | :--- |
+| 23.8 s | 923 844 | `_lit2_encode` — the pure-Python literal model 2 |
+| 13.4 s | 64 | `encode_lz`, its own body (the ROLZ loop) |
+| 5.2 s | 2 425 154 | `_CLitEncoder.literal` — one ctypes call per literal |
+| 3.6 s | 16 850 198 | `_match_len` |
+| 2.9 s | 307 948 | `_lit_encode` (model 1) |
+| 2.8 s | 4 272 430 | `_CLitEncoder.bit` |
+| 2.2 s | 4 568 170 | `context_of` |
+| 2.0 s | 8 790 326 | `RangeEncoder.bit` |
+| 1.8 s | 9 854 336 | `RangeEncoder.bit_p` |
+| 1.6 s | 12 | `moc5_volume.adaptive_encode` (predictor ranking) |
+| 1.4 s | 7 811 466 | `_lz_hash` |
+
+923 844 calls to `_lit2_encode` is six of the sixteen full encodes the grid was running (two literal-2
+candidates × three shift sets), on a file whose winner is literal model 3. The most expensive thing in
+the encoder was work whose output was thrown away.
+
+## 2. Where the time goes
+
+With the `spend` dict the search already carries, on the optimized tree:
+
+| file | wall | grid candidates | refinement | probe | ranking + other |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| `text.bin` | 19.2 s | 9.8 s (51 %) | 6.1 s (32 %) | 0.0 s | 3.2 s (17 %) |
+| `table.csv` | 22.3 s | 11.0 s (49 %) | 8.0 s (36 %) | 0.0 s | 3.3 s (15 %) |
+| `raster.bin` | 41.5 s | 29.8 s (72 %) | 7.2 s (17 %) | 0.0 s | 4.5 s (11 %) |
+
+The six-candidate grid is ten full encodes: two with literal model 0, two with model 1, and two with
+model 3 across the three shift sets. Refinement is up to two rounds of eight 64 KiB prefix encodes.
+One full encode of the winning configuration is 0.84 s on `text.bin`, so the 360° sweep — the grid plus
+its refinement — costs 23× a single fixed encode. Before this part it cost 54× (45.4 s).
+
+## 3. The one candidate the grid should not have carried
+
+Literal model 2 lost to model 3 at the same combo on every file it was ever measured on (the Part 30
+table: text −4.4 %, `table.csv` −25.5 %, `volume3d` −3.9 %, `raster` −0.6 %), and the profile puts it
+at 38 % of the encode. So it was measured end to end, both grids, all seven files, one run each:
+
+| file | 8 candidates | 6 candidates | Δ bytes | time, 8 | time, 6 |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| `text.bin` | 40 473 | 40 473 | 0 | 45.4 s | 19.3 s |
+| `table.csv` | 17 087 | 17 087 | 0 | 48.7 s | 24.6 s |
+| `raster.bin` | 112 853 | 112 853 | 0 | 154.2 s | 46.9 s |
+| `volume3d.bin` | 10 513 | 10 513 | 0 | 39.1 s | 17.8 s |
+| `noise.bin` | 200 095 (deflate) | same | 0 | 0.0 s | 0.0 s |
+| `holdout/text2.bin` | 37 269 | 37 269 | 0 | 46.7 s | 19.0 s |
+| `holdout/csv2.csv` | 34 696 | 34 696 | 0 | 42.9 s | 20.0 s |
+| **total** | | | **0 bytes** | **377.0 s** | **147.6 s** (−61 %) |
+
+`LZ_COMBOS` is now those six; `LZ_COMBOS_SIZE` still contains all twelve, so `lzbench --grid size` and
+`compress --grid size` still explore literal model 2, and every container that records it still decodes.
+This is a search-space cut, not a coder change: the decoder never sees the grid. The honest risk is a
+file where model 2 would have beaten model 3 by more than the refinement can recover; nothing in the
+corpus or either holdout is that file, and the loss would be bounded by the sizes in the Part 30 table.
+
+## 4. Byte-identical fixes
+
+Four smaller items, all of which leave the container unchanged by construction:
+
+- **The context sweep was per candidate.** `context_of` depends only on the residual, and every
+  candidate encoded that residual again — 4.6 M calls on `table.csv` to compute one file's worth of
+  values. `_contexts` now fills a bytearray once per file and the encoder indexes it.
+- **ctypes symbols were re-resolved per call.** `self.lib.moc5_bit` and `self.lib.moc5_lit3` are now
+  bound once per coder (11 M lookups on `table.csv`).
+- **`_lz_hash` was a function call per byte** (7.8 M) — inlined; it was already a single multiply.
+- **The decoder** inlined `context_of` and hoisted `out[c + (p - i)]` to `out[joff + p]`.
+
+Measured alone, these are inside the noise: one full `text.bin` encode at literal 3 read 0.826 / 0.838
+/ 0.911 s on the baseline and 0.817 / 0.854 / 1.005 s on the optimized tree. They are kept because they
+are free and because the profile says where the calls were, not because they are a speedup.
+
+## 5. Memory: measured, then left alone
+
+| what | cost |
+| :--- | ---: |
+| slot table, `LZ_HASH_SIZE × nslots` = 1 048 576 entries | 2.2 ms per encode (0.11 %) |
+| `LiteralModel3` in pure Python (only when the C core is missing) | 166 ms per encode |
+| C model: `moc5_new` plus the table copy | 72 ms per encode (3.4 %) |
+| RSS after import → with the slot table → with the C model | 16 → 24 → 47 MB |
+
+The slot table is a million-entry Python list, which looks like the obvious thing to convert to
+`array('i')`; at 2.2 ms against a 2.11 s encode it would buy 0.11 %, and nothing else here is large
+enough to matter. The allocation that did matter was the one being repeated: the context array, per
+candidate (section 4). A literal model cannot be pooled across candidates — every candidate must start
+from the same counters — so that 72 ms stays.
+
+## 6. Decode: a negative result
+
+The same hoists were applied to `decode_lz` and they did not move it. A profile of the `raster.bin`
+container: 39 % `_CLitDecoder.literal` (ctypes, one call per literal), 34 % the loop body, 11 %
+`bit`. The container bytes are unchanged, so the decode A/B compares identical work:
+
+| file | old dec | new dec | ratio |
+| :--- | ---: | ---: | ---: |
+| `text.bin` | 0.667 s | 0.491 s | 1.36× |
+| `table.csv` | 0.813 s | 0.936 s | 0.87× |
+| `raster.bin` | 1.939 s | 1.442 s | 1.34× |
+| `volume3d.bin` | 0.304 s | 0.188 s | 1.62× |
+| `holdout/text2.bin` | 0.690 s | 0.509 s | 1.35× |
+| `holdout/csv2.csv` | 0.601 s | 0.497 s | 1.21× |
+| **total** | **5.014 s** | **4.064 s** | **1.23×** |
+
+`table.csv` getting slower on the same bytes is the tell: this is host noise on a shared 2-vCPU box, not
+a decode speedup, and it is not claimed as one. Cutting decode further means moving the ROLZ structure
+bits into C — the boundary crossing is what is left to win, and that is a different part.
+
+## 7. Baseline against optimized
+
+`python3 opt_bench.py --dir . --compare runs/baseline --repeat 1` — shipped default grid, the container
+that would actually ship, decoded and compared with the input:
+
+| file | old B | new B | Δ | old enc | new enc | speed |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `text.bin` | 40 473 | 40 473 | 0 | 59.8 s | 21.7 s | 2.75× |
+| `table.csv` | 17 087 | 17 087 | 0 | 66.7 s | 37.3 s | 1.79× |
+| `raster.bin` | 112 853 | 112 853 | 0 | 189.6 s | 55.9 s | 3.39× |
+| `volume3d.bin` | 10 513 | 10 513 | 0 | 57.6 s | 21.0 s | 2.74× |
+| `noise.bin` | 200 095 | 200 095 | 0 | 0.0 s | 0.0 s | — |
+| `holdout/text2.bin` | 37 269 | 37 269 | 0 | 61.5 s | 23.3 s | 2.64× |
+| `holdout/csv2.csv` | 34 696 | 34 696 | 0 | 98.9 s | 27.8 s | 3.55× |
+| **total** | **452 986** | **452 986** | **0** | **534.2 s** | **187.1 s** | **2.86×** |
+
+One repeat per file on a shared host, so per-file ratios are good to a few percent, and the baseline
+column is slower than Part 31's run 7 (289 s for the five corpus files) because that run was quieter;
+the same five files are 373.7 s here and 135.9 s optimized. The pair, measured back to back, is the
+number this part stands behind: **2.86× faster encoding for the identical 452 986 bytes.**
+
+## Verification
+
+`python3 tests.py` — 27 tests, OK. `MOC5_NO_C=1 python3 tests.py` — 27 run, 2 skipped, OK.
+`test_size_grid_is_opt_in` now asserts that every default candidate is in the size grid (a subset test;
+the grids are no longer a prefix of one another, because the dropped candidates sit in the middle of
+the old tuple) and that no shipped candidate carries literal model 2. Its behavioural checks are
+unchanged: both grids round-trip, `lz_best` agrees with `compress_lz`, and the size grid never ships
+worse.
+
+Every size in this part round-trips on both paths. The CLI comparison is byte-identical, not just
+size-identical: baseline and optimized `compress corpus/table.csv` both write 17 087 bytes with
+configuration `order 3 slots 4 literal 3 min 8 z 32x4918 shifts 2/4/4/17`, and `cmp` says the two
+containers match. `results/opt_results.txt` also records the profile, the phase split, the memory
+measurements and the decode table.

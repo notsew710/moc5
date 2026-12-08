@@ -119,12 +119,15 @@ MAX_LEN = 65535
 # model, 1 = order-N byte context model (see LiteralModel), 2 = mixed contexts
 # + APM (see LiteralModel2).
 #
-# LZ_COMBOS is the default grid.  It carries both mixed literal models: mode 3
-# is smaller on every file it was measured on (text -4.4 %, table.csv -25.5 %,
-# volume3d -3.9 %, raster -0.6 % against mode 2 at the same combo), and with the
-# C literal core built it is also faster than mode 2 was in pure Python.  Without
-# the C core it costs 3.1-3.5x mode 2 on literal-heavy files, and the sizes it
-# produces are identical either way (tests.py checks that), so only speed moves.
+# LZ_COMBOS is the default grid, and since Part 32 it no longer carries literal
+# model 2.  Mode 3 beat mode 2 at the same combo on every file it was ever
+# measured on (text -4.4 %, table.csv -25.5 %, volume3d -3.9 %, raster -0.6 %),
+# so those candidates cost pure search time: they were 6 of the 16 encodes the
+# grid runs and never won.  Dropping them leaves every shipped size identical on
+# the corpus and both holdouts (runs 32, results/opt_results.txt) and cuts the
+# search by 49-70 %: text 45.4 -> 19.3 s, raster 154.2 -> 46.9 s.  Mode 2 is
+# still decodable -- the container records it -- and still in LZ_COMBOS_SIZE, so
+# `lzbench --grid size` and `compress --grid size` still explore it.
 #
 # `_refine` then searches min_match values and order neighbours that the grid
 # does not carry, which is where most of the current CSV win comes from (report,
@@ -140,9 +143,9 @@ MAX_LEN = 65535
 # still wins on volume3d there, because that file's residual is nearly all
 # matches.  Both grids carry both models, and the winner is recorded per file.
 LZ_COMBOS = ((3, 2, 0, 3), (8, 4, 0, 3), (3, 2, 1, 3), (3, 2, 1, 6),
-             (3, 2, 2, 3), (3, 2, 2, 6), (3, 2, 3, 3), (3, 2, 3, 6))
-LZ_COMBOS_SIZE = LZ_COMBOS + ((8, 4, 2, 3), (8, 4, 2, 6), (8, 4, 3, 3),
-                              (8, 4, 3, 6))
+             (3, 2, 3, 3), (3, 2, 3, 6))
+LZ_COMBOS_SIZE = LZ_COMBOS + ((3, 2, 2, 3), (3, 2, 2, 6), (8, 4, 2, 3),
+                              (8, 4, 2, 6), (8, 4, 3, 3), (8, 4, 3, 6))
 
 # order-N literal model
 LIT_BITS = 20
@@ -1296,26 +1299,30 @@ class _CLitEncoder:
     literal bytes go through C's eight-bit body.
     """
 
-    __slots__ = ("h", "lib")
+    __slots__ = ("h", "lib", "_bit", "_lit")
 
     def __init__(self, shifts):
         lib = _lit_c_lib()
         self.lib = lib
         self.h = lib.moc5_new(1)
         _c_tables(lib, self.h, shifts)
+        # Bound once: every call is otherwise a CDLL attribute lookup on top
+        # of the call itself, and a literal-heavy file makes millions of them.
+        self._bit = lib.moc5_bit
+        self._lit = lib.moc5_lit3
 
     def bit(self, probs, idx, bit):
         p = probs[idx]
-        self.lib.moc5_bit(self.h, p, bit)
+        self._bit(self.h, p, bit)
         probs[idx] = p - (p >> 5) if bit else p + ((2048 - p) >> 5)
 
     def bit_p(self, p, bit):
-        self.lib.moc5_bit(self.h, p, bit)
+        self._bit(self.h, p, bit)
 
     def literal(self, hist, mp, cx2, grad, byte):
         # "no 2D geometry" is its own flag: 0xFFFFFFFF is a legal cx2 hash
-        self.lib.moc5_lit3(self.h, hist, mp, cx2 & 0xFFFFFFFF,
-                           0 if cx2 < 0 else 1, grad, byte)
+        self._lit(self.h, hist, mp, cx2 & 0xFFFFFFFF,
+                  0 if cx2 < 0 else 1, grad, byte)
 
     def finish(self):
         import ctypes
@@ -1345,7 +1352,7 @@ class _CLitEncoder:
 class _CLitDecoder:
     """The decoding half; same contract as RangeDecoder."""
 
-    __slots__ = ("h", "lib", "data", "_buf")
+    __slots__ = ("h", "lib", "data", "_buf", "_bit", "_lit")
 
     def __init__(self, stream, shifts):
         import ctypes
@@ -1354,21 +1361,23 @@ class _CLitDecoder:
         self.data = stream
         self.h = lib.moc5_new(0)
         _c_tables(lib, self.h, shifts)
+        self._bit = lib.moc5_bit
+        self._lit = lib.moc5_lit3
         self._buf = (ctypes.c_uint8 * len(stream)).from_buffer_copy(stream)
         lib.moc5_decode_init(self.h, self._buf, len(stream))
 
     def bit(self, probs, idx):
         p = probs[idx]
-        bit = self.lib.moc5_bit(self.h, p, 0)
+        bit = self._bit(self.h, p, 0)
         probs[idx] = p - (p >> 5) if bit else p + ((2048 - p) >> 5)
         return bit
 
     def bit_p(self, p):
-        return self.lib.moc5_bit(self.h, p, 0)
+        return self._bit(self.h, p, 0)
 
     def literal(self, hist, mp, cx2, grad):
-        return self.lib.moc5_lit3(self.h, hist, mp, cx2 & 0xFFFFFFFF,
-                                  0 if cx2 < 0 else 1, grad, 0)
+        return self._lit(self.h, hist, mp, cx2 & 0xFFFFFFFF,
+                         0 if cx2 < 0 else 1, grad, 0)
 
     def close(self):
         if self.h is not None:
@@ -1418,11 +1427,34 @@ def _decode_len(mm, db, tag: int, min_match: int = MIN_MATCH) -> int:
     return v + min_match
 
 
+def _contexts(resid, nx: int, ny: int) -> bytearray:
+    """`context_of` for every position, computed once per residual.
+
+    The value depends only on the residual bytes the encoder already has, so
+    every candidate of a grid recomputed exactly the same n values: 16 encodes
+    of a 157 KB file made 2.5 M calls to do one file's worth of work.  Same
+    arithmetic, same result.
+    """
+    n = len(resid)
+    out = bytearray(n)
+    mag = _mag
+    top = NCTX - 1
+    for i in range(n):
+        lm = mag(resid[i - 1]) if i % nx else 0
+        um = mag(resid[i - nx]) if (i // nx) % ny else 0
+        s = lm + um
+        out[i] = s if s < top else top
+    return out
+
+
 def encode_lz(resid: bytes, nx: int, ny: int, order: int = LZ_ORDER_DEFAULT,
               slot_bits: int = LZ_SLOT_BITS, lit_mode: int = 0,
               min_match: int = MIN_MATCH,
-              shifts=DEFAULT_SHIFTS, axis: int = AXIS_NONE) -> bytes:
+              shifts=DEFAULT_SHIFTS, axis: int = AXIS_NONE,
+              ctxs=None) -> bytes:
     n = len(resid)
+    if ctxs is None:                 # the search computes these once per file
+        ctxs = _contexts(resid, nx, ny)
     nslots = 1 << slot_bits
     vbits = slot_bits - 1
     clit = _lit_c_lib() if lit_mode == 3 else None
@@ -1435,17 +1467,19 @@ def encode_lz(resid: bytes, nx: int, ny: int, order: int = LZ_ORDER_DEFAULT,
     slots = [0] * (LZ_HASH_SIZE * nslots)
     ptr = [0] * LZ_HASH_SIZE
     hmask = (1 << (8 * order)) - 1
+    hshift = 64 - LZ_HASH_BITS
+    M64 = MASK64
     hist = 0
     tag = 0
     i = 0
     while i < n:
-        ctx = context_of(resid, i, nx, ny)
+        ctx = ctxs[i]
         matched = False
         best = 0
         bestj = 0
         h = -1
         if i >= order:
-            h = _lz_hash(hist, hmask)
+            h = (((hist & hmask) * HASH_MUL) & M64) >> hshift
             base = h * nslots
             limit = n - i
             if limit > MAX_LEN:
@@ -1468,11 +1502,11 @@ def encode_lz(resid: bytes, nx: int, ny: int, order: int = LZ_ORDER_DEFAULT,
             end = i + best
             for p in range(i, end):
                 if p >= order:
-                    hh = _lz_hash(hist, hmask)
+                    hh = (((hist & hmask) * HASH_MUL) & M64) >> hshift
                     s = ptr[hh]
                     slots[hh * nslots + s] = p + 1
                     ptr[hh] = (s + 1) % nslots
-                hist = ((hist << 8) | resid[p]) & MASK64
+                hist = ((hist << 8) | resid[p]) & M64
             i = end
             tag = 1
         else:
@@ -1508,7 +1542,7 @@ def encode_lz(resid: bytes, nx: int, ny: int, order: int = LZ_ORDER_DEFAULT,
                 s = ptr[h]
                 slots[h * nslots + s] = i + 1
                 ptr[h] = (s + 1) % nslots
-            hist = ((hist << 8) | resid[i]) & MASK64
+            hist = ((hist << 8) | resid[i]) & M64
             i += 1
             tag = 0
     return enc.finish()
@@ -1530,17 +1564,26 @@ def decode_lz(stream: bytes, n: int, nx: int, ny: int,
     slots = [0] * (LZ_HASH_SIZE * nslots)
     ptr = [0] * LZ_HASH_SIZE
     hmask = (1 << (8 * order)) - 1
+    hshift = 64 - LZ_HASH_BITS
+    M64 = MASK64
     out = bytearray(n)
     hist = 0
     tag = 0
     i = 0
+    mag = _mag
+    top = NCTX - 1
     while i < n:
-        ctx = context_of(out, i, nx, ny)
+        # context_of, inlined: the decoder runs this once per byte and the
+        # call plus its two globals were ~6 % of a decode.
+        ctx = (mag(out[i - 1]) if i % nx else 0) + \
+              (mag(out[i - nx]) if (i // nx) % ny else 0)
+        if ctx > top:
+            ctx = top
         h = -1
         base = -1
         matched = False
         if i >= order:
-            h = _lz_hash(hist, hmask)
+            h = (((hist & hmask) * HASH_MUL) & M64) >> hshift
             base = h * nslots
             matched = bool(db(mm.flag, (tag << 2) | (ctx if ctx < 3 else 3)))
         if matched:
@@ -1554,14 +1597,15 @@ def decode_lz(stream: bytes, n: int, nx: int, ny: int,
             end = i + L
             if end > n:
                 end = n
+            joff = c - i                    # out[joff + p] == out[c + (p - i)]
             for p in range(i, end):
-                out[p] = out[c + (p - i)]
+                out[p] = out[joff + p]
                 if p >= order:
-                    hh = _lz_hash(hist, hmask)
+                    hh = (((hist & hmask) * HASH_MUL) & M64) >> hshift
                     s = ptr[hh]
                     slots[hh * nslots + s] = p + 1
                     ptr[hh] = (s + 1) % nslots
-                hist = ((hist << 8) | out[p]) & MASK64
+                hist = ((hist << 8) | out[p]) & M64
             i = end
             tag = 1
         else:
@@ -1594,7 +1638,7 @@ def decode_lz(stream: bytes, n: int, nx: int, ny: int,
                 s = ptr[h]
                 slots[h * nslots + s] = i + 1
                 ptr[h] = (s + 1) % nslots
-            hist = ((hist << 8) | out[i]) & MASK64
+            hist = ((hist << 8) | out[i]) & M64
             i += 1
             tag = 0
     if clit:
@@ -1609,7 +1653,7 @@ def _shifts_for(lit_mode: int, shift_tries) -> tuple:
 
 def _lz_search(resid: bytes, choices: bytes, axis: int, n: int, gx: int, gy: int,
                combos, shift_tries, cache: dict | None = None,
-               spend: dict | None = None):
+               spend: dict | None = None, ctxs=None):
     """Smallest (blob, combo, shift) over `combos`.
 
     `cache` memoises encodes by candidate, which is how the default and size
@@ -1627,7 +1671,8 @@ def _lz_search(resid: bytes, choices: bytes, axis: int, n: int, gx: int, gy: int
                 t0 = time.perf_counter()
                 prefix = pack_shifts(sh) if lm >= 2 else b""
                 blob = head + choices + prefix + encode_lz(resid, gx, gy, od, sb, lm,
-                                                          mm_len, sh, axis=axis)
+                                                          mm_len, sh, axis=axis,
+                                                          ctxs=ctxs)
                 if spend is not None:
                     combo = (od, sb, lm, mm_len)
                     spend[combo] = spend.get(combo, 0.0) + time.perf_counter() - t0
@@ -1639,7 +1684,7 @@ def _lz_search(resid: bytes, choices: bytes, axis: int, n: int, gx: int, gy: int
 
 
 def _probe_extra(resid: bytes, gx: int, gy: int, base, extras, shift_tries,
-                 axis: int = AXIS_NONE) -> bool:
+                 axis: int = AXIS_NONE, ctxs=None) -> bool:
     """Do the extra candidates win on the first PROBE_BYTES of the residual?
 
     Matches only look back, so the first PROBE_BYTES of a candidate's stream is
@@ -1649,14 +1694,15 @@ def _probe_extra(resid: bytes, gx: int, gy: int, base, extras, shift_tries,
     """
     chunk = resid[:PROBE_BYTES]
     od, sb, lm, mm, sh = base
-    best_base = len(encode_lz(chunk, gx, gy, od, sb, lm, mm, sh, axis=axis))
-    best_extra = min(len(encode_lz(chunk, gx, gy, *c, s, axis=axis))
+    best_base = len(encode_lz(chunk, gx, gy, od, sb, lm, mm, sh, axis=axis,
+                              ctxs=ctxs))
+    best_extra = min(len(encode_lz(chunk, gx, gy, *c, s, axis=axis, ctxs=ctxs))
                      for c in extras for s in _shifts_for(c[2], shift_tries))
     return best_extra < best_base
 
 
 def _refine(resid: bytes, choices: bytes, axis: int, n: int, gx: int, gy: int,
-            entry, shift_tries, spend: dict | None = None, key=None):
+            entry, shift_tries, spend: dict | None = None, key=None, ctxs=None):
     """Improve a grid winner with min_match values and order neighbours it lacks.
 
     Only one variant per round is full-encoded: the round's candidates are
@@ -1678,10 +1724,11 @@ def _refine(resid: bytes, choices: bytes, axis: int, n: int, gx: int, gy: int,
         variants = [(od, sb2, lm2, m2) for m2 in REFINE_MM if m2 != mm]
         variants += [(od + d, sb2, lm2, mm) for d in REFINE_ORDERS if od + d >= 1]
         t0 = time.perf_counter()
-        base = len(encode_lz(chunk, gx, gy, od, sb2, lm2, mm, sh, axis=axis))
+        base = len(encode_lz(chunk, gx, gy, od, sb2, lm2, mm, sh, axis=axis,
+                             ctxs=ctxs))
         screen = None
         for c in variants:
-            length = len(encode_lz(chunk, gx, gy, *c, sh, axis=axis))
+            length = len(encode_lz(chunk, gx, gy, *c, sh, axis=axis, ctxs=ctxs))
             if length < base and (screen is None or length < screen[0]):
                 screen = (length, c)
         improved = False
@@ -1692,7 +1739,7 @@ def _refine(resid: bytes, choices: bytes, axis: int, n: int, gx: int, gy: int,
                                n, gx, gy)
             prefix = pack_shifts(sh) if lm3 >= 2 else b""
             cand = head + choices + prefix + encode_lz(
-                resid, gx, gy, od2, sb3, lm3, mm3, sh, axis=axis)
+                resid, gx, gy, od2, sb3, lm3, mm3, sh, axis=axis, ctxs=ctxs)
             if len(cand) < len(best[0]):
                 best = (cand, screen[1], sh, geom)
                 improved = True
@@ -1727,11 +1774,12 @@ def lz_best(data: bytes, axis: int = AXIS_NONE, nx: int | None = None,
         gx, gy, _ = shape_from(n, nx, ny) if nx else grid_shape(n)
         choices, resid = residualise(data, axis, gx, gy)
     shift_tries = tuple(shifts) if shifts else LZ_SHIFTS
+    ctxs = _contexts(resid, gx, gy)      # once per file, not once per candidate
     cache: dict = {}
     geom = (axis, gx, gy)
     verdict = None if gate is None else gate.get("keep")
     out = [_lz_search(resid, choices, axis, n, gx, gy, grids[0], shift_tries, cache,
-                      spend) + (geom,)]
+                      spend, ctxs) + (geom,)]
     for combos in grids[1:]:
         extras = tuple(c for c in combos if c not in grids[0])
         if extras and verdict is None:      # decide before paying, not after
@@ -1741,14 +1789,14 @@ def lz_best(data: bytes, axis: int = AXIS_NONE, nx: int | None = None,
                 blob, combo, sh, _g = out[0]
                 t0 = time.perf_counter()
                 verdict = _probe_extra(resid, gx, gy, combo + (sh,), extras,
-                                       shift_tries, axis=axis)
+                                       shift_tries, axis=axis, ctxs=ctxs)
                 if spend is not None:
                     spend[PROBE_KEY] = spend.get(PROBE_KEY, 0.0) + time.perf_counter() - t0
             if gate is not None:
                 gate["keep"] = verdict
         out.append(out[0] if extras and not verdict else
                    _lz_search(resid, choices, axis, n, gx, gy, combos, shift_tries,
-                              cache, spend) + (geom,))
+                              cache, spend, ctxs) + (geom,))
     if not refine:
         return out
     refined: list = []
@@ -1765,7 +1813,7 @@ def lz_best(data: bytes, axis: int = AXIS_NONE, nx: int | None = None,
             refined.append(refined[i - 1])
             continue
         refined.append(_refine(resid, choices, axis, n, gx, gy, entry,
-                               shift_tries, spend, (REFINE_KEY, i)))
+                               shift_tries, spend, (REFINE_KEY, i), ctxs))
     return refined
 
 

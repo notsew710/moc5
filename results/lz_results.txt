@@ -1,3 +1,8 @@
+NOTE (Part 32): this is run 7, on commit 6021ce9.  Its sizes are still what the code
+produces -- Part 32 removed six grid candidates that never won on any measured file and
+every shipped container is byte-identical -- but its enc s column predates the cut.
+Current timings: results/opt_results.txt (534 s -> 187 s over corpus plus holdouts).
+
 level=9  predictor geometry (top 1 ranked + raw bytes) and (N, candidates, literal model) are chosen per file
 grid default = 8 candidates (LZ_COMBOS), what compression ships; size = 12 (LZ_COMBOS_SIZE)
 literal model 0 = residual magnitude, 1 = order-N byte context model, 2 = mixed contexts + APM, 3 = nine contexts + two mixer layers + LZP; shifts (counter, apm1, apm2, mix) are stored per file

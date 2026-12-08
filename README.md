@@ -97,12 +97,14 @@ falls back to plain deflate when it would otherwise lose, so nothing expands by 
 | noise.bin | 200 071 | 200 072 | 200 095 | 200 095 (falls back) | 200 095 (falls back) |
 | **total** | 541 605 | 426 544 | 423 303 | **381 021** (10.0 % / 10.7 %) | **379 833** (10.3 % / 11.0 %) |
 
-Two grids: `LZ_COMBOS` (eight candidates, what compression ships) and `LZ_COMBOS_SIZE` (twelve).
+Two grids: `LZ_COMBOS` (six candidates, what compression ships) and `LZ_COMBOS_SIZE` (twelve).
 After the grid picks a winner, the encoder refines it: the min_match values (2, 4, 5, 7, 8) and order
 neighbours the winning candidate did not carry are screened on a 64 KB prefix, and the one that wins
 that prefix is full-encoded and kept only if the stream is smaller (report Part 31). That is what
-`table.csv` lives on: 20 654 → 17 087 with the default eight candidates, no extra slots. It costs
-+27 % encode time (227 s → 289 s of candidate encoding over the corpus), and the two files it changes
+`table.csv` lives on: 20 654 → 17 087 with the default six candidates, no extra slots. It cost
++27 % encode time (227 s → 289 s of candidate encoding over the corpus) before Part 32 took the grid
+from eight candidates to six and hoisted the per-candidate context sweep, which puts the same search
+at 136 s with every shipped size unchanged. The two files refinement changes
 decode slower — `text.bin` 0.37 → 0.26 MB/s and `table.csv` 0.37 → 0.22 — because a longer minimum
 match spends more of the stream on literals; the corpus-wide figure moves 0.45 → 0.35 MB/s, of which
 some is host noise (the unchanged `raster.bin` and `volume3d.bin` containers also read 15 % slower in
@@ -174,13 +176,14 @@ MOC5 at 0.296 MB/s encoding and 0.374 decoding** over the four compressible file
 decode**, and 66× / 79× faster than paq8px instead of 11× / 12×. Per file the decode of the shipped
 container is 0.26 MB/s on `text.bin`, 0.22 on `table.csv`, 0.18 on `raster.bin`, 1.49 on
 `volume3d.bin`, because the literal model runs in C and only the ROLZ structure bits cross the
-Python/ctypes boundary. Encode moved less: the search is still Python, and it is the dominant cost,
-289 s of candidate encoding for the default grid and 402 s for size mode — up from 227 s and 347 s
-because Part 31's refinement adds a full encode per grid — while a single-configuration encode that
-took 22.6 s in Python takes 1.4 s through C. `results/speed.txt` and `python3 speed.py` describe the
+Python/ctypes boundary. Encode moved less: the search is still Python, and it is the dominant cost — 136 s of candidate
+encoding for the default grid on the corpus as of Part 32 (534 s → 187 s over corpus plus holdouts,
+2.86x, every size byte-identical), against 402 s for size mode — while a single-configuration encode
+that took 22.6 s in Python takes 1.4 s through C. `results/opt_results.txt` has the profile, the grid
+A/B and the end-to-end comparison. `results/speed.txt` and `python3 speed.py` describe the
 pre-C code; Parts 15–28 of `docs/moc5_report.md` have the earlier tables (two significant figures, and
 the host moves ±40 % between runs), Part 30 has the literal core, and Part 31 §7 has run 7.
-`raster.bin` is still most of the encode cost — 144 s of the 289 s — and the 200 000-byte random file
+`raster.bin` is still most of the encode cost — 56 s of the 136 s — and the 200 000-byte random file
 costs nothing at all, because the gates in Part 24 skip it outright.
 
 ## Layout

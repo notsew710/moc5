@@ -100,10 +100,11 @@ class CoderTests(unittest.TestCase):
                 self.assertEqual(R.decompress_rc(blob), data)
 
     def test_size_grid_is_opt_in(self):
-        """Order 8 with literal model 2 is size mode only: the default grid is a
-        prefix of it, and `lz_best` must agree with `compress_lz` on both."""
-        self.assertEqual(R.LZ_COMBOS_SIZE[:len(R.LZ_COMBOS)], R.LZ_COMBOS)
+        """Order 8 and literal model 2 are size mode only: every default candidate
+        is in the size grid, and `lz_best` must agree with `compress_lz` on both."""
+        self.assertTrue(set(R.LZ_COMBOS) <= set(R.LZ_COMBOS_SIZE))
         self.assertNotIn((8, 4, 2, 6), R.LZ_COMBOS)
+        self.assertFalse([c for c in R.LZ_COMBOS if c[2] == 2])
         self.assertIn((8, 4, 2, 6), R.LZ_COMBOS_SIZE)
         data = TEXT[:20000]
         for grid in (R.LZ_COMBOS, R.LZ_COMBOS_SIZE):

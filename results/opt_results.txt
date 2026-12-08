@@ -1,0 +1,146 @@
+MOC 5.0 -- Part 32: speed pass, baseline against optimized
+==========================================================
+Host: 2 vCPU cloud VM, CPython 3.12.3, cc -O2 literal core built (build/moc5_lit.so).
+Baseline: commit 6021ce9 (runs/baseline, a pristine copy of that tree).
+Optimized: this working tree.  Every size below is exact bytes, header included.
+Nothing here is a projection: each number is from the command quoted above it.
+
+1. Profile of the shipped search (cProfile, corpus/table.csv)
+-------------------------------------------------------------
+python3 -m cProfile -o /tmp/prof.out moc5_rc.py compress corpus/table.csv /tmp/t.moc5
+
+  79 635 191 calls in 67.2 s profiled (~65 s wall on this host)
+
+  tottime   calls        function
+   23.8 s     923 844    _lit2_encode            <- pure-Python literal model 2
+   13.4 s          64    encode_lz (own body)    <- the ROLZ loop itself
+    5.2 s   2 425 154    _CLitEncoder.literal    <- one ctypes call per literal
+    3.6 s  16 850 198    _match_len
+    2.9 s     307 948    _lit_encode
+    2.8 s   4 272 430    _CLitEncoder.bit
+    2.2 s   4 568 170    context_of
+    2.0 s   8 790 326    RangeEncoder.bit
+    1.8 s   9 854 336    RangeEncoder.bit_p
+    1.6 s          12    moc5_volume.adaptive_encode (predictor ranking)
+    1.4 s   7 811 466    _lz_hash
+    4.6 s cum         1  rank_predictors
+
+  Reading: the single largest item is not the coder, it is literal model 2 --
+  923 844 calls, i.e. six of the sixteen full encodes the grid ran, and the
+  winner on this file was literal model 3.
+
+2. Where the search time goes (spend dict, optimized tree, default grid)
+------------------------------------------------------------------------
+  file          wall    grid candidates   refine   probe   ranking+other
+  text.bin     19.2 s   9.8 s ( 51 %)     6.1 s    0.0 s   3.2 s (17 %)
+  table.csv    22.3 s  11.0 s ( 49 %)     8.0 s    0.0 s   3.3 s (15 %)
+  raster.bin   41.5 s  29.8 s ( 72 %)     7.2 s    0.0 s   4.5 s (11 %)
+
+  The six-candidate grid costs 10 full encodes (2 with literal model 0, 2 with
+  model 1, 2 with model 3 x 3 shift sets).  Refinement adds up to two rounds of
+  eight 64 KiB prefix encodes.  A single encode of the winning configuration is
+  0.84 s on text.bin, so the search -- the 360-degree sweep over the parameter
+  space, grid plus refinement -- costs 19.2 / 0.84 = 23x one fixed encode.
+  Before this pass the same file was 45.4 s, i.e. 54x.
+
+3. Unnecessary calculations found
+---------------------------------
+  a) Literal model 2 in the shipped grid: 6 of 16 encodes, 38 % of the run,
+     never the winner.  Measured on all seven files at both grid sizes:
+     identical output without it (section 5).  Removed from LZ_COMBOS.
+  b) context_of re-derived per candidate: it depends only on the residual, and
+     the grid encoded that same residual 16 times -> 4.6 M calls on table.csv
+     for one file's worth of work.  Now one _contexts sweep per file.
+  c) ctypes symbols re-resolved per call (self.lib.moc5_bit / moc5_lit3, 11 M
+     calls above).  Bound once per coder instance.
+  d) _lz_hash called per byte (7.8 M calls) -> inlined arithmetic.
+  e) Decoder: context_of inlined and out[c + (p - i)] turned into out[joff + p].
+
+  (b)-(e) are byte-identical by construction and measured as byte-identical
+  (section 6 compares whole containers, not just sizes).
+
+4. Memory allocation: measured, then left alone
+-----------------------------------------------
+  slots table (LZ_HASH_SIZE * nslots = 1 048 576 entries)   2.2 ms per encode
+  LiteralModel3, pure Python (used only when the C core is absent)  166 ms
+  C model: moc5_new + table copy                                   72 ms
+  RSS after import 16 MB -> 24 MB with the slot table -> 47 MB with the C model
+  one full encode of text.bin (lit 3)                              2.11 s
+
+  The slot table is 0.11 % of an encode and the C model setup 3.4 %, so
+  switching the tables to array('i') or pooling the model would buy nothing
+  measurable; what did matter was not re-allocating the context array per
+  candidate (item 3b).  Reusing a literal model across candidates is impossible
+  without extra state: every candidate must start from the same counters.
+
+5. The grid cut: same bytes, less work
+--------------------------------------
+runs/grid_ab.py + runs/csv2_ab.py, lz_best_file (grid + refinement), one run each:
+
+  file            8 candidates   6 candidates     delta   time old   time new
+  text.bin            40 473        40 473          +0      45.4 s     19.3 s
+  table.csv           17 087        17 087          +0      48.7 s     24.6 s
+  raster.bin         112 853       112 853          +0     154.2 s     46.9 s
+  volume3d.bin        10 513        10 513          +0      39.1 s     17.8 s
+  noise.bin      deflate (200 095)  same           +0       0.0 s      0.0 s
+  holdout/text2.bin   37 269        37 269          +0      46.7 s     19.0 s
+  holdout/csv2.csv    34 696        34 696          +0      42.9 s     20.0 s
+  ------------------------------------------------------------------------------
+  total                                       0 bytes     377.0 s    147.6 s  (-61 %)
+
+6. Baseline against optimized, end to end
+-----------------------------------------
+python3 opt_bench.py --dir . --compare runs/baseline --repeat 1 --json runs/opt_rows.json
+
+  Compresses each file with the shipped default grid (what `compress` ships),
+  decodes the container that would ship, and checks the round trip.
+
+  file             old B    new B   dB   old enc  new enc  speed   old dec  new dec  speed
+  text.bin         40 473   40 473   +0    59.8 s   21.7 s  2.75x    0.667 s  0.491 s  1.36x
+  table.csv        17 087   17 087   +0    66.7 s   37.3 s  1.79x    0.813 s  0.936 s  0.87x
+  raster.bin      112 853  112 853   +0   189.6 s   55.9 s  3.39x    1.939 s  1.442 s  1.34x
+  volume3d.bin     10 513   10 513   +0    57.6 s   21.0 s  2.74x    0.304 s  0.188 s  1.62x
+  noise.bin       200 095  200 095   +0     0.0 s    0.0 s  --       0.000 s  0.000 s  --
+  holdout/text2.bin 37 269  37 269   +0    61.5 s   23.3 s  2.64x    0.690 s  0.509 s  1.35x
+  holdout/csv2.csv 34 696   34 696   +0    98.9 s   27.8 s  3.55x    0.601 s  0.497 s  1.21x
+  ----------------------------------------------------------------------------------------
+  total           452 986  452 986   +0   534.2 s  187.1 s  2.86x    5.014 s  4.064 s  1.23x
+
+  sizes identical on every file: True
+  round trip ok on every file, both builds: True
+
+  Caveats, stated because they are real:
+  *  One repeat per file.  These units are 20-190 s, so run-to-run spread is a
+     few percent, not tens; the 2.86x total is far outside it.
+  *  The host is shared (2 vCPU).  Run 7 of results/lz_results.txt recorded
+     289 s of candidate encoding for the five corpus files; the same five files
+     are 373.7 s in the baseline column above and 135.9 s in the new one.  The
+     A/B pair is the number to trust (same conditions, back to back); run 7 was
+     a quieter moment.
+  *  Decode is a wash, not a win: 1.23x corpus-wide but 0.87x on table.csv and
+     1.62x on volume3d.  The decoder's container bytes are unchanged and its
+     time is 39 % ctypes literal calls, 34 % loop body, 11 % bit calls (profile
+     of raster.bin), so the two Python-level hoists moved noise.  It is reported
+     as unmeasured noise, not as a speedup.
+
+7. Verification
+---------------
+  python3 tests.py                    27 tests, OK (9.5 s)
+  MOC5_NO_C=1 python3 tests.py        27 run, 2 skipped, OK (12.5 s)
+  opt_bench round trips              ok on 7/7 files, both builds
+  container bytes                    identical on all seven files (opt_bench
+                                     compares sizes; grid_ab and the cmp run in
+                                     section 8 compare the whole container)
+
+  test_size_grid_is_opt_in now asserts set(LZ_COMBOS) <= set(LZ_COMBOS_SIZE)
+  (it used to assert a prefix relationship, which the reordered grids break)
+  and that no shipped candidate carries literal model 2.  The behavioural
+  invariants it checked -- both grids round-trip, lz_best agrees with
+  compress_lz, the size grid never ships worse -- are unchanged.
+
+8. Byte-identity spot check on the full CLI path
+------------------------------------------------
+  baseline: python3 moc5_rc.py compress corpus/table.csv -> 17 087 B,
+            "rolz order 3 slots 4 literal 3 min 8 z 32x4918 shifts 2/4/4/17"
+  optimized: same command, same size, same chosen configuration
+  cmp:       BYTES IDENTICAL

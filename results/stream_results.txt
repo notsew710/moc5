@@ -58,6 +58,29 @@ RATIO BY FILE TYPE  (stream = 1 MiB blocks, deflate level 6, no search;
   The 1 GiB text run reached 73.1 % against 72.6 % here: with 1 MiB blocks
   the writer sees longer matches than it does on a 158 KB file.
 
+AGAINST ZIP, GZIP AND BROTLI  (same files and machine; Brotli 1.2.1 q11)
+--------------------------------------------------------------------
+  ZIP = deflate 9 in a one-member archive, GZIP = zlib 9, MOC5 = whole-file
+  container with the search at --jobs 2.
+
+  file            bytes    gzip9    zip9    br11     moc5   winner
+  volume3d.bin   262144    74229   74317   31747    10513   MOC5 -66.9% vs br
+  raster.bin     262144   180515  180603  148342   112853   MOC5 -23.9% vs br
+  table.csv      157372    42906   42994   14599    17087   br -14.6% vs MOC5
+  text.bin       161752    43932   44020   36968    40473   br -8.7%
+  records.json   125490    12516   12604    8356    10194   br -18.0%
+  paper.pdf       33427     4549    4637    2340     3440   br -32.0%
+  picture.png    179773   172189  172277  166167   170050   br -2.3%
+  bundle.zip      26553    26557   26645   26479    26569   all within 0.3%
+  bundle.gz       25423    25451   25539   25427    25463   all within 0.2%
+  noise.bin      200000   200083  200171  200005   200095   nothing compresses
+
+  Compression speed, 161 752 B text / 262 144 B volume3d:
+    gzip 9      7.2 / 42.9 MB/s
+    brotli 11   0.71 / 0.78 MB/s
+    moc5 search about 7.5 KB/s
+    moc5 stream (deflate 6, 1 MiB blocks) 32.3 MB/s on the 1 GiB text file
+
 LIMITS
 ------
   - the lab page still caps an upload at 4 MiB (it reads the file into an ArrayBuffer)

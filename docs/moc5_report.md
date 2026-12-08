@@ -3754,6 +3754,36 @@ download, because the page reads the file into an `ArrayBuffer` before it posts 
   a pool would need measuring before it ships.
 - Sizes past 4 GiB are handled by construction (u64 counters, sequential reads) but not measured.
 
+### 5. Against ZIP, GZIP and Brotli
+
+Same files, same machine. ZIP is deflate level 9 in a single-member archive, GZIP is zlib level 9, Brotli
+is quality 11 (module 1.2.1), MOC5 is the whole-file container with the search at `--jobs 2`. Percentages
+are of the original size.
+
+| file | bytes | GZIP 9 | ZIP 9 | Brotli 11 | MOC5 | winner |
+| :--- | ---: | ---: | ---: | ---: | ---: | :--- |
+| volume3d | 262 144 | 74 229 (71.7 %) | 74 317 (71.6 %) | 31 747 (87.9 %) | 10 513 (96.0 %) | MOC5, 66.9 % under Brotli |
+| raster | 262 144 | 180 515 (31.1 %) | 180 603 (31.1 %) | 148 342 (43.4 %) | 112 853 (56.9 %) | MOC5, 23.9 % under Brotli |
+| table.csv | 157 372 | 42 906 (72.7 %) | 42 994 (72.7 %) | 14 599 (90.7 %) | 17 087 (89.1 %) | Brotli, 14.6 % under MOC5 |
+| text | 161 752 | 43 932 (72.8 %) | 44 020 (72.8 %) | 36 968 (77.1 %) | 40 473 (75.0 %) | Brotli, 8.7 % |
+| JSON | 125 490 | 12 516 (90.0 %) | 12 604 (90.0 %) | 8 356 (93.3 %) | 10 194 (91.9 %) | Brotli, 18.0 % |
+| PDF (text) | 33 427 | 4 549 (86.4 %) | 4 637 (86.1 %) | 2 340 (93.0 %) | 3 440 (89.7 %) | Brotli, 32.0 % |
+| PNG | 179 773 | 172 189 (4.2 %) | 172 277 (4.2 %) | 166 167 (7.6 %) | 170 050 (5.4 %) | Brotli, 2.3 % |
+| ZIP | 26 553 | 26 557 | 26 645 | 26 479 | 26 569 | all within 0.3 % |
+| GZIP | 25 423 | 25 451 | 25 539 | 25 427 | 25 463 | all within 0.2 % |
+| random | 200 000 | 200 083 | 200 171 | 200 005 | 200 095 | nothing compresses |
+
+MOC5 wins where its geometry, residual and literal model are aimed: volume data (96.0 % against 87.9 %)
+and the photo-like raster (56.9 % against 43.4 %). Brotli's static dictionary and long-range match finder
+beat it on text, JSON and PDF, where MOC5 gets 75.0, 91.9 and 89.7 %. ZIP and GZIP are the same deflate
+codec with different framing, so the two columns differ only by the archive overhead. On data that is
+already packed, all four are within a few hundred bytes.
+
+Speed, measured for the same two files (`text.bin`, `volume3d.bin`): GZIP 9 runs at 7.2 and 42.9 MB/s,
+Brotli 11 at 0.71 and 0.78 MB/s, the MOC5 stream (deflate 6, 1 MiB blocks) at 32.3 MB/s on the 1 GiB text
+file, and the MOC5 search at about 7.5 KB/s. Brotli quality 11 buys its size with time, the same trade the
+MOC5 search makes.
+
 ### Verification
 
 - `python3 tests.py` — 36 tests OK (16.6 s), including four stream tests: block-boundary sizes 0, 1, B-1,

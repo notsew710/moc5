@@ -3319,10 +3319,99 @@ file.
   a synthetic `drop` event produced `byte-identical` results, and the screenshot is `runs/upload_page.png`.
 - `python3 moc5_rc.py lzbench` over the corpus — section 4; 390.8 s, ten rows, ten `roundtrip=ok`.
 
+## Part 35. Where the rest of the time goes, and refinement under a pool
+
+### 1. The two phases Part 33 called serial, measured
+
+Part 33 closed with "refinement and ranking stay serial (the serial third now bounds the search)". That
+was true and unquantified. `runs/phase_probe.py` times `rank_predictors` by itself, then runs
+`lz_best_file` with a `spend` dict: grid, refinement and probe come from buckets the codec already
+fills, and the remainder is the caller's own work. Both grids, one repeat, one run per cell. This host
+has two vCPU and moves by seconds between identical runs (Part 34), so read the shares, not the decimals.
+
+| file | jobs | ranking | grid | refine | probe | total | refine | ranking |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `text.bin` | 1 | 3.3 | 11.8 | 7.9 | 17.3 | 40.3 | 19.5 % | 8.1 % |
+| `table.csv` | 1 | 3.3 | 129.3 | 12.8 | 20.7 | 166.1 | 7.7 % | 2.0 % |
+| `raster.bin` | 1 | 4.7 | 35.0 | 8.7 | 25.3 | 73.8 | 11.8 % | 6.4 % |
+| `volume3d.bin` | 1 | 5.8 | 54.6 | 5.5 | 2.8 | 68.8 | 8.0 % | 8.4 % |
+| `text.bin` | 2 | 3.7 | 9.5 | 9.2 | 17.8 | 40.5 | 22.7 % | 9.1 % |
+| `table.csv` | 2 | 3.8 | 90.9 | 10.8 | 21.5 | 127.1 | 8.5 % | 3.0 % |
+
+Refinement is the bigger of the two phases Part 33 named: 7.7–19.5 % of a file at `--jobs 1`, and its
+share grows at `--jobs 2` because the grid is the part that parallelises. Ranking is 2–9 %. But the
+largest serial phase in every row except `volume3d.bin` is neither of them: the 64 KiB prefix probe that
+decides whether the size grid's six extra candidates are worth running costs 17–25 s, 14–17 % of
+`text.bin`, `table.csv` and `raster.bin`. On `volume3d.bin` the probe rejects those extras outright
+(2.8 s) and the grid is 80 % of the file.
+
+The grid itself improves only 1.2× on `table.csv` at `--jobs 2` (129.3 to 90.9 s) and 1.4× on `text.bin`:
+that is the two-core ceiling with the parent idle (the README's 1.43×), not a regression. Ranking was left
+alone — twelve `deflate_pipeline` sweeps over shapes × axes, 2–9 % of a file, and halving it would need a
+pool start plus pickling for at most 1.7 s here.
+
+### 2. Refinement's screening encodes, moved into a pool
+
+Each refinement round encodes the current winner and up to six variants on the same 64 KiB prefix, then
+full-encodes only the winner. Those seven prefix encodes are independent and each costs far more than
+the 0.02 s a warm pool takes to start, so `_refine` now takes the `jobs` that `lz_best` already has and
+maps the round's combos through `_screen_task` over a pool of its own — one per round, not one per file,
+so Part 34's verdict on a file-wide pool is not overturned. Only the prefix's contexts are pickled, not
+the whole file's, and the winner's full encode stays in this process. `map` preserves submission order,
+so the candidates are compared in the original order and the container is the sequential one byte for
+byte.
+
+Two rounds and four refine calls per file (two grids, two geometries) mean eight pool starts, about
+0.16 s, inside the numbers below.
+
+### 3. A/B: the phase first, then the whole file
+
+`runs/refine_ab.py` calls `_refine` directly on the same entry, alternating serial and pool, three runs
+each:
+
+| file | serial | pool | speedup | container |
+| :--- | :--- | :--- | ---: | :--- |
+| `text.bin` | 3.66, 3.83, 4.00 | 2.65, 2.54, 2.90 | 1.42× | identical, 42 145 B |
+| `table.csv` | 5.18, 4.55, 4.79 | 3.61, 3.06, 3.37 | 1.45× | identical, 19 019 B |
+
+End to end, `text.bin` at `--jobs 2` from the tree before this part (`runs/refinebase`) against the new
+one, alternated:
+
+| order | before | after |
+| :--- | ---: | ---: |
+| old first | 51.07 s (refine 11.81 s) | 44.77 s (7.76 s) |
+| new first | 37.90 s (8.80 s) | 34.88 s (5.15 s) |
+
+All four runs ship the same two 40 473 B containers and both round-trip. The refinement bucket averages
+10.3 s before and 6.5 s after; the wall averages 44.5 against 39.8 s. That wall difference is smaller than
+this host's spread between identical runs (34.9 to 51.1 s), so the phase measurement is the result and the
+wall is consistent with it: about 3.5 s off a 40 s `text.bin` at `--jobs 2` (8–9 %), and roughly 1.5 s off
+`table.csv`, where the grid and the probe dominate.
+
+### 4. What was kept, and what is next
+
+The refinement pool is kept: 1.4–1.6× on the phase for about fifteen lines, one new test, and no new
+parameter in the public calls (`lz_best` already carried `jobs`). It does nothing at `--jobs 1`, which is
+still the default.
+
+The prefix probe is now the largest serial phase on three of the four files, and it has the same shape
+that made refinement worth parallelising — up to nineteen independent full-length encodes. This part does
+not attempt it; the table here is the case for doing so next.
+
+### Verification
+
+- `python3 tests.py` — 30 tests OK (13.4 s), including `test_parallel_refine_picks_the_same_candidate`,
+  which forces `PARALLEL_MIN = 1` and compares `lz_best` at `jobs=1` with `jobs=2` byte for byte.
+- `MOC5_NO_C=1 python3 tests.py` — 30 run, 2 skipped, OK (16.6 s), so the pure-Python path covers the new
+  pool too.
+- `runs/phase_probe.py` — section 1; every grid in every row decoded back to its input.
+- `runs/refine_ab.py` — section 3; the pooled container is identical to the serial one on both files.
+- `runs/e2e_one.py` — section 3; the four whole-file runs produced identical sizes and round-tripped.
+
 ## Verification
 
-`python3 tests.py` — 29 tests, OK (11–14 s across runs here). `MOC5_NO_C=1 python3 tests.py` — 29 run,
-2 skipped, OK (15–19 s).
+`python3 tests.py` — 30 tests, OK (13–14 s here). `MOC5_NO_C=1 python3 tests.py` — 30 run, 2 skipped,
+OK (16–19 s).
 `test_size_grid_is_opt_in` now asserts that every default candidate is in the size grid (a subset test;
 the grids are no longer a prefix of one another, because the dropped candidates sit in the middle of
 the old tuple) and that no shipped candidate carries literal model 2. Its behavioural checks are

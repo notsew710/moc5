@@ -133,6 +133,22 @@ class CoderTests(unittest.TestCase):
         self.assertEqual(par[0], seq[0])
         self.assertEqual(par[1], seq[1])
 
+    def test_parallel_refine_picks_the_same_candidate(self):
+        """Refinement screens its candidates in a pool when `jobs` > 1; the entry
+        it returns must be the sequential one, byte for byte."""
+        data = TEXT * 5                       # above PROBE_BYTES, so it refines
+        self.assertGreaterEqual(len(data), R.PROBE_BYTES)
+        grid = (R.LZ_COMBOS[0],)
+        keep = R.PARALLEL_MIN
+        try:
+            R.PARALLEL_MIN = 1                # 74 KB would never reach a pool otherwise
+            seq = R.lz_best(data, R.AXIS_NONE, grids=(grid,))[0]
+            par = R.lz_best(data, R.AXIS_NONE, grids=(grid,), jobs=2)[0]
+        finally:
+            R.PARALLEL_MIN = keep
+        self.assertEqual(par[0], seq[0])
+        self.assertEqual(par[1], seq[1])
+
     def test_full_grid_keeps_literal_model_2(self):
         """Part 32 demotes literal model 2 instead of deleting it: `LZ_COMBOS_FULL`
         still carries it, still round-trips, and must never ship larger than the

@@ -1645,6 +1645,12 @@ def _enc_task(task):
     return encode_lz(resid, gx, gy, od, sb, lm, mm, sh, axis=axis, ctxs=ctxs)
 
 
+def _screen_task(task):
+    """Length of one refinement screening encode, for a worker process."""
+    chunk, gx, gy, combo, sh, axis, ctxs = task
+    return len(encode_lz(chunk, gx, gy, *combo, sh, axis=axis, ctxs=ctxs))
+
+
 def _shifts_for(lit_mode: int, shift_tries) -> tuple:
     """The mixed literal models search the shift sets; older ones take the default."""
     return shift_tries if lit_mode >= 2 else (DEFAULT_SHIFTS,)
@@ -1735,7 +1741,8 @@ def _probe_extra(resid: bytes, gx: int, gy: int, base, extras, shift_tries,
 
 
 def _refine(resid: bytes, choices: bytes, axis: int, n: int, gx: int, gy: int,
-            entry, shift_tries, spend: dict | None = None, key=None, ctxs=None):
+            entry, shift_tries, spend: dict | None = None, key=None, ctxs=None,
+            jobs: int | None = None):
     """Improve a grid winner with min_match values and order neighbours it lacks.
 
     Only one variant per round is full-encoded: the round's candidates are
@@ -1744,6 +1751,13 @@ def _refine(resid: bytes, choices: bytes, axis: int, n: int, gx: int, gy: int,
     A candidate that loses at full length is discarded, so this can never make
     the output larger; the header carries the winner, so the decoder needs no
     change at all.
+
+    With `jobs` > 1 a round's screening encodes go to a pool of their own: they
+    are independent, there are up to seven of them, and each one covers the same
+    64 KiB prefix.  Only the prefix contexts are shipped to the workers, not the
+    whole file's.  The winner's full encode stays in this process, and the
+    candidates are still selected in the original order, so the result is the
+    sequential one byte for byte.
     """
     blob, combo, sh, geom = entry
     charge = key if key is not None else (REFINE_KEY, 0)   # one bucket per grid
@@ -1751,17 +1765,26 @@ def _refine(resid: bytes, choices: bytes, axis: int, n: int, gx: int, gy: int,
     if n < PROBE_BYTES:
         return entry
     chunk = resid[:PROBE_BYTES]
+    want = min(JOBS if jobs is None else jobs, 8)
+    par = want > 1 and n >= PARALLEL_MIN
     best = entry
     for _round in range(REFINE_ROUNDS):
         od, sb2, lm2, mm = best[1]
         variants = [(od, sb2, lm2, m2) for m2 in REFINE_MM if m2 != mm]
         variants += [(od + d, sb2, lm2, mm) for d in REFINE_ORDERS if od + d >= 1]
+        combos = [(od, sb2, lm2, mm)] + variants
         t0 = time.perf_counter()
-        base = len(encode_lz(chunk, gx, gy, od, sb2, lm2, mm, sh, axis=axis,
-                             ctxs=ctxs))
-        screen = None
-        for c in variants:
-            length = len(encode_lz(chunk, gx, gy, *c, sh, axis=axis, ctxs=ctxs))
+        if par:
+            from concurrent.futures import ProcessPoolExecutor
+            prefix_ctxs = None if ctxs is None else ctxs[:PROBE_BYTES]
+            tasks = [(chunk, gx, gy, c, sh, axis, prefix_ctxs) for c in combos]
+            with ProcessPoolExecutor(max_workers=min(want, len(tasks))) as pool:
+                lengths = list(pool.map(_screen_task, tasks))
+        else:
+            lengths = [_screen_task((chunk, gx, gy, c, sh, axis, ctxs))
+                       for c in combos]
+        base, screen = lengths[0], None
+        for c, length in zip(combos[1:], lengths[1:]):
             if length < base and (screen is None or length < screen[0]):
                 screen = (length, c)
         improved = False
@@ -1846,7 +1869,7 @@ def lz_best(data: bytes, axis: int = AXIS_NONE, nx: int | None = None,
             refined.append(refined[i - 1])
             continue
         refined.append(_refine(resid, choices, axis, n, gx, gy, entry,
-                               shift_tries, spend, (REFINE_KEY, i), ctxs))
+                               shift_tries, spend, (REFINE_KEY, i), ctxs, jobs))
     return refined
 
 

@@ -105,6 +105,7 @@ The candidate search is the cost, and `--jobs N` (or `MOC5_JOBS`) spreads its en
 1.43x on two cores over `text.bin` + `table.csv`, with byte-identical containers, skipped below
 128 KiB where the hand-off costs more than it saves. Each grid starts its own pool; sharing one across a
 whole file was measured as a wash and reverted, because a pool costs only 0.01–0.14 s to start (Part 34).
+Refinement's 64 KiB screening encodes go to a pool of their own too, 1.4–1.6× on that phase (Part 35).
 `serve_bench.py --port 8000` serves a local page where you drop a file of your own and get the same
 numbers for it, checked in a browser through both the file chooser and drag-and-drop (Parts 33–34).
 After the grid picks a winner, the encoder refines it: the min_match values (2, 4, 5, 7, 8) and order

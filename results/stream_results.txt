@@ -1,0 +1,45 @@
+Part 41 - the block stream, measured
+====================================
+
+Host: 2 vCPU, CPython 3.12, 7.8 GB disk, 3.9 GB RAM.
+Command: python3 moc5_stream.py compress ... --block 1048576   (deflate level 6)
+Both files rebuilt with decompress_stream and compared with cmp.
+
+1 GiB OF COMPRESSIBLE TEXT  (corpus/text.bin x 6646)
+----------------------------------------------------
+  compress    1075003792 -> 289043640 bytes (73.1% smaller) in 33.3 s,
+              32.3 MB/s, peak RSS 22 MiB  [stored 0, deflate 1026, moc5 0]
+  decompress  1075003792 bytes rebuilt in 4.6 s, 232.3 MB/s, checksum ok,
+              peak RSS 25 MiB
+  verify      cmp -> IDENTICAL
+
+512 MiB OF RANDOM BYTES  (/dev/urandom)
+----------------------------------------
+  compress    536870912 -> 536873532 bytes (-0.0% smaller) in 11.6 s,
+              46.4 MB/s, peak RSS 24 MiB  [stored 512, deflate 0, moc5 0]
+  decompress  536870912 bytes rebuilt in 0.6 s, 950.9 MB/s, checksum ok,
+              peak RSS 23 MiB
+  verify      cmp -> IDENTICAL
+
+  The random case is stored per block, so 46.4 MB/s is disk + memcpy;
+  the text case is deflate level 6.  Framing is 5 bytes per block
+  (512 MiB/1 MiB = 512 blocks -> 2 556 bytes of overhead, as listed).
+
+EXTRAPOLATION TO 500 GB  (arithmetic, NOT measured - no 500 GB disk here)
+------------------------------------------------------------------------
+  text-like    500 GB -> 135 GB out, 4.3 h compress, 36 min decompress
+  random       500 GB -> 500 GB out, 3.0 h compress
+
+WHAT THE TESTS COVER (tests.py, class StreamTests)
+--------------------------------------------------
+  - sizes 0, 1, B-1, B, B+1, 3B+7 all round-trip; header reports the block size
+  - random data lands in stored blocks
+  - --codec moc5 output is never larger than --codec deflate on the same bytes
+  - a stream with 9 bytes cut from the trailer is rejected
+  - one flipped byte inside a record is rejected ("block at N bytes does not decode")
+
+LIMITS
+------
+  - the lab page still caps an upload at 4 MiB (it reads the file into an ArrayBuffer)
+  - no parallel block workers: one core and the disk are the limit at these speeds
+  - past 4 GiB is handled by construction (u64 counters, sequential reads), not measured

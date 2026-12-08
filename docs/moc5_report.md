@@ -3713,9 +3713,58 @@ part per row, and each part needs the measurement this one has.
 - `/api/run?fast=1` with a 179 773-byte PNG — 0.03 s wall, 172 201 B, `X-MOC-Skip: 1`, decoded equal.
 - Headless page, `noise.bin` sample — box on, row `MOC 5.0 (fast, search skipped)`, 58.64 KB, PASS.
 
+## Part 41. Any size: the block stream
+
+### 1. Why a second container
+
+`moc5_rc.py` keeps the whole file in RAM: the page caps an upload at 4 MiB, and the search runs at about
+7.5 KB/s, so 500 GB would take years. Neither limit is about the codec. `moc5_stream.py` puts the same
+payloads in independent 1 MiB blocks:
+
+    magic b"MOC5S1\n", block size, then records of (u8 tag, u32 length, body),
+    then a trailer with the total byte count and the sha256 of the input
+
+tag 0 is stored, 1 is deflate, 2 is a whole MOC 5.0 container. The writer holds one block, the reader holds
+one block, and the trailer makes a truncated or damaged file fail instead of decoding half of it.
+
+### 2. Measured here
+
+Host: 7.8 GB disk, 3.9 GB RAM, 2 vCPU. Both files rebuilt byte-identical (`cmp`), checksum verified.
+
+| input | packed | ratio | compress | decompress | peak RSS |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| 1 075 003 792 B, `corpus/text.bin` x6646 | 289 043 640 | 73.1 % | 33.3 s, 32.3 MB/s | 4.6 s, 232 MB/s | 22–25 MiB |
+| 536 870 912 B, `/dev/urandom` | 536 873 532 | -0.0 % | 11.6 s, 46.4 MB/s | 0.6 s, 951 MB/s | 24 MiB |
+
+The random file is stored, so its 46.4 MB/s is the disk and memcpy path; the text file is deflate level 6.
+The search is not in either number: `--codec moc5` is available for blocks up to 256 KiB and is off by
+default, because a search per block would put a 500 GB file out of reach.
+
+### 3. What 500 GB costs, extrapolated
+
+At these rates: text-like data 500 GB -> about 135 GB out, 4.3 h to compress and 36 min to rebuild at
+232 MB/s; random data 3.0 h to compress. This is arithmetic from the two rows above, not a measurement: the
+file would need 500 GB of disk and no disk here has it, so 1 GiB is the largest size actually run.
+
+### 4. What is not here yet
+
+- The lab page still caps at 4 MiB. A browser path for big files needs a chunked upload and a streaming
+download, because the page reads the file into an `ArrayBuffer` before it posts it.
+- No parallel block workers. On two vCPUs with deflate at 32 MB/s the disk and one core are the limit, so
+  a pool would need measuring before it ships.
+- Sizes past 4 GiB are handled by construction (u64 counters, sequential reads) but not measured.
+
+### Verification
+
+- `python3 tests.py` — 36 tests OK (16.6 s), including four stream tests: block-boundary sizes 0, 1, B-1,
+  B, B+1, 3B+7; stored blocks for random data; `--codec moc5` never larger than deflate; and a truncated
+  file plus one flipped byte both rejected.
+- `MOC5_NO_C=1 python3 tests.py` — 36 run, 2 skipped, OK.
+- The two rows in section 2: CLI run with `cmp` and the trailer checksum.
+
 ## Verification
 
-`python3 tests.py` — 32 tests, OK (16 s here). `MOC5_NO_C=1 python3 tests.py` — 32 run, 2 skipped, OK.
+`python3 tests.py` — 36 tests, OK (16 s here). `MOC5_NO_C=1 python3 tests.py` — 36 run, 2 skipped, OK.
 `test_size_grid_is_opt_in` now asserts that every default candidate is in the size grid (a subset test;
 the grids are no longer a prefix of one another, because the dropped candidates sit in the middle of
 the old tuple) and that no shipped candidate carries literal model 2. Its behavioural checks are

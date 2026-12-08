@@ -52,6 +52,9 @@ cmp myfile.bin back.bin && echo "lossless"
 python3 moc5_rc.py compress myfile.bin out.moc5r                # ROLZ + literal model, default grid
 python3 moc5_rc.py compress myfile.bin out.moc5s --grid size    # the 12-candidate size grid
 python3 moc5_rc.py compress photo.png out.moc5f --fast           # packed files skip the search (Part 40)
+
+python3 moc5_stream.py compress big.bin big.moc5s                # any size, 1 MiB blocks (Part 41)
+python3 moc5_stream.py decompress big.moc5s back.bin             # checks the sha256 trailer
 python3 moc5_rc.py decompress out.moc5r back.bin                # reads modes 2, 3 and 4
 
 # 4. run the regression tests
@@ -111,6 +114,12 @@ Any file works, because the container is exact for any bytes: when the search lo
 deflate. A file deflate cannot shrink skips the search already. `--fast` (Part 40) also skips it when
 deflate level 1 takes less than 10 % — a PNG, JPEG, archive or video — which trades the last 1–2 % the
 search would find there for an answer in about a second. At `?fast=1` the lab page uses that path.
+
+File size is a memory question, not a codec one: `moc5_stream.py` writes independent 1 MiB blocks with a
+sha256 trailer, so the input can be as large as the disk while the process holds one block. Measured on
+1.07 GB of text: 73.1 % smaller at 32.3 MB/s, 22–25 MiB peak RSS, rebuilt byte for byte. That path does not
+search (a few KB/s per block would never finish a large file); `--codec moc5` tries it on blocks up to
+256 KiB.
 Refinement's 64 KiB screening encodes go to a pool of their own too, 1.4–1.6× on that phase (Part 35),
 and so does the size-grid prefix probe, 1.9–2.0× (Part 39).
 `serve_bench.py --port 8000` serves the lab page at `/` (`lab/index.html`; `/simple` is the plain card

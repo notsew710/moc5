@@ -23,6 +23,7 @@ if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
 import moc5_rc as R          # noqa: E402
+import moc5_stream as S      # noqa: E402
 import moc5_volume as V      # noqa: E402
 
 
@@ -460,6 +461,67 @@ class GateTests(unittest.TestCase):
         self.assertEqual(len(alone[0]), len(default[0]))
         self.assertEqual(size[0], default[0],
                          "a skipped size grid ships the default grid's container")
+
+
+class StreamTests(unittest.TestCase):
+    """The block stream: any size, constant memory, and loud failures."""
+
+    def setUp(self):
+        import tempfile
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.dir = self.tmp.name
+
+    def path(self, name):
+        return os.path.join(self.dir, name)
+
+    def round_trip(self, data, **kw):
+        src, mid, out = self.path("a.bin"), self.path("a.moc5s"), self.path("b.bin")
+        open(src, "wb").write(data)
+        res = S.compress_stream(src, mid, **kw)
+        S.decompress_stream(mid, out)
+        self.assertEqual(open(out, "rb").read(), data)
+        self.assertEqual(res["bytes"], len(data))
+        return res, mid
+
+    def test_stream_round_trips_around_block_boundaries(self):
+        block = 4096
+        for n in (0, 1, block - 1, block, block + 1, 3 * block + 7):
+            with self.subTest(n=n):
+                data = (TEXT * 4)[:n] if n else b""
+                res, mid = self.round_trip(data, block=block)
+                head = open(mid, "rb").read(S.HDR.size)
+                magic, bsz, flags = S.HDR.unpack(head)
+                self.assertEqual((magic, bsz, flags), (S.MAGIC, block, 0))
+                counted = sum(res["blocks"].values())
+                self.assertEqual(counted, -(-n // block))
+
+    def test_stream_stores_what_deflate_cannot_shrink(self):
+        rng = random.Random(4242)
+        res, _ = self.round_trip(rng.randbytes(9000), block=4096)
+        self.assertGreater(res["blocks"][S.TAG_STORED], 0)
+
+    def test_stream_moc5_never_loses_to_deflate(self):
+        data = TEXT * 2
+        plain, _ = self.round_trip(data, block=4096, codec="deflate")
+        mixed, _ = self.round_trip(data, block=4096, codec="moc5", moc5_limit=4096)
+        self.assertLessEqual(mixed["packed"], plain["packed"])
+
+    def test_stream_rejects_a_damaged_or_short_file(self):
+        data = TEXT * 3
+        src, mid = self.path("a.bin"), self.path("a.moc5s")
+        open(src, "wb").write(data)
+        S.compress_stream(src, mid, block=4096)
+        good = open(mid, "rb").read()
+        out = self.path("b.bin")
+        open(mid, "wb").write(good[:-9])          # lost the end of the trailer
+        with self.assertRaises(ValueError):
+            S.decompress_stream(mid, out)
+        bad = bytearray(good)
+        bad[S.HDR.size + S.REC.size + 10] ^= 0xFF  # one byte inside a record
+        open(mid, "wb").write(bytes(bad))
+        with self.assertRaises(ValueError):
+            S.decompress_stream(mid, out)
 
 
 if __name__ == "__main__":

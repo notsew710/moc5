@@ -103,8 +103,8 @@ Two grids: `LZ_COMBOS` (six candidates, what compression ships) and `LZ_COMBOS_S
 
 The candidate search is the cost, and `--jobs N` (or `MOC5_JOBS`) spreads its encodes over processes:
 1.43x on two cores over `text.bin` + `table.csv`, with byte-identical containers, skipped below
-128 KiB where the hand-off costs more than it saves. One pool now serves a whole file instead of one per
-grid per geometry — measured as a wash here, because a pool costs 0.01–0.14 s to start (Part 34).
+128 KiB where the hand-off costs more than it saves. Each grid starts its own pool; sharing one across a
+whole file was measured as a wash and reverted, because a pool costs only 0.01–0.14 s to start (Part 34).
 `serve_bench.py --port 8000` serves a local page where you drop a file of your own and get the same
 numbers for it, checked in a browser through both the file chooser and drag-and-drop (Parts 33–34).
 After the grid picks a winner, the encoder refines it: the min_match values (2, 4, 5, 7, 8) and order

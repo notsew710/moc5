@@ -133,36 +133,6 @@ class CoderTests(unittest.TestCase):
         self.assertEqual(par[0], seq[0])
         self.assertEqual(par[1], seq[1])
 
-    def test_one_pool_serves_a_whole_file(self):
-        """One pool per file, not one per grid per geometry: `lz_best_file` used
-        to start and tear down the same workers again for every grid it searched.
-        Two grids over two geometries must still reach one pool, and the result
-        must stay the sequential one byte for byte."""
-        data = TEXT[:8000]
-        made, used = [], []
-
-        class Counting(R._Pool):
-            def __init__(self, workers):
-                super().__init__(workers)
-                made.append(self)
-
-            def map(self, tasks):
-                used.append(self)
-                return super().map(tasks)
-
-        keep_pool, keep_min = R._Pool, R.PARALLEL_MIN
-        grids = (R.LZ_COMBOS, R.LZ_COMBOS_SIZE)
-        try:
-            R._Pool, R.PARALLEL_MIN = Counting, 1    # 8 KB never reaches a pool otherwise
-            par = R.lz_best_file(data, top=1, grids=grids, jobs=2)
-        finally:
-            R._Pool, R.PARALLEL_MIN = keep_pool, keep_min
-        self.assertEqual(len(made), 1)        # two grids, two geometries, one pool
-        self.assertGreaterEqual(len(used), 2)  # ... that both grids actually encoded through
-        self.assertTrue(all(p is made[0] for p in used))
-        seq = R.lz_best_file(data, top=1, grids=grids, jobs=1)
-        self.assertEqual([e[0] for e in par], [e[0] for e in seq])
-
     def test_full_grid_keeps_literal_model_2(self):
         """Part 32 demotes literal model 2 instead of deleting it: `LZ_COMBOS_FULL`
         still carries it, still round-trips, and must never ship larger than the

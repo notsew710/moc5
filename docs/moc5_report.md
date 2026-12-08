@@ -3209,30 +3209,31 @@ geometries is the obvious next step and is not implemented.  Nothing here change
 - `serve_bench.py` on port 8000 - page 200, a 60 KB upload returns `ok: true` with 16 736 packed bytes,
   a truncated body returns 400, `search_s` reports 8.82 s rather than 0.
 
-## Part 34. One pool per file, and the page seen in a browser
+## Part 34. One pool per file, tried and reverted, and the page seen in a browser
 
-### 1. The change Part 33 named and did not make
+### 1. The change Part 33 named, made, and taken back out
 
 Part 33 closed with the observation that worker processes are "started per grid and per geometry rather
 than kept in a pool across the whole file, so `jobs 2` also pays the fork cost several times per file".
-That is now fixed in the shape it described. `lz_best_file` owns a `_Pool`, threads it through `lz_best`
-and `_lz_search`, the executor is created by the first grid that actually needs one — an input below
-`PARALLEL_MIN` still never forks — and it is shut down once, in a `finally`, after the last geometry.
-A direct `lz_best` caller (the tests, `compress_lz`) still gets a pool of its own for that one search, so
-nothing outside this path changed.
+Commit `54024a0` did it in the shape described: `lz_best_file` owned a `_Pool`, threaded it through
+`lz_best` and `_lz_search`, the executor was created by the first grid that actually needed one — an
+input below `PARALLEL_MIN` still never forked — and it was shut down once, in a `finally`, after the last
+geometry. Section 2 below is what it was measured to be worth and why it is no longer here: the working
+tree has the per-grid `ProcessPoolExecutor` back, with one docstring paragraph in `_lz_search` and one in
+`lz_best_file` pointing at this part.
 
 The first thing worth measuring was how much there was to win. A two-worker executor plus one 4 KB
 encode costs 0.141 s cold and 0.019 s, 0.009 s warm on this host. One grid over two geometries went from
-two pools to one, so the redundant work removed is about a tenth of a second; `--grid both` (two grids,
-two geometries) went from four to one, roughly a third of a second. Against a 20–30 s file that is 1 %
-at best before any noise is considered.
+two pools to one, so the redundant work removed is one warm pool, about 0.02 s; `--grid both` (two grids,
+two geometries) went from four to one, so three, about 0.06 s warm. Against a 20–30 s file that is under
+a quarter of a percent at best, before any noise is considered.
 
 ### 2. Interleaved A/B: the honest answer is a wash
 
 `opt_bench.py --jobs 2` against a copy of the tree from `6dc8df8` (`runs/poolbase`), old and new
 alternated so that host drift cannot be read as a result. `enc s` per run:
 
-| file | per-grid pools (before) | one pool (after) |
+| file | per-grid pools (before) | one pool (tried) |
 | :--- | :--- | :--- |
 | `text.bin` | 22.7, 20.5 | 20.4, 20.5 |
 | `table.csv`, old run first | 25.1, 23.3 | 26.4, 26.3 |
@@ -3248,10 +3249,17 @@ timed first, `text.bin` read 27.4 s against the old build's 24.2 s and `table.cs
 pair is the one that pays, whatever the cause is on a shared box; the alternation is what removes it
 from the question.
 
-The shared pool is kept, and reported as *less work* rather than *faster*: one executor, one shutdown,
-no idle-worker churn between geometries. On a host with more cores than this one the fork cost is the
-same but a file would be split further, so it would buy more; here it buys nothing measurable, and that
-is the number that goes in the record.
+The shared pool was reverted. At about 0.02 s per warm pool and at most three pools fewer per file, it
+saved a few hundredths of a second on a twenty-second search — below what the A/B above can resolve. The
+plumbing to carry it cost roughly 60 lines in `moc5_rc.py`: a `_Pool` wrapper, a `pool` argument
+threaded through `_lz_search` and `lz_best`, and a `try/finally` in `lz_best_file`. It also added a
+parameter whose omission silently fell back to one pool per grid — a failure mode the five-line per-grid
+executor does not have. The test that counted pools went with the code.
+
+On a host with more cores than this one a file would be split further and the fork count would matter
+more, so the idea is not refuted; it is unmeasured here. Acting on an unmeasured hypothesis at three
+times the line count, in a compressor whose sizes come out identical either way, is the wrong trade.
+Part 33's "NOT DONE" item is where to pick it up again if a many-core host ever shows the fork cost.
 
 ### 3. The upload page, clicked through
 
@@ -3293,12 +3301,18 @@ round-tripped. The decode column reads about 15 % lower across the board, `raste
 `volume3d.bin` included even though this pass never touched their containers — that is the host, not a
 change, and it is why the file's own note says the sizes are the part to trust.
 
+That bench ran with one worker — the header carries no worker line, which `lzbench` prints only when
+`JOBS > 1` — so the worker-pool change never applied to it and the revert cannot move a number in the
+file.
+
 ### Verification
 
-- `python3 tests.py` — 30 tests OK (was 29), including the new
-  `test_one_pool_serves_a_whole_file`, which forces a pool with `PARALLEL_MIN = 1`, counts the pools
-  `lz_best_file` creates (exactly one across two grids and two geometries), checks both grids encoded
-  through it, and compares the result with the sequential run byte for byte.
+- `python3 tests.py` — 29 tests OK (11–14 s across runs here). `MOC5_NO_C=1 python3 tests.py` — 29 run,
+  2 skipped, OK (15–19 s), so the pure-Python path is covered as well. The pool test of `54024a0` went
+  with the code; `test_parallel_search_picks_the_same_candidate` still forces a pool with
+  `PARALLEL_MIN = 1` and asserts the parallel grid returns the sequential winner byte for byte.
+- `git diff 6dc8df8 -- moc5_rc.py` — two docstring paragraphs and nothing else; `git diff 6dc8df8 --
+  tests.py` is empty. The working tree is the pre-`54024a0` code plus those two paragraphs.
 - `opt_bench.py --jobs 2` against `runs/poolbase` (the `6dc8df8` tree), old and new alternated — the
   table in section 2; `sizes identical on every file: True`, all round trips ok.
 - The upload page in a real browser on this chat's preview origin — section 3; both the file chooser and
@@ -3307,7 +3321,8 @@ change, and it is why the file's own note says the sizes are the part to trust.
 
 ## Verification
 
-`python3 tests.py` — 27 tests, OK. `MOC5_NO_C=1 python3 tests.py` — 27 run, 2 skipped, OK.
+`python3 tests.py` — 29 tests, OK (11–14 s across runs here). `MOC5_NO_C=1 python3 tests.py` — 29 run,
+2 skipped, OK (15–19 s).
 `test_size_grid_is_opt_in` now asserts that every default candidate is in the size grid (a subset test;
 the grids are no longer a prefix of one another, because the dropped candidates sit in the middle of
 the old tuple) and that no shipped candidate carries literal model 2. Its behavioural checks are

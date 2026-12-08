@@ -76,18 +76,20 @@ NOT DONE
   so the fork cost is paid several times.  No size changes anywhere.
 
 
-Part 34 - one pool per file, and the page in a browser
-=====================================================
+Part 34 - one pool per file, tried and reverted, and the page in a browser
+=========================================================================
 
-The NOT DONE item above is done; what it was worth is below.
+The NOT DONE item above was tried in 54024a0 and reverted; what it was worth
+is below.
 
 WHAT ONE POOL COSTS TO START (measured, this host)
 --------------------------------------------------
   fork 2 workers + one 4 KB encode:  0.141 s cold, then 0.019 s, 0.009 s
-  per file:  one grid over two geometries   2 pools -> 1   (~0.1 s saved)
-             --grid both, 2 grids x 2 geoms 4 pools -> 1   (~0.3 s saved)
-  Under 1 % of a 20-30 s file.  Part 33's "pays the fork cost several times
-  per file" was true and was worth a tenth to a third of a second.
+  per file:  one grid over two geometries   2 pools -> 1   (0.02 s, warm)
+             --grid both, 2 grids x 2 geoms 4 pools -> 1   (0.06 s, warm)
+  Neither is a measured win; that is just what the forks were worth.
+  Under 1/4 % of a 20-30 s file.  Part 33's "pays the fork cost several
+  times per file" was true and was worth a few hundredths of a second.
 
 INTERLEAVED A/B  (opt_bench.py --jobs 2, old = runs/poolbase at 6dc8df8)
 ------------------------------------------------------------------------
@@ -98,8 +100,15 @@ INTERLEAVED A/B  (opt_bench.py --jobs 2, old = runs/poolbase at 6dc8df8)
     table.csv   per-grid 26.7, 31.5      one pool 25.2, 31.6   (new first)
 
   The sign flips with the order; two runs of ONE build differ 23.3 -> 31.6 s
-  on identical bytes.  Verdict: a wash.  Kept as less work, not as a speedup.
-  Sizes and containers identical in every run.
+  on identical bytes.  Verdict: a wash, inside the drift.  Reverted; the
+  per-grid executor is back.  Sizes and containers identical in every run.
+
+  What the shared pool cost to carry: ~60 lines in moc5_rc.py (a _Pool
+  wrapper, a `pool` argument through _lz_search and lz_best, a try/finally
+  in lz_best_file), ~30 in tests.py, and a parameter whose omission silently
+  falls back to one pool per grid.  The per-grid executor is five lines and
+  has no such failure mode.  Sizes identical either way, so the revert loses
+  nothing measurable; 54024a0 stays as the record of the try.
 
   The naive first A/B, new build timed first: text 27.4 vs 24.2, table 30.0
   vs 27.2 - a 10 % "regression" that the alternation dissolves.  Recorded

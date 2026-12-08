@@ -107,6 +107,7 @@ body {
 }
 .drop {
   display: block;
+  position: relative;
   border: 1px dashed #47617b;
   background: #0a1220;
   border-radius: 14px;
@@ -114,8 +115,16 @@ body {
   text-align: center;
   cursor: pointer;
 }
+/* The picker is the whole zone.  A display:none input only opens through
+   label activation, which Safari and some embedded frames do not perform;
+   an invisible input on top is clicked directly by the browser instead. */
 .drop input {
-  display: none;
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  opacity: 0;
+  cursor: pointer;
 }
 .btn {
   border: 0;

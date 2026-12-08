@@ -3584,10 +3584,78 @@ The drop zone and the native dialog remain the first path where they work.
   whitespace even though the DOM is correct. Nothing in the page depends on that.
 - No codec code changed, so `python3 tests.py` was not re-run for this part.
 
+## Part 39. The size-grid prefix probe, under a pool
+
+### 1. What was left
+
+Part 35 measured the phases and left the probe as the biggest serial one: 17.8 s of `text.bin`'s 40.5 s
+and 21.5 s of `table.csv`'s 127.1 s at `--jobs 2` (44 % and 17 %). `_probe_extra` answers one question —
+do the size grid's six extra candidates beat the default grid's winner on the first 64 KiB? — with one
+encode of the base candidate and one per (extra, shift) pair: nineteen encodes of the same prefix, all
+independent.
+
+### 2. The change
+
+`_probe_extra` now takes the `jobs` that `lz_best` already carries and maps the whole batch through
+`_screen_task`, the same helper refinement uses (its docstring now says so). One pool for the probe, only
+the prefix's contexts pickled, and the same single `best_extra < best_base` comparison on the same
+lengths, so the verdict is the serial one. The gate is the one refinement and the grid use: `jobs` > 1
+and the residual at least `PARALLEL_MIN` (128 KiB). A file below that still probes sequentially.
+
+### 3. A/B of the phase only
+
+`runs/probe_ab.py`, serial and pool alternated on the same input, two runs each. The probe is paid once
+per file, so one call here is the whole phase.
+
+| file | serial | pool | speedup | size grid kept |
+| :--- | :--- | :--- | ---: | :--- |
+| `text.bin` | 13.66, 14.17 (13.92) | 7.40, 7.30 (7.35) | 1.89× | no, both |
+| `table.csv` | 18.95, 20.87 (19.91) | 9.75, 10.32 (10.04) | 1.98× | yes, both |
+
+Same verdict in every run. That is the property that matters: the probe decides whether a 12-candidate
+grid is searched at all, and a parallel version that changed the decision would change the container.
+
+### 4. The whole file
+
+`text.bin` at `--jobs 2`, the tree before this part (`runs/probebase`) against the new one, alternated:
+
+| order | before | after |
+| :--- | ---: | ---: |
+| old first | 29.24 s (probe 14.72 s) | 24.30 s (8.27 s) |
+| new first | 32.29 s (15.88 s) | 32.71 s (12.56 s) |
+
+All four runs ship the same two 40 473 B containers and round-trip. The probe bucket averages 15.3 s
+before and 10.4 s after; the wall averages 30.8 against 28.5 s, inside this host's 24–33 s spread, so the
+bucket is the result: about 5 s off a 30 s `text.bin` at `--jobs 2`, where the probe is paid once.
+
+### 5. What the phase split looks like now
+
+`runs/phase_probe.py --jobs 2`, one run each. The host is faster today than it was for Part 35 (the grid
+alone halved on `table.csv`), so compare the shares, not the totals against that part.
+
+| file | total | grid | refine | probe | ranking | probe share |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `text.bin` | 27.0 | 7.9 | 6.4 | 8.9 | 3.7 | 33 % (was 44 %) |
+| `table.csv` | 74.1 | 53.8 | 5.6 | 11.1 | 3.6 | 15 % (was 17 %) |
+
+The probe is no longer the largest serial phase on either file: the grid is, and it is the part that is
+already parallel. On `table.csv` the size grid is 53.8 s of 74.1 s, which is the Part 32 trade — twelve
+candidates, literal model 2 among them — and not something this part changes.
+
+### Verification
+
+- `python3 tests.py` — 31 tests OK (13.0 s), including `test_parallel_probe_picks_the_same_verdict`,
+  which forces `PARALLEL_MIN = 1` and compares `_probe_extra` at `jobs=1` and `jobs=2` on a two-extra
+  batch.
+- `MOC5_NO_C=1 python3 tests.py` — 31 run, 2 skipped, OK (16.2 s).
+- `runs/probe_ab.py` — section 3; identical verdicts, containers unchanged by construction.
+- `runs/e2e_one.py` / the same measurement inline (`runs/probebase`) — section 4; identical sizes and
+  round trips.
+
 ## Verification
 
-`python3 tests.py` — 30 tests, OK (13–14 s here). `MOC5_NO_C=1 python3 tests.py` — 30 run, 2 skipped,
-OK (16–19 s).
+`python3 tests.py` — 31 tests, OK (13 s here). `MOC5_NO_C=1 python3 tests.py` — 31 run, 2 skipped,
+OK (16 s).
 `test_size_grid_is_opt_in` now asserts that every default candidate is in the size grid (a subset test;
 the grids are no longer a prefix of one another, because the dropped candidates sit in the middle of
 the old tuple) and that no shipped candidate carries literal model 2. Its behavioural checks are

@@ -133,6 +133,26 @@ class CoderTests(unittest.TestCase):
         self.assertEqual(par[0], seq[0])
         self.assertEqual(par[1], seq[1])
 
+    def test_parallel_probe_picks_the_same_verdict(self):
+        """The prefix probe screens base and extras in a pool when `jobs` > 1;
+        the verdict must be the serial one."""
+        data = TEXT * 5                       # above PROBE_BYTES, so it probes
+        self.assertGreaterEqual(len(data), R.PROBE_BYTES)
+        gx, gy, _ = R.grid_shape(len(data))
+        ctxs = R._contexts(data, gx, gy)
+        base = R.LZ_COMBOS[0] + (R.LZ_SHIFTS[0],)
+        extras = tuple(c for c in R.LZ_COMBOS_SIZE if c not in R.LZ_COMBOS)[:2]
+        keep = R.PARALLEL_MIN
+        try:
+            R.PARALLEL_MIN = 1                # 74 KB would never reach a pool otherwise
+            seq = R._probe_extra(data, gx, gy, base, extras, R.LZ_SHIFTS,
+                                 axis=R.AXIS_NONE, ctxs=ctxs, jobs=1)
+            par = R._probe_extra(data, gx, gy, base, extras, R.LZ_SHIFTS,
+                                 axis=R.AXIS_NONE, ctxs=ctxs, jobs=2)
+        finally:
+            R.PARALLEL_MIN = keep
+        self.assertEqual(par, seq)
+
     def test_parallel_refine_picks_the_same_candidate(self):
         """Refinement screens its candidates in a pool when `jobs` > 1; the entry
         it returns must be the sequential one, byte for byte."""

@@ -1646,7 +1646,11 @@ def _enc_task(task):
 
 
 def _screen_task(task):
-    """Length of one refinement screening encode, for a worker process."""
+    """Length of one prefix screening encode, for a worker process.
+
+    Used by both `_probe_extra` and `_refine`: each is a batch of independent
+    encodes of the same PROBE_BYTES chunk, differing only in candidate.
+    """
     chunk, gx, gy, combo, sh, axis, ctxs = task
     return len(encode_lz(chunk, gx, gy, *combo, sh, axis=axis, ctxs=ctxs))
 
@@ -1723,20 +1727,36 @@ def _lz_search(resid: bytes, choices: bytes, axis: int, n: int, gx: int, gy: int
 
 
 def _probe_extra(resid: bytes, gx: int, gy: int, base, extras, shift_tries,
-                 axis: int = AXIS_NONE, ctxs=None) -> bool:
+                 axis: int = AXIS_NONE, ctxs=None, jobs: int | None = None) -> bool:
     """Do the extra candidates win on the first PROBE_BYTES of the residual?
 
     Matches only look back, so the first PROBE_BYTES of a candidate's stream is
     exactly what encoding that prefix produces: this asks the question the full
     search would answer, for a fraction of the price.  A tie is a skip - the
     extras have to actually win the prefix to earn a full-file search.
+
+    With `jobs` > 1 the encodes go to a pool of their own: one for the base
+    candidate and one per (extra, shift) pair, every one of them on the same
+    64 KiB prefix and independent of the rest.  Only the prefix's contexts are
+    pickled, not the whole file's, and base and extras are still compared by the
+    same single `<` in the same order, so the verdict is the serial one.
     """
     chunk = resid[:PROBE_BYTES]
     od, sb, lm, mm, sh = base
-    best_base = len(encode_lz(chunk, gx, gy, od, sb, lm, mm, sh, axis=axis,
-                              ctxs=ctxs))
-    best_extra = min(len(encode_lz(chunk, gx, gy, *c, s, axis=axis, ctxs=ctxs))
-                     for c in extras for s in _shifts_for(c[2], shift_tries))
+    pairs = [(c, s) for c in extras for s in _shifts_for(c[2], shift_tries)]
+    want = min(JOBS if jobs is None else jobs, 8)
+    if want > 1 and len(resid) >= PARALLEL_MIN and pairs:
+        from concurrent.futures import ProcessPoolExecutor
+        prefix_ctxs = None if ctxs is None else ctxs[:PROBE_BYTES]
+        tasks = [(chunk, gx, gy, (od, sb, lm, mm), sh, axis, prefix_ctxs)]
+        tasks += [(chunk, gx, gy, c, s, axis, prefix_ctxs) for c, s in pairs]
+        with ProcessPoolExecutor(max_workers=min(want, len(tasks))) as pool:
+            lengths = list(pool.map(_screen_task, tasks))
+        best_base, best_extra = lengths[0], min(lengths[1:])
+    else:
+        best_base = _screen_task((chunk, gx, gy, (od, sb, lm, mm), sh, axis, ctxs))
+        best_extra = min(_screen_task((chunk, gx, gy, c, s, axis, ctxs))
+                         for c, s in pairs)
     return best_extra < best_base
 
 
@@ -1845,7 +1865,7 @@ def lz_best(data: bytes, axis: int = AXIS_NONE, nx: int | None = None,
                 blob, combo, sh, _g = out[0]
                 t0 = time.perf_counter()
                 verdict = _probe_extra(resid, gx, gy, combo + (sh,), extras,
-                                       shift_tries, axis=axis, ctxs=ctxs)
+                                       shift_tries, axis=axis, ctxs=ctxs, jobs=jobs)
                 if spend is not None:
                     spend[PROBE_KEY] = spend.get(PROBE_KEY, 0.0) + time.perf_counter() - t0
             if gate is not None:

@@ -228,3 +228,55 @@ Part 36 - the lab page, connected to the engine
     py_compile serve_bench.py    clean
     curl / /simple /api/engine   200; raw body decodes; JSON has no container
     browser console              empty; /api/engine and /api/run both 200
+
+
+Part 39 - the size-grid prefix probe, under a pool
+==================================================
+
+  Part 35 left the probe as the biggest serial phase: 19 encodes (base +
+  6 extras x shift sets) of the same 64 KiB prefix, independent.
+
+  _probe_extra now takes lz_best's existing `jobs` and maps the batch through
+  _screen_task (the helper refinement already uses).  One pool, only the
+  prefix's contexts pickled, same single `<` comparison, same gate as the
+  others (jobs > 1 and residual >= PARALLEL_MIN).
+
+A/B, PHASE ONLY  (runs/probe_ab.py, serial/pool alternated, 2 each)
+-------------------------------------------------------------------
+  text.bin    serial 13.66 14.17 (13.92)   pool 7.40 7.30 (7.35)   1.89x
+              size grid kept: False, both
+  table.csv   serial 18.95 20.87 (19.91)   pool 9.75 10.32 (10.04) 1.98x
+              size grid kept: True, both
+
+  Same verdict everywhere: the probe decides whether the 12-candidate grid
+  is searched at all, so a changed decision would change the container.
+
+A/B, WHOLE FILE  (text.bin, --jobs 2, runs/probebase = tree before)
+-------------------------------------------------------------------
+  old first    before 29.24 s (probe 14.72 s)   after 24.30 s (8.27 s)
+  new first    before 32.29 s (15.88 s)         after 32.71 s (12.56 s)
+
+  Same two 40 473 B containers in all four runs, all round-tripped.
+  Probe bucket 15.3 -> 10.4 s mean; wall 30.8 -> 28.5 s, inside this host's
+  24-33 s spread.  The bucket is the result: ~5 s off a 30 s text.bin at
+  --jobs 2, where the probe is paid once per file.
+
+PHASE SPLIT AFTER  (runs/phase_probe.py --jobs 2, one run each)
+---------------------------------------------------------------
+  file        total   grid  refine  probe  rank   probe share
+  text.bin     27.0    7.9     6.4    8.9   3.7   33 %  (was 44 %)
+  table.csv    74.1   53.8     5.6   11.1   3.6   15 %  (was 17 %)
+
+  The host is faster today than for Part 35 (table's grid halved), so read
+  the shares, not the totals against that part.  The probe is no longer the
+  biggest serial phase on either file: the grid is, and it is already
+  parallel.  table.csv's 53.8 s grid is the Part 32 trade (12 candidates,
+  literal model 2 among them), not something this part touches.
+
+VERIFICATION
+------------
+  python3 tests.py              31 tests OK (13.0 s), incl. the new
+                                parallel-probe verdict test
+  MOC5_NO_C=1 python3 tests.py  31 run, 2 skipped, OK (16.2 s)
+  runs/probe_ab.py              identical verdicts
+  runs/probebase                same sizes, all round trips ok

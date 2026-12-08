@@ -105,7 +105,8 @@ The candidate search is the cost, and `--jobs N` (or `MOC5_JOBS`) spreads its en
 1.43x on two cores over `text.bin` + `table.csv`, with byte-identical containers, skipped below
 128 KiB where the hand-off costs more than it saves. Each grid starts its own pool; sharing one across a
 whole file was measured as a wash and reverted, because a pool costs only 0.01–0.14 s to start (Part 34).
-Refinement's 64 KiB screening encodes go to a pool of their own too, 1.4–1.6× on that phase (Part 35).
+Refinement's 64 KiB screening encodes go to a pool of their own too, 1.4–1.6× on that phase (Part 35),
+and so does the size-grid prefix probe, 1.9–2.0× (Part 39).
 `serve_bench.py --port 8000` serves the lab page at `/` (`lab/index.html`; `/simple` is the plain card
 page from Part 33) where you drop a file of your own, run MOC 5.0 and the browser's gzip/deflate on the
 same bytes, and download the smallest container (Parts 33–36).

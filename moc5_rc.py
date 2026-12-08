@@ -1645,6 +1645,42 @@ def _enc_task(task):
     return encode_lz(resid, gx, gy, od, sb, lm, mm, sh, axis=axis, ctxs=ctxs)
 
 
+class _Pool:
+    """One worker pool for a whole file.
+
+    `_lz_search` runs once per grid and once per geometry, and each call used to
+    start and tear down its own `ProcessPoolExecutor`, so the same two workers
+    were forked four times per file (two grids x two geometries) and the fork
+    cost was paid every time.  `lz_best_file` now owns one `_Pool` and threads
+    it down; the executor is created by the first grid that actually needs it, so
+    an input below `PARALLEL_MIN` still never forks, and it is shut down once,
+    after the last geometry.
+    """
+
+    def __init__(self, workers: int):
+        self.workers = max(1, workers)
+        self._pool = None
+
+    def map(self, tasks):
+        """Encode every task in another process, in submission order."""
+        if self._pool is None:
+            from concurrent.futures import ProcessPoolExecutor
+            self._pool = ProcessPoolExecutor(max_workers=self.workers)
+        return list(self._pool.map(_enc_task, tasks))
+
+    def close(self) -> None:
+        if self._pool is not None:
+            self._pool.shutdown(wait=True)
+            self._pool = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+        return False
+
+
 def _shifts_for(lit_mode: int, shift_tries) -> tuple:
     """The mixed literal models search the shift sets; older ones take the default."""
     return shift_tries if lit_mode >= 2 else (DEFAULT_SHIFTS,)
@@ -1653,7 +1689,7 @@ def _shifts_for(lit_mode: int, shift_tries) -> tuple:
 def _lz_search(resid: bytes, choices: bytes, axis: int, n: int, gx: int, gy: int,
                combos, shift_tries, cache: dict | None = None,
                spend: dict | None = None, ctxs=None, jobs: int | None = None,
-               par_key=None):
+               par_key=None, pool=None):
     """Smallest (blob, combo, shift) over `combos`.
 
     `cache` memoises encodes by candidate, which is how the default and size
@@ -1668,6 +1704,10 @@ def _lz_search(resid: bytes, choices: bytes, axis: int, n: int, gx: int, gy: int
     the selection loop below still runs in the original order, so a parallel
     grid returns the same container byte for byte.  Below PARALLEL_MIN the
     process hand-off costs more than it saves, so short inputs stay sequential.
+
+    `pool` is a `_Pool` shared across the grids and geometries of one file; when
+    it is omitted this call makes (and shuts down) a pool of its own, which is
+    what a direct `lz_best` caller gets.
     """
     specs = []
     for od, sb, lm, mm_len in combos:
@@ -1678,13 +1718,16 @@ def _lz_search(resid: bytes, choices: bytes, axis: int, n: int, gx: int, gy: int
     want = min(JOBS if jobs is None else jobs, len(specs))
     fresh: dict = {}
     if want > 1 and n >= PARALLEL_MIN and len(specs) > 1:
-        from concurrent.futures import ProcessPoolExecutor
         t0 = time.perf_counter()
         tasks = [(resid, gx, gy, od, sb, lm, mm, sh, axis, ctxs)
                  for _k, od, sb, lm, mm, sh in specs]
-        with ProcessPoolExecutor(max_workers=want) as pool:
-            for spec, stream in zip(specs, pool.map(_enc_task, tasks)):
-                fresh[spec[0]] = stream
+        if pool is not None:
+            streams = pool.map(tasks)
+        else:
+            with _Pool(want) as own:      # one grid, one pool, shut down at once
+                streams = own.map(tasks)
+        for spec, stream in zip(specs, streams):
+            fresh[spec[0]] = stream
         if spend is not None:
             bucket = PAR_KEY if par_key is None else par_key
             spend[bucket] = spend.get(bucket, 0.0) + time.perf_counter() - t0
@@ -1784,7 +1827,8 @@ def _refine(resid: bytes, choices: bytes, axis: int, n: int, gx: int, gy: int,
 def lz_best(data: bytes, axis: int = AXIS_NONE, nx: int | None = None,
             ny: int | None = None, grids=(LZ_COMBOS, LZ_COMBOS_SIZE),
             level: int = 9, shifts=None, spend: dict | None = None,
-            gate: dict | None = None, refine: bool = True, jobs: int | None = None):
+            gate: dict | None = None, refine: bool = True, jobs: int | None = None,
+            pool=None):
     """Best entry of each grid in `grids`, for one predictor geometry.
 
     Returns [(blob, combo, shift, (axis, gx, gy))] in the order of `grids`.
@@ -1795,7 +1839,8 @@ def lz_best(data: bytes, axis: int = AXIS_NONE, nx: int | None = None,
 
     With `refine`, each grid's winner is then improved by `_refine`, which
     searches min_match values and order neighbours the grid does not carry.
-    Pass `refine=False` to measure the grid alone.
+    Pass `refine=False` to measure the grid alone.  `pool` is the file-wide
+    `_Pool` from `lz_best_file`; without one each grid makes its own.
     """
     n = len(data)
     if axis == AXIS_NONE:
@@ -1810,7 +1855,7 @@ def lz_best(data: bytes, axis: int = AXIS_NONE, nx: int | None = None,
     geom = (axis, gx, gy)
     verdict = None if gate is None else gate.get("keep")
     out = [_lz_search(resid, choices, axis, n, gx, gy, grids[0], shift_tries, cache,
-                      spend, ctxs, jobs, (PAR_KEY, 0)) + (geom,)]
+                      spend, ctxs, jobs, (PAR_KEY, 0), pool) + (geom,)]
     for gi, combos in enumerate(grids[1:], 1):
         extras = tuple(c for c in combos if c not in grids[0])
         if extras and verdict is None:      # decide before paying, not after
@@ -1827,7 +1872,7 @@ def lz_best(data: bytes, axis: int = AXIS_NONE, nx: int | None = None,
                 gate["keep"] = verdict
         out.append(out[0] if extras and not verdict else
                    _lz_search(resid, choices, axis, n, gx, gy, combos, shift_tries,
-                              cache, spend, ctxs, jobs, (PAR_KEY, gi)) + (geom,))
+                              cache, spend, ctxs, jobs, (PAR_KEY, gi), pool) + (geom,))
     if not refine:
         return out
     refined: list = []
@@ -2077,6 +2122,7 @@ def lz_best_file(data: bytes, top: int = 1, grids=(LZ_COMBOS, LZ_COMBOS_SIZE),
     tried, and the caller ships the deflate fallback it would have chosen anyway.
     `ranked` hands in an existing `rank_predictors` result, so a caller that has
     already ranked the file does not pay for the proxy sweep a second time.
+    With `jobs` > 1 the whole file shares one worker pool (see `_Pool`).
     """
     if incompressible(data):
         return [None] * len(grids)
@@ -2084,13 +2130,20 @@ def lz_best_file(data: bytes, top: int = 1, grids=(LZ_COMBOS, LZ_COMBOS_SIZE),
         ranked = rank_predictors(data)
     geoms = [(axis, gx, gy) for _s, axis, gx, gy in ranked[:top]]
     geoms.append((AXIS_NONE, None, None))
+    want = JOBS if jobs is None else jobs
+    pool = _Pool(want) if want > 1 else None
     best = [None] * len(grids)
     gate: dict = {}             # filled with "keep" by the first geometry probed
-    for axis, gx, gy in geoms:
-        for i, entry in enumerate(lz_best(data, axis, gx, gy, grids, level=level,
-                                          spend=spend, gate=gate, jobs=jobs)):
-            if best[i] is None or len(entry[0]) < len(best[i][0]):
-                best[i] = entry
+    try:
+        for axis, gx, gy in geoms:
+            for i, entry in enumerate(lz_best(data, axis, gx, gy, grids, level=level,
+                                              spend=spend, gate=gate, jobs=jobs,
+                                              pool=pool)):
+                if best[i] is None or len(entry[0]) < len(best[i][0]):
+                    best[i] = entry
+    finally:
+        if pool is not None:
+            pool.close()        # once per file, not once per grid per geometry
     return best
 
 

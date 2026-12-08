@@ -74,3 +74,46 @@ NOT DONE
   Refinement and ranking stay serial (the serial third now bounds the search).
   A pool is created per grid per geometry rather than shared across the file,
   so the fork cost is paid several times.  No size changes anywhere.
+
+
+Part 34 - one pool per file, and the page in a browser
+=====================================================
+
+The NOT DONE item above is done; what it was worth is below.
+
+WHAT ONE POOL COSTS TO START (measured, this host)
+--------------------------------------------------
+  fork 2 workers + one 4 KB encode:  0.141 s cold, then 0.019 s, 0.009 s
+  per file:  one grid over two geometries   2 pools -> 1   (~0.1 s saved)
+             --grid both, 2 grids x 2 geoms 4 pools -> 1   (~0.3 s saved)
+  Under 1 % of a 20-30 s file.  Part 33's "pays the fork cost several times
+  per file" was true and was worth a tenth to a third of a second.
+
+INTERLEAVED A/B  (opt_bench.py --jobs 2, old = runs/poolbase at 6dc8df8)
+------------------------------------------------------------------------
+  enc s, old and new alternated so drift cannot masquerade as a result:
+
+    text.bin    per-grid 22.7, 20.5      one pool 20.4, 20.5
+    table.csv   per-grid 25.1, 23.3      one pool 26.4, 26.3   (old first)
+    table.csv   per-grid 26.7, 31.5      one pool 25.2, 31.6   (new first)
+
+  The sign flips with the order; two runs of ONE build differ 23.3 -> 31.6 s
+  on identical bytes.  Verdict: a wash.  Kept as less work, not as a speedup.
+  Sizes and containers identical in every run.
+
+  The naive first A/B, new build timed first: text 27.4 vs 24.2, table 30.0
+  vs 27.2 - a 10 % "regression" that the alternation dissolves.  Recorded
+  because that is the number a single pair would have published.
+
+UPLOAD PAGE, CLICKED THROUGH (cloud browser, this chat's preview origin)
+-----------------------------------------------------------------------
+  file chooser  60 000 B text -> 16 736 B  72.1 %  enc 8.89 s (7.28 s search)
+                dec 0.312 s  roundtrip byte-identical   workers 1 (no pool)
+  drag and drop 176 000 B text ->     67 B 100.0 %  enc 7.20 s (3.43 s search)
+                dec 0.133 s  roundtrip byte-identical   workers 2 (pool used)
+  deflate -9 on the same bytes: 16 940 B and 502 B.
+  screenshot: runs/upload_page.png (gitignored)
+
+  Rough edge: the drop zone estimates 30 s per 150 KB, so it announced
+  "about 34 s" for a 176 KB file that took 8.3 s (one repeated line).  An
+  estimate, labelled "about"; left alone.

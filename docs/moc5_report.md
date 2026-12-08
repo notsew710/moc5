@@ -3209,6 +3209,102 @@ geometries is the obvious next step and is not implemented.  Nothing here change
 - `serve_bench.py` on port 8000 - page 200, a 60 KB upload returns `ok: true` with 16 736 packed bytes,
   a truncated body returns 400, `search_s` reports 8.82 s rather than 0.
 
+## Part 34. One pool per file, and the page seen in a browser
+
+### 1. The change Part 33 named and did not make
+
+Part 33 closed with the observation that worker processes are "started per grid and per geometry rather
+than kept in a pool across the whole file, so `jobs 2` also pays the fork cost several times per file".
+That is now fixed in the shape it described. `lz_best_file` owns a `_Pool`, threads it through `lz_best`
+and `_lz_search`, the executor is created by the first grid that actually needs one — an input below
+`PARALLEL_MIN` still never forks — and it is shut down once, in a `finally`, after the last geometry.
+A direct `lz_best` caller (the tests, `compress_lz`) still gets a pool of its own for that one search, so
+nothing outside this path changed.
+
+The first thing worth measuring was how much there was to win. A two-worker executor plus one 4 KB
+encode costs 0.141 s cold and 0.019 s, 0.009 s warm on this host. One grid over two geometries went from
+two pools to one, so the redundant work removed is about a tenth of a second; `--grid both` (two grids,
+two geometries) went from four to one, roughly a third of a second. Against a 20–30 s file that is 1 %
+at best before any noise is considered.
+
+### 2. Interleaved A/B: the honest answer is a wash
+
+`opt_bench.py --jobs 2` against a copy of the tree from `6dc8df8` (`runs/poolbase`), old and new
+alternated so that host drift cannot be read as a result. `enc s` per run:
+
+| file | per-grid pools (before) | one pool (after) |
+| :--- | :--- | :--- |
+| `text.bin` | 22.7, 20.5 | 20.4, 20.5 |
+| `table.csv`, old run first | 25.1, 23.3 | 26.4, 26.3 |
+| `table.csv`, new run first | 26.7, 31.5 | 25.2, 31.6 |
+
+The two `table.csv` blocks disagree in sign until the order is swapped, and that is the whole finding:
+the effect is smaller than this host's drift between two runs of one build (23.3 s to 31.6 s on identical
+bytes). Containers are identical byte for byte in every run; nothing here changes a size.
+
+The first, naive A/B is worth recording, because the wrong answer is one run away: with the new build
+timed first, `text.bin` read 27.4 s against the old build's 24.2 s and `table.csv` 30.0 against 27.2 — a
+10 % "regression" that the interleaved runs dissolve. The build that is timed first in a back-to-back
+pair is the one that pays, whatever the cause is on a shared box; the alternation is what removes it
+from the question.
+
+The shared pool is kept, and reported as *less work* rather than *faster*: one executor, one shutdown,
+no idle-worker churn between geometries. On a host with more cores than this one the fork cost is the
+same but a file would be split further, so it would buy more; here it buys nothing measurable, and that
+is the number that goes in the record.
+
+### 3. The upload page, clicked through
+
+Part 33 shipped `serve_bench.py` and said plainly that the page itself had never been opened. It has
+now, in a real browser on this chat's preview origin, both ways of giving it a file:
+
+| path | upload | packed | ratio | encode | decode | round trip |
+| :--- | ---: | ---: | ---: | ---: | ---: | :--- |
+| file chooser | 60 000 B of text | 16 736 B | 72.1 % | 8.89 s (7.28 s searching) | 0.312 s | byte-identical |
+| drag and drop | 176 000 B of text | 67 B | 100.0 % | 7.20 s (3.43 s searching) | 0.133 s | byte-identical |
+
+The 60 KB upload reproduces Part 33's figure exactly (16 736 B), through the sequential path, because
+that input is below `PARALLEL_MIN`. The 176 KB drop ran with workers set to 2 and went through the
+pool. Both round-trip verdicts are the codec's own. The page's `deflate -9` comparison read 16 940 B on
+the first file — 1.2 % larger than the codec's container — and 502 B on the second, where the codec is
+7.5× smaller than deflate on the same bytes.
+
+One rough edge that the screenshot shows: the drop zone's estimate is a size heuristic (30 s per
+150 KB) and it announced "about 34 s" for a 176 KB file that took 8.3 s, because that file is 140 KB of
+one repeated line. It is labelled "about" and is not a prediction; a content-aware estimate would be a
+better lie-detector than a better estimate, and is not worth the code.
+
+### 4. `results/lz_results.txt` regenerated
+
+That file was still run 7, taken on `6021ce9`. Its sizes were exact — Part 32 removed only candidates
+that never won, so every container was byte-identical — but its `enc s` column predated the cut and its
+header named the old eight-candidate default grid. It is now this run of `python3 moc5_rc.py lzbench`,
+level 9, both grids, one repeat, nothing else on the host:
+
+| | run 7 (`6021ce9`) | this run |
+| :--- | ---: | ---: |
+| search, default grid | 289 s | 120 s |
+| search, size grid | 402 s | 317 s |
+| total bench | 466.6 s | 390.8 s |
+
+Every size in it is byte-identical to the previous file: all ten rows agree on bytes, zlib, lzma,
+pred+deflate and rolz, and on the configuration, shift set, axis and shape each one chose, and all ten
+round-tripped. The decode column reads about 15 % lower across the board, `raster.bin` and
+`volume3d.bin` included even though this pass never touched their containers — that is the host, not a
+change, and it is why the file's own note says the sizes are the part to trust.
+
+### Verification
+
+- `python3 tests.py` — 30 tests OK (was 29), including the new
+  `test_one_pool_serves_a_whole_file`, which forces a pool with `PARALLEL_MIN = 1`, counts the pools
+  `lz_best_file` creates (exactly one across two grids and two geometries), checks both grids encoded
+  through it, and compares the result with the sequential run byte for byte.
+- `opt_bench.py --jobs 2` against `runs/poolbase` (the `6dc8df8` tree), old and new alternated — the
+  table in section 2; `sizes identical on every file: True`, all round trips ok.
+- The upload page in a real browser on this chat's preview origin — section 3; both the file chooser and
+  a synthetic `drop` event produced `byte-identical` results, and the screenshot is `runs/upload_page.png`.
+- `python3 moc5_rc.py lzbench` over the corpus — section 4; 390.8 s, ten rows, ten `roundtrip=ok`.
+
 ## Verification
 
 `python3 tests.py` — 27 tests, OK. `MOC5_NO_C=1 python3 tests.py` — 27 run, 2 skipped, OK.

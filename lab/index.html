@@ -728,10 +728,23 @@ $("run").addEventListener("click", async () => {
       await currentFile.arrayBuffer()
     );
     const rows = [];
+    // The search is slow and grows with the file: about 8 s for 60 KB at two
+    // workers, minutes for a photograph.  Show an estimate, then a clock, so a
+    // long search does not look like a frozen page.
+    const estimate = Math.max(
+      2, Math.round(input.length / 150000 * 20));
+    const engineStart = performance.now();
     setStatus(
-      "Compressing with MOC 5.0 (the search runs on this host)",
-      10
-    );
+      "MOC 5.0: about " + estimate + " s of search for " +
+      fmt(input.length), 5);
+    const ticker = setInterval(() => {
+      const secs = Math.round(
+        (performance.now() - engineStart) / 1000);
+      setStatus(
+        "MOC 5.0 is searching — " + secs + " s so far, about " +
+        estimate + " s expected",
+        Math.min(45, 5 + 40 * secs / estimate));
+    }, 1000);
     try {
       rows.push(await engineRow(input, currentFile.name));
     } catch (error) {
@@ -739,6 +752,8 @@ $("run").addEventListener("click", async () => {
         name: "MOC 5.0", size: null, ms: null,
         verify: false, note: "engine: " + error.message
       });
+    } finally {
+      clearInterval(ticker);
     }
     const formats = ["gzip", "deflate"];
     for (let i = 0; i < formats.length; i++) {

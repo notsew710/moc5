@@ -81,6 +81,33 @@ AGAINST ZIP, GZIP AND BROTLI  (same files and machine; Brotli 1.2.1 q11)
     moc5 search about 7.5 KB/s
     moc5 stream (deflate 6, 1 MiB blocks) 32.3 MB/s on the 1 GiB text file
 
+WINNER CHART  (sizes above; 1st = 3 points, 2nd = 2, 3rd = 1)
+---------------------------------------------------------------
+  The seven files that compress.  PNG, ZIP-file, GZIP-file and random data are
+  a tie (within 0.3 %), so they are not scored.
+
+  file       1st                 2nd                3rd
+  PNG        Brotli 11 166167    MOC5 170050        GZIP 9 172189
+  PDF        Brotli 11   2340    MOC5   3440        GZIP 9   4549
+  JSON       Brotli 11   8356    MOC5  10194        GZIP 9  12516
+  text       Brotli 11  36968    MOC5  40473        GZIP 9  43932
+  CSV        Brotli 11  14599    MOC5  17087        GZIP 9  42906
+  raster     MOC5     112853    Brotli 11 148342   GZIP 9 180515
+  volume3d   MOC5      10513    Brotli 11  31747   GZIP 9  74229
+
+  codec          1st  2nd  3rd  points
+  Brotli 11        5    2    0      19
+  MOC5             2    5    0      16
+  GZIP 9           0    0    7       7
+  ZIP 9            0    0    0       0
+  MOC5 stream      0    0    0       0
+
+  MOC5 is second on all five files it does not win, and first on the two
+  geometric ones.  Its edge there is large: 24 % under Brotli on the raster and
+  67 % on the volume.  Brotli 11 pays for its five wins with 0.7-0.8 MB/s of
+  encode; MOC5's search is slower still (about 7.5 KB/s), and MOC5 stream is
+  never in the top three because it is deflate level 6.
+
 LIMITS
 ------
   - the lab page still caps an upload at 4 MiB (it reads the file into an ArrayBuffer)

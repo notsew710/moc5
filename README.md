@@ -106,8 +106,9 @@ The candidate search is the cost, and `--jobs N` (or `MOC5_JOBS`) spreads its en
 128 KiB where the hand-off costs more than it saves. Each grid starts its own pool; sharing one across a
 whole file was measured as a wash and reverted, because a pool costs only 0.01–0.14 s to start (Part 34).
 Refinement's 64 KiB screening encodes go to a pool of their own too, 1.4–1.6× on that phase (Part 35).
-`serve_bench.py --port 8000` serves a local page where you drop a file of your own and get the same
-numbers for it, checked in a browser through both the file chooser and drag-and-drop (Parts 33–34).
+`serve_bench.py --port 8000` serves the lab page at `/` (`lab/index.html`; `/simple` is the plain card
+page from Part 33) where you drop a file of your own, run MOC 5.0 and the browser's gzip/deflate on the
+same bytes, and download the smallest container (Parts 33–36).
 After the grid picks a winner, the encoder refines it: the min_match values (2, 4, 5, 7, 8) and order
 neighbours the winning candidate did not carry are screened on a 64 KB prefix, and the one that wins
 that prefix is full-encoded and kept only if the stream is smaller (report Part 31). That is what
@@ -206,6 +207,7 @@ speed.py           throughput against zlib level 9, per file and per corpus
 codec_compare.py   sizes and speeds against the field, MOC5 timed in, host-calibrated
 board/             results browser: leaderboard page + live codec test (stdlib only)
 moc5_lab.html      3D lab: load a file, see the volume, sweep it, measure deflate sizes
+lab/index.html     the served lab page: drop a file, run MOC 5.0 against gzip/deflate, download
 docs/moc5_report.md  full write-up: design, measurements, bugs found, next steps
 results/*.txt      raw output of the benchmarks (deflate, ROLZ, speed, codec comparison)
 ```
@@ -225,6 +227,16 @@ model and minimum match length. `nz` is derived as `ceil(n / (nx·ny))`.
 
 Nothing is transmitted for the probability models: every counter starts at ½ and adapts, so model
 cost is zero on small inputs.
+
+## The served lab page
+
+`lab/index.html` is what `serve_bench.py` serves at `/`: a drop zone, a canvas preview of the sampled
+bytes, and one table with MOC 5.0 next to GZIP and Deflate on the same file. The status pill comes from
+`GET /api/engine`, and the MOC row and its download come from `POST /api/run?raw=1`, which returns the
+container with its measurements in `X-MOC-*` headers so the search is paid for once. The browser's own
+codecs run locally through `CompressionStream`. Checked in a browser on this chat's preview: 60 000 B of
+`table.csv` → 8 017 B in 7 987 ms, byte-identical, against 17.6 KB for gzip (report Part 36) — 2.2×
+smaller and three orders of magnitude slower.
 
 ## The 3D lab
 

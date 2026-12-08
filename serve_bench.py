@@ -9,6 +9,13 @@ decodes the container it would ship, and answers with the measurements: packed
 and unpacked size, encode and decode seconds, MB/s, the winning configuration,
 and whether the round trip matched.
 
+`/` serves `lab/index.html` (the 3D lab page) when it is present, `/simple` the
+single-page benchmark built into this file, and `/api/engine` reports what the
+engine is, so a page can say whether it is connected.  `/api/run` answers JSON;
+`?raw=1` answers the container bytes with the measurements in `X-MOC-*`
+headers, so a page that wants the compressed file does not pay for the search
+twice.
+
 Search time grows with the file: about 30 s per 150 KB on the default grid on a
 laptop-class core, so the upload cap is deliberately small.  A truncated upload
 is refused rather than timed, because "byte-identical" on half a file is a lie.
@@ -17,15 +24,18 @@ from __future__ import annotations
 
 import argparse
 import json
+import platform
 import time
 import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 import moc5_rc as M
 
 MAX_BYTES = 4 << 20            # ~13 minutes of search at the top end: a demo cap
 READ_TIMEOUT = 120             # a client that stalls mid-body must not hold a thread
+LAB = Path(__file__).resolve().parent / "lab" / "index.html"
 
 
 def search_seconds(spend: dict) -> float:
@@ -73,6 +83,20 @@ def run(data: bytes, grid: str = "default", top: int = 1, jobs: int = 1) -> dict
         "jobs": max(1, min(jobs, 8)),
         "ok": out == data,
         "zlib": len(zblob) + M.HEADER.size,
+        "container": blob,
+    }
+
+
+def engine_info() -> dict:
+    """What the page needs to say whether it is talking to the real engine."""
+    return {
+        "name": "MOC 5.0",
+        "python": platform.python_version(),
+        "workers": M.JOBS,              # CLI default; a request may ask for more
+        "grids": {name: sum(len(g) for g in grids)
+                  for name, grids in M.GRIDS.items()},
+        "c_core": bool(M._lit_c_lib()),
+        "max_bytes": MAX_BYTES,
     }
 
 
@@ -214,11 +238,14 @@ class Handler(BaseHTTPRequestHandler):
     server_version = "moc5-bench"
     timeout = READ_TIMEOUT
 
-    def _send(self, code: int, body: bytes, ctype: str = "text/html; charset=utf-8"):
+    def _send(self, code: int, body: bytes, ctype: str = "text/html; charset=utf-8",
+              extra: dict | None = None):
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        for key, value in (extra or {}).items():
+            self.send_header(key, value)
         self.end_headers()
         try:
             self.wfile.write(body)
@@ -226,8 +253,16 @@ class Handler(BaseHTTPRequestHandler):
             pass                     # the client left; nothing to report to it
 
     def do_GET(self):
-        if urlparse(self.path).path in ("/", "/index.html"):
+        path = urlparse(self.path).path
+        if path in ("/", "/index.html", "/lab", "/lab/"):
+            if LAB.is_file():                 # the 3D lab page, when checked out
+                self._send(200, LAB.read_bytes())
+            else:
+                self._send(200, PAGE.encode())
+        elif path == "/simple":
             self._send(200, PAGE.encode())
+        elif path == "/api/engine":
+            self._send(200, json.dumps(engine_info()).encode(), "application/json")
         else:
             self._send(404, b"not found", "text/plain")
 
@@ -245,6 +280,7 @@ class Handler(BaseHTTPRequestHandler):
         if len(data) != length:      # aborted upload: never certify half a file
             return self._send(400, f"short upload: got {len(data)} of {length} bytes",
                               "text/plain")
+        raw = q.get("raw", ["0"])[0] == "1"
         grid = q.get("grid", ["default"])[0]
         if grid not in M.GRIDS:
             return self._send(400, b"unknown grid", "text/plain")
@@ -258,6 +294,20 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as exc:                      # report, do not 500 blindly
             return self._send(500, f"codec error: {exc}".encode(), "text/plain")
         res["name"] = q.get("name", ["upload.bin"])[0][:120]
+        if raw:            # the container itself, measurements in the headers
+            self._send(200, res["container"], "application/octet-stream", {
+                "X-MOC-Bytes": str(res["bytes"]),
+                "X-MOC-Packed": str(res["packed"]),
+                "X-MOC-Enc-Ms": f"{res['enc_s'] * 1000:.1f}",
+                "X-MOC-Dec-Ms": f"{res['dec_s'] * 1000:.1f}",
+                "X-MOC-Ok": "1" if res["ok"] else "0",
+                "X-MOC-Deflate": str(res["zlib"]),
+                "X-MOC-Jobs": str(res["jobs"]),
+                "X-MOC-Grid": res["grid"],
+                "X-MOC-Name": res["name"].encode("ascii", "replace").decode(),
+            })
+            return
+        res.pop("container", None)      # bytes are not JSON; ?raw=1 carries them
         self._send(200, json.dumps(res).encode(), "application/json")
 
     def log_message(self, fmt, *args):

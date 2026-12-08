@@ -192,3 +192,39 @@ VERIFICATION
   runs/phase_probe.py           every grid decoded back to its input
   runs/refine_ab.py             pooled container identical to serial
   runs/e2e_one.py               4 whole-file runs, same sizes, ok
+
+
+Part 36 - the lab page, connected to the engine
+==============================================
+
+  lab/index.html is served at / by serve_bench.py; /simple keeps Part 33's
+  card page, /lab is an alias for /.
+
+  GET  /api/engine    -> name, python, workers, candidates per grid, c_core,
+                         max_bytes; the page's pill reads it on load.
+  POST /api/run?raw=1 -> container bytes as the body, measurements in
+                         X-MOC-* headers, so the page can offer the download
+                         without paying for the search twice.  JSON is the
+                         default and never carries the container.
+
+  Page: layout, CSS, canvas preview, drag-and-drop unchanged.  Pill and note
+  from /api/engine; Run asks the engine (2 workers) then gzip/deflate locally;
+  table from all three; download is the smallest container (.moc5 when the
+  engine wins).  Throughput fixed: bytes/ms, not bytes/ms/1048576 (the old
+  formula under-read gzip's 49 MB/s as 0.03 MB/s).
+
+  BROWSER RUN  (cloud browser, 60 000 B of table.csv, file chooser)
+  ----------------------------------------------------------------
+    MOC 5.0 (engine, 2 workers)   8 017 B (7.83 KB)   7 987 ms   PASS
+    GZIP (browser)               18 062 B (17.64 KB)  1.20 ms   PASS
+    Deflate (browser)            18 052 B (17.63 KB)  1.10 ms   PASS
+
+    downloaded sample60k.csv.moc5 (8 017 B) -> decompress_lz gives back the
+    60 000 input bytes exactly.  2.2x smaller than either browser codec;
+    7.5 KB/s against gzip's ~49 MB/s.  Both numbers are the result.
+
+  VERIFICATION
+    python3 tests.py             30 tests OK (no codec code touched)
+    py_compile serve_bench.py    clean
+    curl / /simple /api/engine   200; raw body decodes; JSON has no container
+    browser console              empty; /api/engine and /api/run both 200

@@ -3408,6 +3408,68 @@ not attempt it; the table here is the case for doing so next.
 - `runs/refine_ab.py` — section 3; the pooled container is identical to the serial one on both files.
 - `runs/e2e_one.py` — section 3; the four whole-file runs produced identical sizes and round-tripped.
 
+## Part 36. The lab page, connected to the engine
+
+### 1. What was missing
+
+The 3D lab page was static: a canvas preview of the sampled bytes, a comparison table whose MOC row
+read "Waiting for actual engine integration", and GZIP/Deflate run in the browser through
+`CompressionStream`. The codec is Python, so the browser cannot run it; the page needs an HTTP
+endpoint, and `serve_bench.py` already had one — `POST /api/run` returns packed and unpacked size,
+encode and decode seconds, the winning configuration and a round-trip verdict, from the same pipeline
+`compress` ships.
+
+Two additions made the page's own design possible:
+
+- `GET /api/engine` returns what the engine is — name, Python version, default workers, candidate
+  count per grid, whether the C literal core is loaded, the upload cap. The status pill asks it on
+  load: "ENGINE CONNECTED · MOC 5.0" when it answers, "ENGINE OFFLINE" plus the reason when it does not.
+- `POST /api/run?...&raw=1` returns the container itself as the body, with the measurements in
+  `X-MOC-*` headers. A page that offers the compressed file as a download would otherwise have to run
+  the search twice, once for the numbers and once for the bytes. `raw` absent keeps the JSON answer,
+  and the container is stripped from it either way, because bytes are not JSON.
+
+`/` now serves `lab/index.html`; `/simple` keeps the single-file card page from Part 33, and `/lab` is
+an alias for `/`.
+
+### 2. The page
+
+The layout, CSS, drop zone, canvas and drag-and-drop are as written. The wiring: the pill and note come
+from `/api/engine`; Run asks the engine first (2 workers), then runs GZIP and Deflate locally; the table
+is rebuilt from all three rows; the download is the smallest container, named `.moc5` when the engine
+wins; "Reconstruction" is PASS only when every codec that ran round-tripped.
+
+One bug in the page as written: throughput divided bytes-by-milliseconds by 1048576, which is a
+thousand times too small — GZIP's 60 KB in 1.2 ms would have read 0.03 MB/s instead of 49 MB/s. It is
+now bytes/ms, reported as KB/s below 1 MB/s, which is where this engine lives.
+
+### 3. Checked in a browser
+
+Cloud browser on this chat's preview origin, `lab/index.html` served by `serve_bench.py --port 3000`,
+60 000 B of `table.csv` through the file chooser:
+
+| codec | compressed | encode | round trip |
+| :--- | ---: | ---: | :--- |
+| MOC 5.0 (engine, 2 workers) | 8 017 B (7.83 KB) | 7 987 ms | PASS |
+| GZIP (browser) | 18 062 B (17.64 KB) | 1.20 ms | PASS |
+| Deflate (browser) | 18 052 B (17.63 KB) | 1.10 ms | PASS |
+
+The container the page offered, `sample60k.csv.moc5`, is 8 017 B and `moc5_rc.decompress_lz` returns
+the 60 000 input bytes exactly. So the page's MOC row is the engine's own container, not a size
+estimate: 2.2× smaller than either browser codec on this file, and about 7.5 KB/s against gzip's
+~49 MB/s. Both directions belong in the record; the search is six candidate encodes plus refinement,
+not a streaming coder.
+
+### Verification
+
+- `python3 tests.py` — 30 tests OK; no codec code changed in this part, only `serve_bench.py` and the
+  page. `python3 -m py_compile serve_bench.py` is clean.
+- `curl` against the running server: `/`, `/simple` and `/api/engine` 200; `POST /api/run?raw=1`
+  returns 8 017 B with `X-MOC-Packed: 8017`, `X-MOC-Ok: 1`, and the body decodes to the input; the JSON
+  mode returns the same numbers with no `container` key.
+- The browser run above, with the browser console empty and both fetches 200. The page's 3D preview and
+the validation of `moc5_lab.html` are unchanged by this part.
+
 ## Verification
 
 `python3 tests.py` — 30 tests, OK (13–14 s here). `MOC5_NO_C=1 python3 tests.py` — 30 run, 2 skipped,

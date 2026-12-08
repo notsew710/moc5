@@ -156,6 +156,41 @@ body {
   color: var(--muted);
   font-size: 13px;
 }
+.samples {
+  margin-top: 12px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.samples-label {
+  display: block;
+  margin-bottom: 6px;
+}
+.chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.chip {
+  border: 1px solid #24405c;
+  background: #0d1a29;
+  color: #cfe9ff;
+  border-radius: 99px;
+  padding: 6px 10px;
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+.chip:hover {
+  border-color: var(--cyan);
+  color: var(--cyan);
+}
+.chip:disabled {
+  opacity: .5;
+}
+.chip span {
+  color: #7f96ad;
+  margin-left: 6px;
+}
 .visual {
   height: 300px;
   position: relative;
@@ -293,6 +328,10 @@ td.fail {
   </label>
   <div class="filemeta" id="filemeta">
     No file selected.
+  </div>
+  <div class="samples" id="samples">
+    <span class="samples-label">No dialog? Pick a sample from this host:</span>
+    <div class="chips" id="chips"></div>
   </div>
   <div class="row section">
     <button class="btn" id="run" disabled>
@@ -583,6 +622,63 @@ async function engineRow(bytes, name) {
     ext: "moc5"
   };
 }
+// Choosing a file without the native dialog: the engine lists its corpus,
+// the page fetches the bytes, and a File is built from them.  This works in
+// a sandboxed frame, where the file picker can be blocked outright.
+async function loadSamples() {
+  try {
+    const response = await fetch(
+      "/api/samples", { cache: "no-store" });
+    if (!response.ok) {
+      throw new Error("HTTP " + response.status);
+    }
+    const data = await response.json();
+    const box = $("chips");
+    box.innerHTML = "";
+    for (const file of data.files) {
+      const chip = document.createElement("button");
+      chip.className = "chip";
+      chip.type = "button";
+      chip.textContent =
+        file.name.replace(/^(corpus|holdout)\//, "");
+      const size = document.createElement("span");
+      size.textContent = fmt(file.bytes);
+      chip.appendChild(size);
+      chip.addEventListener(
+        "click", () => takeSample(file, chip));
+      box.appendChild(chip);
+    }
+  } catch (error) {
+    $("samples").style.display = "none";
+  }
+}
+async function takeSample(file, chip) {
+  chip.disabled = true;
+  setStatus("Loading " + file.name + " from the host", 5);
+  try {
+    const response = await fetch(
+      "/api/samples/" + encodeURI(file.name),
+      { cache: "no-store" });
+    if (!response.ok) {
+      throw new Error("HTTP " + response.status);
+    }
+    const blob = await response.blob();
+    const total = Number(
+      response.headers.get("X-Sample-Total") || blob.size);
+    const short = file.name.split("/").pop();
+    const name = blob.size < total
+      ? short + ".first-" + blob.size + "B"
+      : short;
+    selectFile(new File(
+      [blob], name, { type: "application/octet-stream" }));
+    setStatus(
+      "Loaded " + name + " — " + fmt(blob.size) +
+      (blob.size < total ? " of " + fmt(total) : "") + ".", 0);
+  } catch (error) {
+    setStatus("Could not load the sample: " + error.message, 0);
+  }
+  chip.disabled = false;
+}
 // Load selected file.
 function selectFile(file) {
   if (!file) return;
@@ -724,6 +820,7 @@ $("reset").addEventListener("click", () => {
   setStatus("Waiting for a file.", 0);
 });
 probeEngine();
+loadSamples();
 draw(0);
 </script>
 </body>

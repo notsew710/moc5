@@ -29,13 +29,16 @@ import time
 import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 import moc5_rc as M
 
 MAX_BYTES = 4 << 20            # ~13 minutes of search at the top end: a demo cap
 READ_TIMEOUT = 120             # a client that stalls mid-body must not hold a thread
 LAB = Path(__file__).resolve().parent / "lab" / "index.html"
+ROOT = Path(__file__).resolve().parent
+SAMPLE_DIRS = ("corpus", "holdout")     # only these two, never a path from a client
+SAMPLE_LIMIT = 60_000         # prefix served by default: seconds, not minutes, to compress
 
 
 def search_seconds(spend: dict) -> float:
@@ -85,6 +88,27 @@ def run(data: bytes, grid: str = "default", top: int = 1, jobs: int = 1) -> dict
         "zlib": len(zblob) + M.HEADER.size,
         "container": blob,
     }
+
+
+def samples() -> list[dict]:
+    """The corpus files this host can hand the page without a file dialog."""
+    out = []
+    for folder in SAMPLE_DIRS:
+        d = ROOT / folder
+        if not d.is_dir():
+            continue
+        for p in sorted(d.iterdir()):
+            if p.is_file() and p.suffix.lower() in (".bin", ".csv", ".txt"):
+                out.append({"name": f"{folder}/{p.name}", "bytes": p.stat().st_size})
+    return out
+
+
+def sample_path(name: str) -> Path | None:
+    """Resolve `corpus/x.bin` inside the repo, or None.  No traversal."""
+    p = (ROOT / unquote(name)).resolve()
+    if p.parent.name not in SAMPLE_DIRS or ROOT not in p.parents or not p.is_file():
+        return None
+    return p
 
 
 def engine_info() -> dict:
@@ -244,6 +268,10 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        # A page in a sandboxed frame without allow-same-origin has an opaque
+        # origin, so even its own API calls are cross-origin.  The server is a
+        # local dev tool, so it answers them.
+        self.send_header("Access-Control-Allow-Origin", "*")
         for key, value in (extra or {}).items():
             self.send_header(key, value)
         self.end_headers()
@@ -251,6 +279,15 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(body)
         except (BrokenPipeError, ConnectionResetError):
             pass                     # the client left; nothing to report to it
+
+    def do_OPTIONS(self):
+        self.send_response(204)
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self.send_header("Access-Control-Max-Age", "600")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
 
     def do_GET(self):
         path = urlparse(self.path).path
@@ -263,6 +300,18 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200, PAGE.encode())
         elif path == "/api/engine":
             self._send(200, json.dumps(engine_info()).encode(), "application/json")
+        elif path == "/api/samples":
+            self._send(200, json.dumps({"files": samples()}).encode(), "application/json")
+        elif path.startswith("/api/samples/"):
+            p = sample_path(path[len("/api/samples/"):])
+            if p is None:
+                return self._send(404, b"no such sample", "text/plain")
+            total = p.stat().st_size
+            data = p.read_bytes()[:SAMPLE_LIMIT]
+            self._send(200, data, "application/octet-stream",
+                       {"X-Sample-Bytes": str(len(data)),
+                        "X-Sample-Total": str(total),
+                        "Access-Control-Expose-Headers": "X-Sample-Bytes, X-Sample-Total"})
         else:
             self._send(404, b"not found", "text/plain")
 
@@ -305,6 +354,9 @@ class Handler(BaseHTTPRequestHandler):
                 "X-MOC-Jobs": str(res["jobs"]),
                 "X-MOC-Grid": res["grid"],
                 "X-MOC-Name": res["name"].encode("ascii", "replace").decode(),
+                "Access-Control-Expose-Headers":
+                    "X-MOC-Bytes, X-MOC-Packed, X-MOC-Enc-Ms, X-MOC-Dec-Ms, "
+                    "X-MOC-Ok, X-MOC-Deflate, X-MOC-Jobs, X-MOC-Grid, X-MOC-Name",
             })
             return
         res.pop("container", None)      # bytes are not JSON; ?raw=1 carries them

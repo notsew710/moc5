@@ -234,7 +234,9 @@ cost is zero on small inputs.
 bytes, and one table with MOC 5.0 next to GZIP and Deflate on the same file. The status pill comes from
 `GET /api/engine`, and the MOC row and its download come from `POST /api/run?raw=1`, which returns the
 container with its measurements in `X-MOC-*` headers so the search is paid for once. The browser's own
-codecs run locally through `CompressionStream`. Checked in a browser on this chat's preview: 60 000 B of
+codecs run locally through `CompressionStream`. If the frame blocks the file dialog, the page lists the
+engine's corpus and loads one of those files with `fetch`, so a file can still be chosen (Part 38).
+Checked in a browser on this chat's preview: 60 000 B of
 `table.csv` → 8 017 B in 7 987 ms, byte-identical, against 17.6 KB for gzip (report Part 36) — 2.2×
 smaller and three orders of magnitude slower.
 

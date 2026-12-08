@@ -3534,6 +3534,56 @@ and a new decoder path, not a reordering, and it is not attempted here.
 - No engine code changed in this part, so `python3 tests.py` was not re-run for it; the working tree
   is the Part 35/36 tree plus this record. Raw output is `results/shapes_results.txt`.
 
+## Part 38. Choosing a file with no native dialog, inside a sandboxed frame
+
+### 1. The problem
+
+The page's picker is the OS file dialog. An `<iframe sandbox>` can suppress it, and a preview panel embeds
+the page that way. Measured here in Chromium: in `sandbox="allow-scripts"` a click on the drop zone
+produces no chooser at all, so the page had exactly one way in — drag and drop.
+
+### 2. The path that needs no dialog
+
+`GET /api/samples` lists the files in `corpus/` and `holdout/`; `GET /api/samples/corpus/table.csv`
+returns one of them, the first 60 000 bytes by default with `X-Sample-Total` giving the full size. The
+page builds a `File` from those bytes and hands it to the same `selectFile` the picker uses, so the
+canvas preview, the metrics and the benchmark are the same code. Names resolve inside those two folders
+only: `corpus/../moc5_rc.py` is a 404, checked. The engine already had these files and the page could
+already ask it to compress them, so this adds reach, not access.
+
+### 3. CORS, because a sandboxed frame may have an opaque origin
+
+`sandbox="allow-scripts"` without `allow-same-origin` gives the frame an opaque origin: even a request
+to the URL that served it counts as cross-origin, and Chromium blocks the response. The API now sends
+`Access-Control-Allow-Origin: *` and answers the `OPTIONS` preflight (a `Blob` body carries a
+content-type that is not safelisted, so the browser asks first). Before this, the strict frame showed
+`ENGINE OFFLINE` and zero samples; after it, both frames work.
+
+### 4. Verified in both sandboxes
+
+Headless Chromium in this VM, because the browser panel was not available in this session: Playwright in
+a throwaway venv, plus the browser's shared libraries resolved from the Ubuntu index into a local prefix
+(no root on this host). A host page embeds `http://127.0.0.1:3000/` in an iframe with the sandbox below,
+clicks a sample chip, and runs the benchmark.
+
+| sandbox | pill | samples | chosen | result | native picker |
+| :--- | :--- | ---: | :--- | :--- | :--- |
+| `allow-scripts allow-same-origin` | connected | 7 | `table.csv`, first 58.59 KB of 153.68 KB | MOC 7.83 KB PASS · GZIP 17.64 KB · DEFLATE 17.63 KB | opened |
+| `allow-scripts` (opaque origin) | connected | 7 | same | MOC 7.83 KB PASS · GZIP 17.64 KB · DEFLATE 17.63 KB | **did not open** |
+
+The second row is the case that was reported: no dialog, and the chip still loads a file and runs it.
+The drop zone and the native dialog remain the first path where they work.
+
+### Verification
+
+- `runs/iframe_check.py` with both sandbox strings — the table above; the host page is
+  `runs/embed_host.html`, both gitignored harnesses.
+- `curl`: `/api/samples` lists 7 files; the 60 000-byte prefix of `corpus/table.csv` matches the file
+  byte for byte (`cmp`); `corpus/../moc5_rc.py` and a missing name are 404; `/` is 200.
+- This container has no system fonts, so the check reads `textContent`; `innerText` collapses to
+  whitespace even though the DOM is correct. Nothing in the page depends on that.
+- No codec code changed, so `python3 tests.py` was not re-run for this part.
+
 ## Verification
 
 `python3 tests.py` — 30 tests, OK (13–14 s here). `MOC5_NO_C=1 python3 tests.py` — 30 run, 2 skipped,

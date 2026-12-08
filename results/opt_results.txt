@@ -47,17 +47,26 @@ python3 -m cProfile -o /tmp/prof.out moc5_rc.py compress corpus/table.csv /tmp/t
 ---------------------------------
   a) Literal model 2 in the shipped grid: 6 of 16 encodes, 38 % of the run,
      never the winner.  Measured on all seven files at both grid sizes:
-     identical output without it (section 5).  Removed from LZ_COMBOS.
+     identical output without it (section 5).  Demoted out of LZ_COMBOS, not
+     deleted: LZ_COMBOS_FULL is the original eight and `--grid full` runs it
+     (table.csv: 70.8 s with model 2, 29.2 s without, same 17 087-byte
+     container).  The prefix-screening alternative was measured and rejected
+     on cost -- six model-2 prefix encodes cost 12-13 s per file and keep only
+     55-72 % of the saving (report Part 32 section 8).
   b) context_of re-derived per candidate: it depends only on the residual, and
      the grid encoded that same residual 16 times -> 4.6 M calls on table.csv
      for one file's worth of work.  Now one _contexts sweep per file.
   c) ctypes symbols re-resolved per call (self.lib.moc5_bit / moc5_lit3, 11 M
      calls above).  Bound once per coder instance.
   d) _lz_hash called per byte (7.8 M calls) -> inlined arithmetic.
-  e) Decoder: context_of inlined and out[c + (p - i)] turned into out[joff + p].
+  e) Decoder: two hoists attempted, both reverted.  They measured as noise and
+     the inlined context put a second copy of the formula in the file, one that
+     encoder and decoder must keep in agreement.
 
-  (b)-(e) are byte-identical by construction and measured as byte-identical
-  (section 6 compares whole containers, not just sizes).
+  (b)-(d) are byte-identical by construction and measured as byte-identical
+  (section 6 compares whole containers, not just sizes).  `_contexts` calls
+  `context_of` rather than restating it, so there is still one definition of
+  the context; the per-file sweep costs 0.04 s on a 157 KB residual (measured).
 
 4. Memory allocation: measured, then left alone
 -----------------------------------------------

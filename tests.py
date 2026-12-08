@@ -118,6 +118,23 @@ class CoderTests(unittest.TestCase):
                                   grids=(R.LZ_COMBOS, R.LZ_COMBOS_SIZE))
         self.assertLessEqual(len(size[0]), len(default[0]))
 
+    def test_full_grid_keeps_literal_model_2(self):
+        """Part 32 demotes literal model 2 instead of deleting it: `LZ_COMBOS_FULL`
+        still carries it, still round-trips, and must never ship larger than the
+        default grid on the same input."""
+        self.assertEqual(set(R.LZ_COMBOS_FULL), set(R.LZ_COMBOS_SIZE[:8]))
+        self.assertEqual([c for c in R.LZ_COMBOS_FULL if c[2] == 2],
+                         [(3, 2, 2, 3), (3, 2, 2, 6)])
+        data = TEXT[:20000]
+        (blob, combo, _sh, _where), = R.lz_best(data, R.AXIS_NONE,
+                                                grids=(R.LZ_COMBOS_FULL,), refine=False)
+        self.assertEqual(R.decompress_lz(blob), data)
+        self.assertIn(combo, R.LZ_COMBOS_FULL)
+        self.assertEqual(len(blob), len(R.compress_lz(
+            data, R.AXIS_NONE, level=9, fallback=False, combos=R.LZ_COMBOS_FULL)))
+        (default,) = R.lz_best(data, R.AXIS_NONE, grids=(R.LZ_COMBOS,), refine=False)
+        self.assertLessEqual(len(blob), len(default[0]))
+
     def test_refinement_never_grows_the_grid_winner(self):
         """`_refine` searches min_match values and order neighbours the grid does
         not carry.  It may only keep a smaller container, and the literal model

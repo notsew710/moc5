@@ -3001,9 +3001,12 @@ at 38 % of the encode. So it was measured end to end, both grids, all seven file
 
 `LZ_COMBOS` is now those six; `LZ_COMBOS_SIZE` still contains all twelve, so `lzbench --grid size` and
 `compress --grid size` still explore literal model 2, and every container that records it still decodes.
-This is a search-space cut, not a coder change: the decoder never sees the grid. The honest risk is a
-file where model 2 would have beaten model 3 by more than the refinement can recover; nothing in the
-corpus or either holdout is that file, and the loss would be bounded by the sizes in the Part 30 table.
+This is a search-space cut, not a coder change: the decoder never sees the grid. It is a demotion and
+not a deletion, because seven files are evidence and not proof: `LZ_COMBOS_FULL` is the original eight
+with model 2 in it, `--grid full` runs it, and on `table.csv` it costs 70.8 s against 29.2 s for the
+default six to ship the same 17 087-byte container. That is the same move the code already makes for
+order 8, which lives only in `--grid size`. Section 8 has the prefix-screening alternative that was
+measured and rejected, and the one claim in this part that was wrong.
 
 ## 4. Byte-identical fixes
 
@@ -3015,7 +3018,8 @@ Four smaller items, all of which leave the container unchanged by construction:
 - **ctypes symbols were re-resolved per call.** `self.lib.moc5_bit` and `self.lib.moc5_lit3` are now
   bound once per coder (11 M lookups on `table.csv`).
 - **`_lz_hash` was a function call per byte** (7.8 M) — inlined; it was already a single multiply.
-- **The decoder** inlined `context_of` and hoisted `out[c + (p - i)]` to `out[joff + p]`.
+- **The decoder** got the same two hoists and both were reverted after review (section 8); the shipped
+decoder is the baseline one.
 
 Measured alone, these are inside the noise: one full `text.bin` encode at literal 3 read 0.826 / 0.838
 / 0.911 s on the baseline and 0.817 / 0.854 / 1.005 s on the optimized tree. They are kept because they
@@ -3076,6 +3080,41 @@ One repeat per file on a shared host, so per-file ratios are good to a few perce
 column is slower than Part 31's run 7 (289 s for the five corpus files) because that run was quieter;
 the same five files are 373.7 s here and 135.9 s optimized. The pair, measured back to back, is the
 number this part stands behind: **2.86× faster encoding for the identical 452 986 bytes.**
+
+## 8. Right of reply: two things this part got wrong
+
+**The cut was not reversible in the shipped code, and it should have been.** Removing literal model 2
+from `LZ_COMBOS` changed what the tool can do, on the strength of seven files. It is now demoted
+rather than deleted: `LZ_COMBOS_FULL` holds the original eight, `LZ_COMBOS_SIZE` is unchanged, and
+`--grid full` runs the old default end to end.
+
+The suggested alternative was to screen model 2 on the same 64 KiB prefix `_probe_extra` and `_refine`
+already use, which keeps the candidate reachable. It was measured before deciding:
+
+| file | lit-2 prefix | lit-3 prefix | lit-2 full | lit-3 full |
+| :--- | ---: | ---: | ---: | ---: |
+| `text.bin` | 58 223 B (1.88 s) | 53 306 B (0.52 s) | 138 252 B (4.99 s) | 130 613 B (1.04 s) |
+| `table.csv` | 33 529 B (2.06 s) | 25 726 B (0.41 s) | 73 646 B (4.95 s) | 56 706 B (1.03 s) |
+| `raster.bin` | 29 563 B (2.13 s) | 29 099 B (0.47 s) | 117 443 B (8.37 s) | 116 410 B (1.64 s) |
+
+Model 2 loses its own prefix by 1.6–8 %, so screening would skip it here anyway — but screening is
+not free: there are six model-2 candidates (two combos × three shift sets), and model 2 is 4–9× slower
+per byte than the C model, so six prefix encodes cost 12–13 s per file against 30–50 s for the six full
+encodes they would replace. That keeps 55–72 % of the saving, not the ~95 % that was assumed when the
+suggestion was first put in terms of two prefix encodes. Screening was therefore rejected on cost, and
+replaced by the cheaper answer: keep the candidate in a documented opt-in grid. Both are defensible;
+this one keeps the speed and removes nothing.
+
+**The two decoder edits did not earn their code.** They measured as noise (section 6 — the corpus-wide
+1.23× is `table.csv` getting *slower* on identical bytes), and the `context_of` inline was worse than
+useless: it put a second copy of the context formula in the file, one that encoder and decoder have to
+keep in agreement for the stream to round-trip. Both are reverted. `_contexts` now calls `context_of`
+in a loop instead of restating it, which keeps the single definition and still removes the 15/16 of the
+calls that made the win: a per-file sweep costs 0.04 s on a 157 KB residual (measured), against 2.5 M
+calls spread over sixteen candidate encodes.
+
+The measured lesson, for the next pass: profile-driven call removal is worth doing only where the
+calls are *redundant* (the same value recomputed sixteen times), not where they are merely frequent.
 
 ## Verification
 

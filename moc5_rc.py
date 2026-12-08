@@ -119,15 +119,20 @@ MAX_LEN = 65535
 # model, 1 = order-N byte context model (see LiteralModel), 2 = mixed contexts
 # + APM (see LiteralModel2).
 #
-# LZ_COMBOS is the default grid, and since Part 32 it no longer carries literal
+# LZ_COMBOS is the default grid, and since Part 32 it does not carry literal
 # model 2.  Mode 3 beat mode 2 at the same combo on every file it was ever
 # measured on (text -4.4 %, table.csv -25.5 %, volume3d -3.9 %, raster -0.6 %),
 # so those candidates cost pure search time: they were 6 of the 16 encodes the
 # grid runs and never won.  Dropping them leaves every shipped size identical on
-# the corpus and both holdouts (runs 32, results/opt_results.txt) and cuts the
-# search by 49-70 %: text 45.4 -> 19.3 s, raster 154.2 -> 46.9 s.  Mode 2 is
-# still decodable -- the container records it -- and still in LZ_COMBOS_SIZE, so
-# `lzbench --grid size` and `compress --grid size` still explore it.
+# the corpus and both holdouts (Part 32, results/opt_results.txt) and cuts the
+# search by 49-70 %: text 45.4 -> 19.3 s, raster 154.2 -> 46.9 s.
+#
+# That is a demotion, not a deletion: LZ_COMBOS_FULL is the original eight with
+# mode 2 in it, and `--grid full` runs it.  It is opt-in for the same reason
+# `--grid size` is -- seven files are evidence, not proof, and the mode-2 prefix
+# measured 1.6-8 % worse than mode 3 on text, table.csv and raster, so the
+# candidate loses its own 64 KiB screen as well as the full comparison.  Anyone
+# with a file that disagrees can measure it in one flag.
 #
 # `_refine` then searches min_match values and order neighbours that the grid
 # does not carry, which is where most of the current CSV win comes from (report,
@@ -142,10 +147,11 @@ MAX_LEN = 65535
 # Mode 3 is what the shipped grid selects on text, table.csv and raster; mode 0
 # still wins on volume3d there, because that file's residual is nearly all
 # matches.  Both grids carry both models, and the winner is recorded per file.
-LZ_COMBOS = ((3, 2, 0, 3), (8, 4, 0, 3), (3, 2, 1, 3), (3, 2, 1, 6),
-             (3, 2, 3, 3), (3, 2, 3, 6))
-LZ_COMBOS_SIZE = LZ_COMBOS + ((3, 2, 2, 3), (3, 2, 2, 6), (8, 4, 2, 3),
-                              (8, 4, 2, 6), (8, 4, 3, 3), (8, 4, 3, 6))
+LZ_COMBOS_FULL = ((3, 2, 0, 3), (8, 4, 0, 3), (3, 2, 1, 3), (3, 2, 1, 6),
+                  (3, 2, 2, 3), (3, 2, 2, 6), (3, 2, 3, 3), (3, 2, 3, 6))
+LZ_COMBOS = tuple(c for c in LZ_COMBOS_FULL if c[2] != 2)
+LZ_COMBOS_SIZE = LZ_COMBOS_FULL + ((8, 4, 2, 3), (8, 4, 2, 6), (8, 4, 3, 3),
+                                   (8, 4, 3, 6))
 
 # order-N literal model
 LIT_BITS = 20
@@ -1432,19 +1438,11 @@ def _contexts(resid, nx: int, ny: int) -> bytearray:
 
     The value depends only on the residual bytes the encoder already has, so
     every candidate of a grid recomputed exactly the same n values: 16 encodes
-    of a 157 KB file made 2.5 M calls to do one file's worth of work.  Same
-    arithmetic, same result.
+    of a 157 KB file made 2.5 M calls to do one file's worth of work.  This
+    keeps `context_of` as the only definition of the context -- a second copy of
+    the formula is a second place for encoder and decoder to disagree.
     """
-    n = len(resid)
-    out = bytearray(n)
-    mag = _mag
-    top = NCTX - 1
-    for i in range(n):
-        lm = mag(resid[i - 1]) if i % nx else 0
-        um = mag(resid[i - nx]) if (i // nx) % ny else 0
-        s = lm + um
-        out[i] = s if s < top else top
-    return out
+    return bytearray(context_of(resid, i, nx, ny) for i in range(len(resid)))
 
 
 def encode_lz(resid: bytes, nx: int, ny: int, order: int = LZ_ORDER_DEFAULT,
@@ -1570,15 +1568,8 @@ def decode_lz(stream: bytes, n: int, nx: int, ny: int,
     hist = 0
     tag = 0
     i = 0
-    mag = _mag
-    top = NCTX - 1
     while i < n:
-        # context_of, inlined: the decoder runs this once per byte and the
-        # call plus its two globals were ~6 % of a decode.
-        ctx = (mag(out[i - 1]) if i % nx else 0) + \
-              (mag(out[i - nx]) if (i // nx) % ny else 0)
-        if ctx > top:
-            ctx = top
+        ctx = context_of(out, i, nx, ny)
         h = -1
         base = -1
         matched = False
@@ -1597,9 +1588,8 @@ def decode_lz(stream: bytes, n: int, nx: int, ny: int,
             end = i + L
             if end > n:
                 end = n
-            joff = c - i                    # out[joff + p] == out[c + (p - i)]
             for p in range(i, end):
-                out[p] = out[joff + p]
+                out[p] = out[c + (p - i)]
                 if p >= order:
                     hh = (((hist & hmask) * HASH_MUL) & M64) >> hshift
                     s = ptr[hh]
@@ -2021,7 +2011,10 @@ def bench(files, level: int = 9, top: int = 1) -> None:
           f"({100.0 * (1 - tot['rc'] / tot['lzma']):+.1f}% vs lzma)")
 
 
-GRID_MODES = (("default", LZ_COMBOS), ("size", LZ_COMBOS_SIZE))
+GRID_MODES = (("default", LZ_COMBOS), ("size", LZ_COMBOS_SIZE),
+              ("full", LZ_COMBOS_FULL))
+GRIDS = {"default": (LZ_COMBOS,), "size": (LZ_COMBOS_SIZE,),
+         "full": (LZ_COMBOS_FULL,)}
 
 
 def best_time(fn, repeat: int = 3):
@@ -2061,12 +2054,14 @@ def lz_best_file(data: bytes, top: int = 1, grids=(LZ_COMBOS, LZ_COMBOS_SIZE),
 
 
 def lzbench(files, level: int = 9, top: int = 1, grid: str = "both") -> None:
-    modes = [m for m in GRID_MODES if grid == "both" or m[0] == grid]
+    modes = ([m for m in GRID_MODES if m[0] in ("default", "size")]
+             if grid == "both" else [m for m in GRID_MODES if m[0] == grid])
     grids = [c for _name, c in modes]
     print(f"level={level}  predictor geometry (top {top} ranked + raw bytes) and "
           f"(N, candidates, literal model) are chosen per file")
     print(f"grid default = {len(LZ_COMBOS)} candidates (LZ_COMBOS), what compression "
-          f"ships; size = {len(LZ_COMBOS_SIZE)} (LZ_COMBOS_SIZE)")
+          f"ships; size = {len(LZ_COMBOS_SIZE)} (LZ_COMBOS_SIZE); "
+          f"full = {len(LZ_COMBOS_FULL)} (LZ_COMBOS_FULL, the pre-Part-32 default)")
     print("literal model 0 = residual magnitude, 1 = order-N byte context model, "
           "2 = mixed contexts + APM, 3 = nine contexts + two mixer layers + LZP; "
           "shifts (counter, apm1, apm2, mix) are stored per file")
@@ -2197,15 +2192,18 @@ def main(argv: list[str]) -> int:
     lb.add_argument("--corpus", default="corpus")
     lb.add_argument("--level", type=int, default=9)
     lb.add_argument("--top", type=int, default=1)
-    lb.add_argument("--grid", choices=("both", "default", "size"), default="both",
-                    help="candidate grid: the default 8, the size-mode 12, or both")
+    lb.add_argument("--grid", choices=("both", "default", "size", "full"),
+                    default="both",
+                    help="candidate grid: the default 6, the size-mode 12, the "
+                         "pre-Part-32 8 (literal model 2 included), or both")
     lb.add_argument("files", nargs="*")
 
     c = sub.add_parser("compress")
     c.add_argument("src")
     c.add_argument("dst")
-    c.add_argument("--grid", choices=("default", "size"), default="default",
-                   help="candidate grid: the default 8 (what ships) or the 12 of size mode")
+    c.add_argument("--grid", choices=("default", "size", "full"), default="default",
+                   help="candidate grid: the default 6 (what ships), the 12 of size "
+                        "mode, or the full 8 with literal model 2")
     c.add_argument("--top", type=int, default=1,
                    help="ranked predictor geometries to try, plus the raw bytes")
     c.add_argument("--level", type=int, default=9,
@@ -2224,7 +2222,7 @@ def main(argv: list[str]) -> int:
         print(f"\ntotal bench time {time.time() - t0:.1f}s")
     elif args.cmd == "compress":
         data = open(args.src, "rb").read()
-        grids = (LZ_COMBOS_SIZE,) if args.grid == "size" else (LZ_COMBOS,)
+        grids = GRIDS[args.grid]
         plain = HEADER.pack(MAGIC, 2, 0, 0, 0, 0, len(data), 0, 0) + zlib.compress(data, args.level)
         entry = lz_best_file(data, args.top, grids, level=args.level)[0]
         if entry is None or len(entry[0]) > len(plain):

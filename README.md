@@ -97,7 +97,9 @@ falls back to plain deflate when it would otherwise lose, so nothing expands by 
 | noise.bin | 200 071 | 200 072 | 200 095 | 200 095 (falls back) | 200 095 (falls back) |
 | **total** | 541 605 | 426 544 | 423 303 | **381 021** (10.0 % / 10.7 %) | **379 833** (10.3 % / 11.0 %) |
 
-Two grids: `LZ_COMBOS` (six candidates, what compression ships) and `LZ_COMBOS_SIZE` (twelve).
+Two grids: `LZ_COMBOS` (six candidates, what compression ships) and `LZ_COMBOS_SIZE` (twelve);
+`LZ_COMBOS_FULL` (eight) is the pre-Part-32 default, with literal model 2 back in, and runs with
+`--grid full`.
 After the grid picks a winner, the encoder refines it: the min_match values (2, 4, 5, 7, 8) and order
 neighbours the winning candidate did not carry are screened on a 64 KB prefix, and the one that wins
 that prefix is full-encoded and kept only if the stream is smaller (report Part 31). That is what

@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MOC5 board</title>
+<link rel="stylesheet" href="/board.css">
+</head>
+<body>
+<header class="top">
+  <div class="wrap">
+    <h1>MOC5 board</h1>
+    <p class="sub">Every number comes from <code id="source">results/codec_compare.txt</code>
+      on this machine. Nothing is typed in by hand.</p>
+  </div>
+</header>
+
+<main class="wrap">
+  <section id="error" class="card error" hidden></section>
+
+  <section class="kpis" id="kpis"></section>
+
+  <section class="card">
+    <div class="card-head">
+      <h2>Corpus total</h2>
+      <p>Five files, 1 043 412 bytes of input. Lower is better; the leader is marked.</p>
+    </div>
+    <div id="totals" class="bars"></div>
+  </section>
+
+  <section class="card">
+    <div class="card-head">
+      <h2>By class</h2>
+      <p>Best size in each row is highlighted. The right column is MOC5 against that best.</p>
+    </div>
+    <div class="scroll"><table id="classes" class="grid"></table></div>
+  </section>
+
+  <section class="card">
+    <div class="card-head">
+      <h2>Speed</h2>
+      <p>Median of three passes: encode and decode MB/s on this host. MOC5 decode is the
+        shipped container, fastest of three.</p>
+    </div>
+    <div class="scroll"><table id="speeds" class="grid"></table></div>
+  </section>
+
+  <section class="card">
+    <div class="card-head">
+      <h2>Test it here</h2>
+      <p>Drop a file or pick a corpus sample. The server runs MOC5's default grid
+        (<code>lz_best_file</code>, the same path as <code>moc5_rc.py compress</code>) and
+        the reference codecs installed in this VM, then verifies every round trip.
+        The search encodes dozens of candidate streams, so it runs at a few KB/s:
+        157 KB of CSV takes about a minute here. Cap: 256 KiB.</p>
+    </div>
+    <div class="tester">
+      <div id="drop" class="drop">
+        <input id="file" type="file" hidden>
+        <p><strong>Drop a file here</strong> or <button id="pick" class="ghost">choose one</button></p>
+        <p class="hint">the bytes never leave this machine; they are compressed in memory</p>
+      </div>
+      <div class="samples">
+        <span class="label">or a corpus file</span>
+        <div id="samples" class="chips"></div>
+      </div>
+      <div id="status" class="status" hidden></div>
+    </div>
+    <div class="scroll"><table id="test" class="grid" hidden></table></div>
+    <p id="testnote" class="hint"></p>
+  </section>
+
+  <section class="card">
+    <div class="card-head">
+      <h2>Shipped configuration per file</h2>
+      <p>What the encoder selected for each corpus file, from
+        <code id="lzsource">results/lz_results.txt</code>.</p>
+    </div>
+    <div class="scroll"><table id="lz" class="grid"></table></div>
+  </section>
+</main>
+
+<footer class="wrap foot">
+  <p>MOC5 · adaptive-context residual coder · served by <code>board/server.py</code></p>
+</footer>
+<script src="/app.js"></script>
+</body>
+</html>

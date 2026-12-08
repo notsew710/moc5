@@ -35,6 +35,7 @@ from __future__ import annotations
 import argparse
 import math
 import os
+import random
 import struct
 import sys
 import time
@@ -42,11 +43,11 @@ import zlib
 
 MAGIC = b"MOC5"
 HEADER = struct.Struct("<4sBBhhhIII")
-MODES = {0: "perm", 1: "delta", 2: "plain deflate"}
 AXES = {0: "x", 1: "y", 2: "z", 3: "avg", 4: "med", 5: "adapt"}
 BLOCK = 1024
 ADAPT_RAW = 3
 DIR_SCALE = 1024
+NOISE_SEED = 2026
 
 
 # --------------------------------------------------------------------------
@@ -112,14 +113,6 @@ def direction(az: float, el: float, scale: int = DIR_SCALE) -> tuple[int, int, i
         d = [0, 0, scale]
     g = math.gcd(math.gcd(abs(d[0]), abs(d[1])), abs(d[2])) or 1
     return (d[0] // g, d[1] // g, d[2] // g)
-
-
-def direction_angles(d: tuple[int, int, int]) -> tuple[float, float]:
-    dx, dy, dz = d
-    norm = math.sqrt(dx * dx + dy * dy + dz * dz) or 1.0
-    el = math.degrees(math.asin(max(-1.0, min(1.0, dz / norm))))
-    az = math.degrees(math.atan2(dy, dx)) % 360.0
-    return round(az, 1), round(el, 1)
 
 
 def scan_order(n: int, d: tuple[int, int, int], shape=None) -> list[int]:
@@ -520,8 +513,11 @@ def build_corpus(outdir: str) -> list[str]:
     open(p, "wb").write(bytes(vol))
     paths.append(p)
 
+    # incompressible stand-in, drawn from a fixed seed so the corpus is identical
+    # on every run (os.urandom here made noise.bin differ bench to bench, which
+    # flipped the tie-broken axis/shape reported for it)
     p = os.path.join(outdir, "noise.bin")
-    open(p, "wb").write(os.urandom(200_000))
+    open(p, "wb").write(random.Random(NOISE_SEED).randbytes(200_000))
     paths.append(p)
 
     return paths

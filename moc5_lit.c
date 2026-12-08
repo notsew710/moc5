@@ -1,0 +1,488 @@
+/* moc5_lit.c -- literal model 3 and the range coder it codes through, in C.
+ *
+ * The Python model costs 3.1-3.5x what literal model 2 costs, which is minutes
+ * per experiment on a 160 KB file.  This is the same integer arithmetic with the
+ * same tables, compiled: it owns the arithmetic coder for the whole stream, so
+ * the structure bits (match flags, lengths, slot indices) are coded here too and
+ * the Python loop hands each one over as a probability.
+ *
+ * Exactness is a requirement, not a nicety: sizes have to be reproducible, so
+ * this must produce the same bytes as moc5_rc.py's RangeEncoder and
+ * _lit3_code.  tests.py checks that on the corpus.
+ *
+ * The SQUASH/STRETCH tables and the APM starting tables are built in Python and
+ * copied in, so there is exactly one definition of each in the project.
+ */
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define LIT_BITS 20
+#define LIT_SIZE (1u << LIT_BITS)
+#define LIT_MASK (LIT_SIZE - 1)
+#define LIT_SHIFT (64 - LIT_BITS)
+#define TOP (1u << 24)
+#define MASK32 0xFFFFFFFFu
+#define MIX_CLAMP 4096
+#define APM_CTX 4096
+#define APM_BINS 33
+#define APM2_CTX 16384
+#define APM2_BINS 33
+#define APM2_W 4
+#define N_IN 10
+#define W0 25
+#define WF 85
+#define CM3_NONE 256
+
+typedef struct {
+    uint64_t low;      /* one bit wider than the range: the carry lives here */
+    uint32_t range, cache;
+    int cache_size;
+    uint8_t *buf;
+    size_t len, cap;
+    const uint8_t *in;
+    size_t inpos, inlen;
+    uint32_t code;
+    int enc;
+} rc_t;
+
+typedef struct {
+    rc_t rc;
+    uint16_t *m0, *m1, *m2, *m3, *m4, *m5, *m6, *m7, *m8, *m9;
+    int32_t *wa, *wb, *wc, *wf;
+    uint16_t *apm, *apm2;
+    uint16_t squash[4096];
+    int16_t stretch[2049];
+    int shc, sA1, sA2, shm;   /* counter, APM1, APM2, mixer adaptation shifts */
+} moc5_t;
+
+/* --- range coder: LZMA SDK layout, matching moc5_rc.RangeEncoder ------------- */
+
+static void rc_shift_low(rc_t *c)
+{
+    if (c->low < 0xFF000000u || c->low > MASK32) {
+        uint32_t carry = (uint32_t)(c->low >> 32);
+        uint32_t temp = c->cache;
+        for (;;) {
+            if (c->len == c->cap) {
+                size_t cap = c->cap ? c->cap * 2 : 65536;
+                uint8_t *nb = (uint8_t *)realloc(c->buf, cap);
+                if (!nb) abort();
+                c->buf = nb;
+                c->cap = cap;
+            }
+            c->buf[c->len++] = (uint8_t)(temp + carry);
+            temp = 0xFF;
+            if (--c->cache_size == 0) break;
+        }
+        c->cache = (c->low >> 24) & 0xFF;
+    }
+    c->cache_size++;
+    c->low = (c->low << 8) & MASK32;
+}
+
+static int rc_next(rc_t *c)
+{
+    return c->inpos < c->inlen ? c->in[c->inpos++] : 0;
+}
+
+static void rc_bit(rc_t *c, int p, int bit)
+{
+    uint32_t bound = (c->range >> 11) * (uint32_t)p;
+    if (bit) {
+        c->low += bound;
+        c->range -= bound;
+    } else {
+        c->range = bound;
+    }
+    while (c->range < TOP) {
+        c->range = (c->range << 8) & MASK32;
+        rc_shift_low(c);
+    }
+}
+
+static int rc_bit_dec(rc_t *c, int p)
+{
+    uint32_t bound = (c->range >> 11) * (uint32_t)p;
+    int bit;
+    if (c->code < bound) {
+        c->range = bound;
+        bit = 0;
+    } else {
+        c->code -= bound;
+        c->range -= bound;
+        bit = 1;
+    }
+    while (c->range < TOP) {
+        c->range = (c->range << 8) & MASK32;
+        c->code = ((c->code << 8) | (uint32_t)rc_next(c)) & MASK32;
+    }
+    return bit;
+}
+
+/* --- context indices -------------------------------------------------------- */
+
+static inline uint32_t h64(uint64_t v, uint64_t mult)
+{
+    return (uint32_t)((v * mult) >> LIT_SHIFT) & LIT_MASK;
+}
+
+/* --- the model -------------------------------------------------------------- */
+
+static inline uint16_t *alloc_counters(size_t n)
+{
+    uint16_t *p = (uint16_t *)malloc(n * sizeof(uint16_t));
+    size_t i;
+    if (!p) abort();
+    for (i = 0; i < n; i++) p[i] = 2048;
+    return p;
+}
+
+static inline int32_t *alloc_weights(size_t n, int32_t init)
+{
+    int32_t *p = (int32_t *)malloc(n * sizeof(int32_t));
+    size_t i;
+    if (!p) abort();
+    for (i = 0; i < n; i++) p[i] = init;
+    return p;
+}
+
+void *moc5_new(int enc)
+{
+    moc5_t *m = (moc5_t *)calloc(1, sizeof(moc5_t));
+    if (!m) return NULL;
+    m->rc.enc = enc;
+    m->rc.range = MASK32;
+    m->rc.cache_size = 1;
+    m->m0 = alloc_counters(256);
+    m->m1 = alloc_counters(1u << 16);
+    m->m2 = alloc_counters(LIT_SIZE);
+    m->m3 = alloc_counters(LIT_SIZE);
+    m->m4 = alloc_counters(LIT_SIZE);
+    m->m5 = alloc_counters(LIT_SIZE);
+    m->m6 = alloc_counters(LIT_SIZE);
+    m->m7 = alloc_counters(LIT_SIZE);
+    m->m8 = alloc_counters(256u * 257u);
+    m->m9 = alloc_counters(256u * 257u);
+    m->wa = alloc_weights(256 * N_IN, W0);
+    m->wb = alloc_weights(256 * N_IN, W0);
+    m->wc = alloc_weights(8 * N_IN, W0);
+    m->wf = alloc_weights(256 * 3, WF);
+    m->apm = (uint16_t *)malloc(sizeof(uint16_t) * APM_CTX * APM_BINS);
+    m->apm2 = (uint16_t *)malloc(sizeof(uint16_t) * APM2_CTX * APM2_BINS);
+    if (!m->apm || !m->apm2) abort();
+    return m;
+}
+
+void moc5_tables(void *h, const uint16_t *squash, const int16_t *stretch,
+                 const uint16_t *apm_tmpl, const uint16_t *apm2_tmpl)
+{
+    moc5_t *m = (moc5_t *)h;
+    memcpy(m->squash, squash, sizeof(uint16_t) * 4096);
+    memcpy(m->stretch, stretch, sizeof(int16_t) * 2049);
+    memcpy(m->apm, apm_tmpl, sizeof(uint16_t) * APM_CTX * APM_BINS);
+    memcpy(m->apm2, apm2_tmpl, sizeof(uint16_t) * APM2_CTX * APM2_BINS);
+}
+
+void moc5_free(void *h)
+{
+    moc5_t *m = (moc5_t *)h;
+    if (!m) return;
+    free(m->rc.buf);
+    free(m->m0); free(m->m1); free(m->m2); free(m->m3); free(m->m4);
+    free(m->m5); free(m->m6); free(m->m7); free(m->m8); free(m->m9);
+    free(m->wa); free(m->wb); free(m->wc); free(m->wf);
+    free(m->apm); free(m->apm2);
+    free(m);
+}
+
+/* A structure bit, against a probability the caller supplies and updates. */
+int moc5_bit(void *h, int p, int bit)
+{
+    moc5_t *m = (moc5_t *)h;
+    if (m->rc.enc) {
+        rc_bit(&m->rc, p, bit);
+        return bit;
+    }
+    return rc_bit_dec(&m->rc, p);
+}
+
+void moc5_decode_init(void *h, const uint8_t *buf, size_t len)
+{
+    moc5_t *m = (moc5_t *)h;
+    int i;
+    m->rc.in = buf;
+    m->rc.inlen = len;
+    m->rc.inpos = 0;
+    m->rc.range = MASK32;
+    m->rc.code = 0;
+    for (i = 0; i < 5; i++)
+        m->rc.code = ((m->rc.code << 8) | (uint32_t)rc_next(&m->rc)) & MASK32;
+}
+
+const uint8_t *moc5_finish(void *h, size_t *len)
+{
+    moc5_t *m = (moc5_t *)h;
+    int i;
+    for (i = 0; i < 5; i++) rc_shift_low(&m->rc);
+    *len = m->rc.len;
+    return m->rc.buf;
+}
+
+/* One literal byte: eight bits through nine context models, three layer-1
+ * mixers, a layer-2 mixer and two APM stages.  Mirrors _lit3_code exactly. */
+/* has2d is a flag, not a reserved cx2 value: cx2 is a 32-bit hash of four
+ * neighbour bytes times an odd constant, so every 32-bit value including
+ * 0xFFFFFFFF is a legal context and none may double as a sentinel. */
+int moc5_lit3(void *h, uint64_t hist, int mp, uint32_t cx2, int has2d, int grad,
+              int byte)
+{
+    moc5_t *m = (moc5_t *)h;
+    const uint16_t *SQUASH = m->squash;
+    const int16_t *STRETCH = m->stretch;
+    uint16_t *m0 = m->m0, *m1 = m->m1, *m2 = m->m2, *m3 = m->m3;
+    uint16_t *m4 = m->m4, *m5 = m->m5, *m6 = m->m6, *m7 = m->m7;
+    uint16_t *m8 = m->m8, *m9 = m->m9;
+    int32_t *wa = m->wa, *wb = m->wb, *wc = m->wc, *wf = m->wf;
+    uint16_t *apm = m->apm, *apm2 = m->apm2;
+    /* shifts: counter, APM1, APM2, mixer -- supplied by the caller */
+    int shc = m->shc, sA1 = m->sA1, sA2 = m->sA2, shm = m->shm;
+    uint32_t prev, h2, h4, h6, sp, wh;
+    uint32_t node = 1;
+    int out = 0, i;
+    const int lim = APM_BINS - 2, lim2 = APM2_BINS - 2;
+
+    prev = (uint32_t)(hist & 0xFF);
+    h2 = h64(hist & 0xFFFFu, 0x9E3779B97F4A7C15ULL);
+    h4 = h64(hist & 0xFFFFFFFFu, 0xC2B2AE3D27D4EB4FULL);
+    h6 = h64(hist & 0xFFFFFFFFFFFFULL, 0xD6E8FEB86659FD93ULL);
+    sp = (uint32_t)((((uint64_t)(((hist >> 8) & 0xFF) << 8) |
+                      ((hist >> 24) & 0xFF)) * 0x9E3779B1ULL) & LIT_MASK);
+    {
+        uint64_t w = 0;
+        int k = 0, sh;
+        for (sh = 0; sh < 48; sh += 8) {
+            uint32_t b = (uint32_t)((hist >> sh) & 0xFF);
+            if (b >= 65 && b <= 90) {
+                w = w * 37 + b + 32;
+                k++;
+            } else if (b >= 97 && b <= 122) {
+                w = w * 37 + b;
+                k++;
+            } else {
+                break;
+            }
+        }
+        wh = (uint32_t)(((w * 0x85EBCA6BULL) ^ ((uint64_t)k * 0x9E3779B1ULL) ^
+                         ((uint64_t)prev * 0xC2B2AE35ULL)) & LIT_MASK);
+    }
+
+    for (i = 7; i >= 0; i--) {
+        uint32_t i0 = node;
+        uint32_t i1 = (prev << 8) | node;
+        uint32_t i2 = (h2 ^ (node * 0x9E3779B9u)) & LIT_MASK;
+        uint32_t i3 = (h4 ^ (node * 0x85EBCA6Bu)) & LIT_MASK;
+        uint32_t i4 = (h6 ^ (node * 0xC2B2AE35u)) & LIT_MASK;
+        uint32_t i5 = (sp ^ (node * 0x27D4EB2Fu)) & LIT_MASK;
+        uint32_t i6 = (wh ^ (node * 0x165667B1u)) & LIT_MASK;
+        uint32_t i7 = has2d ? (cx2 ^ (node * 0x9E3779B1u)) & LIT_MASK : 0;
+        uint32_t i8 = node * 257 + (uint32_t)mp;
+        uint32_t i9 = node * 257 + (uint32_t)grad;
+        int32_t s0 = STRETCH[m0[i0]], s1 = STRETCH[m1[i1]];
+        int32_t s2 = STRETCH[m2[i2]], s3 = STRETCH[m3[i3]];
+        int32_t s4 = STRETCH[m4[i4]], s5 = STRETCH[m5[i5]];
+        int32_t s6 = STRETCH[m6[i6]], s7 = STRETCH[m7[i7]];
+        int32_t s8 = STRETCH[m8[i8]], s9 = STRETCH[m9[i9]];
+        int64_t d;
+        int32_t pa, pb, pc, p, pr, pr2, pf, ta, tb, tc, x, x2;
+        int j0, k0, frac, frac2, a0, a1, b0, b1, bit, tgt, ea, eb2, ec, ef, v;
+        uint32_t a = node * N_IN, b, c, abase, bbase;
+        int f;
+
+        d = (int64_t)wa[a] * s0 + (int64_t)wa[a + 1] * s1 + (int64_t)wa[a + 2] * s2 +
+            (int64_t)wa[a + 3] * s3 + (int64_t)wa[a + 4] * s4 +
+            (int64_t)wa[a + 5] * s5 + (int64_t)wa[a + 6] * s6 +
+            (int64_t)wa[a + 7] * s7 + (int64_t)wa[a + 8] * s8 +
+            (int64_t)wa[a + 9] * s9;
+        d >>= 8;
+        if (d < -2047) d = -2047; else if (d > 2047) d = 2047;
+        pa = SQUASH[d + 2047];
+
+        b = prev * N_IN;
+        d = (int64_t)wb[b] * s0 + (int64_t)wb[b + 1] * s1 + (int64_t)wb[b + 2] * s2 +
+            (int64_t)wb[b + 3] * s3 + (int64_t)wb[b + 4] * s4 +
+            (int64_t)wb[b + 5] * s5 + (int64_t)wb[b + 6] * s6 +
+            (int64_t)wb[b + 7] * s7 + (int64_t)wb[b + 8] * s8 +
+            (int64_t)wb[b + 9] * s9;
+        d >>= 8;
+        if (d < -2047) d = -2047; else if (d > 2047) d = 2047;
+        pb = SQUASH[d + 2047];
+
+        c = (node >> 5) * N_IN;
+        d = (int64_t)wc[c] * s0 + (int64_t)wc[c + 1] * s1 + (int64_t)wc[c + 2] * s2 +
+            (int64_t)wc[c + 3] * s3 + (int64_t)wc[c + 4] * s4 +
+            (int64_t)wc[c + 5] * s5 + (int64_t)wc[c + 6] * s6 +
+            (int64_t)wc[c + 7] * s7 + (int64_t)wc[c + 8] * s8 +
+            (int64_t)wc[c + 9] * s9;
+        d >>= 8;
+        if (d < -2047) d = -2047; else if (d > 2047) d = 2047;
+        pc = SQUASH[d + 2047];
+
+        ta = STRETCH[pa];
+        tb = STRETCH[pb];
+        tc = STRETCH[pc];
+        f = (int)(node * 3);
+        d = (int64_t)wf[f] * ta + (int64_t)wf[f + 1] * tb + (int64_t)wf[f + 2] * tc;
+        d >>= 8;
+        if (d < -2047) d = -2047; else if (d > 2047) d = 2047;
+        p = SQUASH[d + 2047];
+
+        abase = (((prev << 4) | (node >> 4)) & (APM_CTX - 1)) * APM_BINS;
+        x = STRETCH[p] + 2047;
+        j0 = x >> 7;
+        if (j0 > lim) j0 = lim;
+        frac = x & 127;
+        a0 = apm[abase + j0];
+        a1 = apm[abase + j0 + 1];
+        pr = (a0 * (128 - frac) + a1 * frac) >> 7;
+
+        bbase = ((h2 ^ ((node >> 3) * 0x9E3779B1u)) & (APM2_CTX - 1)) * APM2_BINS;
+        x2 = STRETCH[pr] + 2047;
+        k0 = x2 >> 7;
+        if (k0 > lim2) k0 = lim2;
+        frac2 = x2 & 127;
+        b0 = apm2[bbase + k0];
+        b1 = apm2[bbase + k0 + 1];
+        pr2 = (b0 * (128 - frac2) + b1 * frac2) >> 7;
+        pf = (pr2 * APM2_W + pr * (4 - APM2_W)) >> 2;
+        if (pf < 1) pf = 1; else if (pf > 2047) pf = 2047;
+
+        if (m->rc.enc) {
+            bit = (byte >> i) & 1;
+            rc_bit(&m->rc, pf, bit);
+        } else {
+            bit = rc_bit_dec(&m->rc, pf);
+        }
+        tgt = (1 - bit) << 11;
+
+        ef = tgt - p;
+        v = wf[f] + ((ef * ta) >> shm);
+        wf[f] = v > MIX_CLAMP ? MIX_CLAMP : (v < -MIX_CLAMP ? -MIX_CLAMP : v);
+        v = wf[f + 1] + ((ef * tb) >> shm);
+        wf[f + 1] = v > MIX_CLAMP ? MIX_CLAMP : (v < -MIX_CLAMP ? -MIX_CLAMP : v);
+        v = wf[f + 2] + ((ef * tc) >> shm);
+        wf[f + 2] = v > MIX_CLAMP ? MIX_CLAMP : (v < -MIX_CLAMP ? -MIX_CLAMP : v);
+
+        ea = tgt - pa;
+        v = wa[a] + ((ea * s0) >> shm);
+        wa[a] = v > MIX_CLAMP ? MIX_CLAMP : (v < -MIX_CLAMP ? -MIX_CLAMP : v);
+        v = wa[a + 1] + ((ea * s1) >> shm);
+        wa[a + 1] = v > MIX_CLAMP ? MIX_CLAMP : (v < -MIX_CLAMP ? -MIX_CLAMP : v);
+        v = wa[a + 2] + ((ea * s2) >> shm);
+        wa[a + 2] = v > MIX_CLAMP ? MIX_CLAMP : (v < -MIX_CLAMP ? -MIX_CLAMP : v);
+        v = wa[a + 3] + ((ea * s3) >> shm);
+        wa[a + 3] = v > MIX_CLAMP ? MIX_CLAMP : (v < -MIX_CLAMP ? -MIX_CLAMP : v);
+        v = wa[a + 4] + ((ea * s4) >> shm);
+        wa[a + 4] = v > MIX_CLAMP ? MIX_CLAMP : (v < -MIX_CLAMP ? -MIX_CLAMP : v);
+        v = wa[a + 5] + ((ea * s5) >> shm);
+        wa[a + 5] = v > MIX_CLAMP ? MIX_CLAMP : (v < -MIX_CLAMP ? -MIX_CLAMP : v);
+        v = wa[a + 6] + ((ea * s6) >> shm);
+        wa[a + 6] = v > MIX_CLAMP ? MIX_CLAMP : (v < -MIX_CLAMP ? -MIX_CLAMP : v);
+        v = wa[a + 7] + ((ea * s7) >> shm);
+        wa[a + 7] = v > MIX_CLAMP ? MIX_CLAMP : (v < -MIX_CLAMP ? -MIX_CLAMP : v);
+        v = wa[a + 8] + ((ea * s8) >> shm);
+        wa[a + 8] = v > MIX_CLAMP ? MIX_CLAMP : (v < -MIX_CLAMP ? -MIX_CLAMP : v);
+        v = wa[a + 9] + ((ea * s9) >> shm);
+        wa[a + 9] = v > MIX_CLAMP ? MIX_CLAMP : (v < -MIX_CLAMP ? -MIX_CLAMP : v);
+
+        eb2 = tgt - pb;
+        v = wb[b] + ((eb2 * s0) >> shm);
+        wb[b] = v > MIX_CLAMP ? MIX_CLAMP : (v < -MIX_CLAMP ? -MIX_CLAMP : v);
+        v = wb[b + 1] + ((eb2 * s1) >> shm);
+        wb[b + 1] = v > MIX_CLAMP ? MIX_CLAMP : (v < -MIX_CLAMP ? -MIX_CLAMP : v);
+        v = wb[b + 2] + ((eb2 * s2) >> shm);
+        wb[b + 2] = v > MIX_CLAMP ? MIX_CLAMP : (v < -MIX_CLAMP ? -MIX_CLAMP : v);
+        v = wb[b + 3] + ((eb2 * s3) >> shm);
+        wb[b + 3] = v > MIX_CLAMP ? MIX_CLAMP : (v < -MIX_CLAMP ? -MIX_CLAMP : v);
+        v = wb[b + 4] + ((eb2 * s4) >> shm);
+        wb[b + 4] = v > MIX_CLAMP ? MIX_CLAMP : (v < -MIX_CLAMP ? -MIX_CLAMP : v);
+        v = wb[b + 5] + ((eb2 * s5) >> shm);
+        wb[b + 5] = v > MIX_CLAMP ? MIX_CLAMP : (v < -MIX_CLAMP ? -MIX_CLAMP : v);
+        v = wb[b + 6] + ((eb2 * s6) >> shm);
+        wb[b + 6] = v > MIX_CLAMP ? MIX_CLAMP : (v < -MIX_CLAMP ? -MIX_CLAMP : v);
+        v = wb[b + 7] + ((eb2 * s7) >> shm);
+        wb[b + 7] = v > MIX_CLAMP ? MIX_CLAMP : (v < -MIX_CLAMP ? -MIX_CLAMP : v);
+        v = wb[b + 8] + ((eb2 * s8) >> shm);
+        wb[b + 8] = v > MIX_CLAMP ? MIX_CLAMP : (v < -MIX_CLAMP ? -MIX_CLAMP : v);
+        v = wb[b + 9] + ((eb2 * s9) >> shm);
+        wb[b + 9] = v > MIX_CLAMP ? MIX_CLAMP : (v < -MIX_CLAMP ? -MIX_CLAMP : v);
+
+        ec = tgt - pc;
+        v = wc[c] + ((ec * s0) >> shm);
+        wc[c] = v > MIX_CLAMP ? MIX_CLAMP : (v < -MIX_CLAMP ? -MIX_CLAMP : v);
+        v = wc[c + 1] + ((ec * s1) >> shm);
+        wc[c + 1] = v > MIX_CLAMP ? MIX_CLAMP : (v < -MIX_CLAMP ? -MIX_CLAMP : v);
+        v = wc[c + 2] + ((ec * s2) >> shm);
+        wc[c + 2] = v > MIX_CLAMP ? MIX_CLAMP : (v < -MIX_CLAMP ? -MIX_CLAMP : v);
+        v = wc[c + 3] + ((ec * s3) >> shm);
+        wc[c + 3] = v > MIX_CLAMP ? MIX_CLAMP : (v < -MIX_CLAMP ? -MIX_CLAMP : v);
+        v = wc[c + 4] + ((ec * s4) >> shm);
+        wc[c + 4] = v > MIX_CLAMP ? MIX_CLAMP : (v < -MIX_CLAMP ? -MIX_CLAMP : v);
+        v = wc[c + 5] + ((ec * s5) >> shm);
+        wc[c + 5] = v > MIX_CLAMP ? MIX_CLAMP : (v < -MIX_CLAMP ? -MIX_CLAMP : v);
+        v = wc[c + 6] + ((ec * s6) >> shm);
+        wc[c + 6] = v > MIX_CLAMP ? MIX_CLAMP : (v < -MIX_CLAMP ? -MIX_CLAMP : v);
+        v = wc[c + 7] + ((ec * s7) >> shm);
+        wc[c + 7] = v > MIX_CLAMP ? MIX_CLAMP : (v < -MIX_CLAMP ? -MIX_CLAMP : v);
+        v = wc[c + 8] + ((ec * s8) >> shm);
+        wc[c + 8] = v > MIX_CLAMP ? MIX_CLAMP : (v < -MIX_CLAMP ? -MIX_CLAMP : v);
+        v = wc[c + 9] + ((ec * s9) >> shm);
+        wc[c + 9] = v > MIX_CLAMP ? MIX_CLAMP : (v < -MIX_CLAMP ? -MIX_CLAMP : v);
+
+        v = a0 + ((tgt - a0) >> sA1);
+        apm[abase + j0] = (uint16_t)(v < 1 ? 1 : (v > 2047 ? 2047 : v));
+        v = a1 + ((tgt - a1) >> sA1);
+        apm[abase + j0 + 1] = (uint16_t)(v < 1 ? 1 : (v > 2047 ? 2047 : v));
+        v = b0 + ((tgt - b0) >> sA2);
+        apm2[bbase + k0] = (uint16_t)(v < 1 ? 1 : (v > 2047 ? 2047 : v));
+        v = b1 + ((tgt - b1) >> sA2);
+        apm2[bbase + k0 + 1] = (uint16_t)(v < 1 ? 1 : (v > 2047 ? 2047 : v));
+
+        if (bit) {
+            m0[i0] -= m0[i0] >> shc;
+            m1[i1] -= m1[i1] >> shc;
+            m2[i2] -= m2[i2] >> shc;
+            m3[i3] -= m3[i3] >> shc;
+            m4[i4] -= m4[i4] >> shc;
+            m5[i5] -= m5[i5] >> shc;
+            m6[i6] -= m6[i6] >> shc;
+            m7[i7] -= m7[i7] >> shc;
+            m8[i8] -= m8[i8] >> shc;
+            m9[i9] -= m9[i9] >> shc;
+        } else {
+            m0[i0] += (2048 - m0[i0]) >> shc;
+            m1[i1] += (2048 - m1[i1]) >> shc;
+            m2[i2] += (2048 - m2[i2]) >> shc;
+            m3[i3] += (2048 - m3[i3]) >> shc;
+            m4[i4] += (2048 - m4[i4]) >> shc;
+            m5[i5] += (2048 - m5[i5]) >> shc;
+            m6[i6] += (2048 - m6[i6]) >> shc;
+            m7[i7] += (2048 - m7[i7]) >> shc;
+            m8[i8] += (2048 - m8[i8]) >> shc;
+            m9[i9] += (2048 - m9[i9]) >> shc;
+        }
+
+        out = (out << 1) | bit;
+        node = (node << 1) | bit;
+    }
+    return out;
+}
+
+void moc5_shifts(void *h, int shc, int sA1, int sA2, int shm)
+{
+    moc5_t *m = (moc5_t *)h;
+    m->shc = shc;
+    m->sA1 = sA1;
+    m->sA2 = sA2;
+    m->shm = shm;
+}

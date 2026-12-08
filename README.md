@@ -49,43 +49,139 @@ python3 moc5_volume.py compress myfile.bin out.moc5 --mode delta --axis 5
 python3 moc5_volume.py decompress out.moc5 back.bin
 cmp myfile.bin back.bin && echo "lossless"
 
-python3 moc5_rc.py compress myfile.bin out.moc5r --axis 3 --nx 512   # range-coded
-python3 moc5_rc.py decompress out.moc5r back.bin
+python3 moc5_rc.py compress myfile.bin out.moc5r                # ROLZ + literal model, default grid
+python3 moc5_rc.py compress myfile.bin out.moc5s --grid size    # the 12-candidate size grid
+python3 moc5_rc.py decompress out.moc5r back.bin                # reads modes 2, 3 and 4
 
 # 4. run the regression tests
 python3 tests.py -v
+
+# 5. the results browser: leaderboard + a live test of your own file
+python3 board/server.py --port 3000
 ```
 
-`lzbench` tries four configurations per file and keeps the smallest, so it is the slow one
-(~2 minutes for the ~1 MB corpus). Everything else is seconds.
+`lzbench` tries dozens of configurations per file and keeps the smallest, so it is the slow one
+(~8 minutes for the ~1 MB corpus, almost all of it the search). Everything else is seconds.
+
+## Results browser
+
+`board/server.py` is a stdlib-only server (no dependencies) that reads the tables in `results/`
+and serves them as a page: the corpus total, the per-class leaderboard with the best cell in each
+row marked, encode/decode speed, and the configuration that shipped for each corpus file. It also
+runs a live test: drop a file (up to 256 KiB) or pick a corpus sample, and it compresses it with
+MOC5's default grid plus every reference codec installed here (zlib, lzma, bzip2, brotli), checks
+each round trip, and shows sizes and times. That is the same code path as
+`python3 moc5_rc.py compress`, so the page cannot disagree with the CLI.
+
+```bash
+python3 board/server.py --port 3000     # then open http://127.0.0.1:3000
+```
+
+Nothing is cached or stored: `/api/board` re-parses `results/codec_compare.txt` and
+`results/lz_results.txt` on every request, so the page shows whatever the last run wrote.
 
 ## Measured results
 
 Corpus: Python stdlib text, a 4 000-row CSV, a 512×512 8-bit raster, a genuine 64³ scalar field,
-and 200 KB of `os.urandom`. Sizes in bytes, containers include the 24-byte header; every pipeline
+and a 200 000-byte file of seeded pseudo-random bytes. The corpus is fully deterministic (`NOISE_SEED` in
+`build_corpus`), so the sizes below replay byte for byte; only the elapsed times vary by host.
+Sizes in bytes, containers include the 24-byte header; every pipeline
 falls back to plain deflate when it would otherwise lose, so nothing expands by more than 24 bytes.
 
-| file | zlib | lzma | pred + deflate | full engine |
-|---|---|---|---|---|
-| text.bin | **43 920** | 39 188 | 43 944 | 43 944 (falls back) |
-| table.csv | 42 894 | **16 980** | 42 918 | **39 949** |
-| raster.bin | 180 503 | 143 748 | 125 692 | **114 511** |
-| volume3d.bin | 74 217 | 26 556 | 10 654 | **10 513** |
-| noise.bin | 200 071 | 200 072 | 200 095 | 200 095 (falls back) |
-| **total** | 541 605 | 426 544 | 423 303 | **409 012** |
+| file | zlib | lzma | pred + deflate | engine (default) | engine (size mode) |
+|---|---|---|---|---|---|
+| text.bin | 43 920 | 39 188 | 43 944 | **40 473** | 40 473 |
+| table.csv | 42 894 | **16 980** | 42 918 | **17 087** | 17 087 |
+| raster.bin | 180 503 | 143 748 | 125 692 | **112 853** | 112 853 |
+| volume3d.bin | 74 217 | 26 556 | 10 654 | **10 513** | **9 325** |
+| noise.bin | 200 071 | 200 072 | 200 095 | 200 095 (falls back) | 200 095 (falls back) |
+| **total** | 541 605 | 426 544 | 423 303 | **381 021** (10.0 % / 10.7 %) | **379 833** (10.3 % / 11.0 %) |
+
+Two grids: `LZ_COMBOS` (eight candidates, what compression ships) and `LZ_COMBOS_SIZE` (twelve).
+After the grid picks a winner, the encoder refines it: the min_match values (2, 4, 5, 7, 8) and order
+neighbours the winning candidate did not carry are screened on a 64 KB prefix, and the one that wins
+that prefix is full-encoded and kept only if the stream is smaller (report Part 31). That is what
+`table.csv` lives on: 20 654 → 17 087 with the default eight candidates, no extra slots. It costs
++27 % encode time (227 s → 289 s of candidate encoding over the corpus), and the two files it changes
+decode slower — `text.bin` 0.37 → 0.26 MB/s and `table.csv` 0.37 → 0.22 — because a longer minimum
+match spends more of the stream on literals; the corpus-wide figure moves 0.45 → 0.35 MB/s, of which
+some is host noise (the unchanged `raster.bin` and `volume3d.bin` containers also read 15 % slower in
+that same run).
+
+Size mode adds order 8, which now buys one thing: 1 188 bytes on `volume3d` (10 513 → 9 325) at
+**+39 % encode time** (289 s → 402 s) and 1.28× slower decode on that file. It no longer buys anything
+on `table.csv` — refinement reaches 17 087 from the default grid, and the larger grid ships that same
+container. It also gains nothing on a differently shaped CSV (`holdout/csv2.csv`, report Part 17).
+Size mode is opt-in: `combos=LZ_COMBOS_SIZE`, or `python3 moc5_rc.py lzbench --grid size`. `lzbench`
+prints both totals from one run (`--grid both` is the default; candidates the grids share are encoded
+once), each row carrying `enc s` (time spent on that grid's candidates) and `dec MB/s` (measured on the
+container that ships), so a trade in either direction cannot hide — see `results/lz_results.txt`.
+
+Neither grid searches blindly: a file deflate -1 cannot compress at all is skipped outright, and the
+order-8 candidates only run if they win a 64 KB prefix of the same residual (Part 24). The refinement
+uses the same prefix screen, so its own cost is one full encode per round rather than six.
 
 Where it stands, stated plainly:
 
-* **Continuous-tone data (raster): −8.9 %** against the best deflate pipeline, −36.6 % against zlib.
-  This is the strongest, most reproducible result and it survives held-out halves (+9.3 %).
+* **Continuous-tone data (raster): −10.2 %** against the best deflate pipeline, −37.5 % against zlib.
+  This is the strongest, most reproducible result against the LZ family and it survives held-out
+  halves — but it is not a win over everything: a 2007 context mixer is still ahead (Part 27, whose
+  raster margin predates literal mode 3 by 790 bytes).
 * **Smooth volumetric data (64³ field): −85.8 %** against zlib, and 1.3 % ahead of the deflate
-  pipeline — which on the held-out half flips to 9.6 % behind, so: parity, not a win.
-* **CSV: −6.9 %** against zlib. First file where the engine beats plain zlib on merit.
-* **Text: still 1.4 % behind zlib** (2.20 vs 2.17 bits/byte) and 13 % behind lzma, so it falls back.
+  pipeline as shipped; letting order 8 pair with literal model 3 takes it to 9 325 (−87.4 %, 12.5 %
+  ahead), and that 1 188-byte step is size mode only. The held-out half still flips behind, so treat
+  the pipeline comparison as parity either way.
+* **CSV: −60.2 %** against zlib as shipped (17 087), and no longer a size-mode story: the default
+  grid reaches it with `min_match 8`, found by Part 31's refinement, and size mode's twelve
+  candidates now add nothing on this file. The chain is 39 949 (deflate) → 20 654 (literal mode 3,
+  Part 30) → 17 087 (refinement). It is 1.006× `lzma` — 107 bytes larger, which is a tie in all but
+  the last digit. The win is not `table.csv`-shaped: on the differently shaped holdout table
+  (`holdout/csv2.csv`) the shipped search reads 34 696 against zlib's 41 883 — 17.2 % ahead, and 1.4 %
+  *ahead* of `lzma`'s 35 180, where literal model 2 was 8.4 % behind zlib.
+* **Text: 7.9 % ahead of zlib** (2.00 vs 2.17 bits/byte). Part 30 measured both halves at +3.2 % /
+  +3.0 % against zlib with the shipped geometry; Part 31's refinement moved the whole file another
+  255 bytes down, so those halves are conservative. The held-out text file behaves the same way:
+  `holdout/text2.bin` reads 37 269 against zlib's 40 008 (6.8 % ahead). It is still 3.3 % behind
+  `lzma`, so read it as a win over zlib rather than over `lzma`.
+* **Literal mode 3 is what ships now.** Nine contexts (order 0/1/2/4/6, sparse skip-gram, word, 2D
+  neighbours with a gradient predictor, and an LZP prediction taken from the ROLZ slot table), three
+  layer-1 mixers, a layer-2 mixer and the two APM stages; in pure Python it costs 3.1–3.5× literal
+  model 2, with the C core (`moc5_lit.c`) it is 2.7–5.5× **faster** than mode 2 was. Raster is the case
+  the premise got wrong: its residual is memoryless, so no context set reaches the projected 3.1 bits
+  per literal (Part 29), and the 790 bytes it gained are the whole of what is there.
 * **Random data: untouched.** Deflate is shipped, +24 bytes of header.
 
-Overall: 3.4 % under the best deflate pipeline and 4.1 % under `lzma` on this corpus, almost
-entirely driven by the raster result.
+Overall: as shipped, 10.0 % under the best deflate pipeline and 10.7 % under `lzma`; **size mode**
+reaches 10.3 % / 11.0 % at the search cost above. The two files that moved most are `table.csv`
+(−3 567 B) and `text.bin` (−255 B), both from Part 31's refinement rather than from a new model.
+
+Against a wider field (competitor totals from `results/codec_compare.txt`, `results/lz_results.txt`
+totals, recomputed): the corpus total beats zlib (−29.6 %), zstd −19 (−18.1 %), bzip2 (−8.0 %),
+xz −9e (−10.8 %) and brotli −11 (−11.7 %), and it is now **0.2 % (872 bytes) ahead of lpaq1** (a 2007
+context mixer). It still **loses 15.3 % to paq8px −8** (the current reference CM, 50 436 bytes).
+paq8px is the smallest on four of the five files, so MOC5 wins no class: volumetric 1.60× behind
+paq8px (6 579 B, with no image or 3D model applied — `default` block), raster 14.6 % behind, text
+62.2 % behind, and `table.csv` 37.0× behind, that file being fully deterministic (`user%05d`, `+3.01`,
+`+1` per row). The total is misleading in both directions: against xz it is a 10.8 % win made of a
+47 350-byte raster + volume win against a 1 276-byte text + CSV loss, while against paq8px every class
+loses. The comparison run is the one with literal mode 3 and Part 31's refinement
+(`results/codec_compare.txt`, run 7): MOC5's column is the only thing that moved, the other 42 size
+cells are byte-identical to the five runs before it, and the deltas above are recomputed from it.
+
+Speed is the other axis, and the C literal core moved it: **Part 27's field comparison (run 7) reads
+MOC5 at 0.296 MB/s encoding and 0.374 decoding** over the four compressible files, against 0.060 /
+0.064 with the Python mode-2 model. That is **1.28× slower than lpaq1 (2007) to encode and parity on
+decode**, and 66× / 79× faster than paq8px instead of 11× / 12×. Per file the decode of the shipped
+container is 0.26 MB/s on `text.bin`, 0.22 on `table.csv`, 0.18 on `raster.bin`, 1.49 on
+`volume3d.bin`, because the literal model runs in C and only the ROLZ structure bits cross the
+Python/ctypes boundary. Encode moved less: the search is still Python, and it is the dominant cost,
+289 s of candidate encoding for the default grid and 402 s for size mode — up from 227 s and 347 s
+because Part 31's refinement adds a full encode per grid — while a single-configuration encode that
+took 22.6 s in Python takes 1.4 s through C. `results/speed.txt` and `python3 speed.py` describe the
+pre-C code; Parts 15–28 of `docs/moc5_report.md` have the earlier tables (two significant figures, and
+the host moves ±40 % between runs), Part 30 has the literal core, and Part 31 §7 has run 7.
+`raster.bin` is still most of the encode cost — 144 s of the 289 s — and the 200 000-byte random file
+costs nothing at all, because the gates in Part 24 skip it outright.
 
 ## Layout
 
@@ -93,9 +189,12 @@ entirely driven by the raster result.
 moc5_volume.py     geometry, predictors, DEFLATE container, benchmark CLI
 moc5_rc.py         range coder, context models, ROLZ + literal model, its own CLIs
 tests.py           regression tests (round-trip, fallbacks, known behaviour)
+speed.py           throughput against zlib level 9, per file and per corpus
+codec_compare.py   sizes and speeds against the field, MOC5 timed in, host-calibrated
+board/             results browser: leaderboard page + live codec test (stdlib only)
 moc5_lab.html      3D lab: load a file, see the volume, sweep it, measure deflate sizes
 docs/moc5_report.md  full write-up: design, measurements, bugs found, next steps
-results/*.txt      raw output of the three benchmarks
+results/*.txt      raw output of the benchmarks (deflate, ROLZ, speed, codec comparison)
 ```
 
 ## Container format
@@ -124,10 +223,11 @@ a browser here.
 
 ## Limits worth knowing
 
-* Pure Python. The range coder processes ~30–70 KB/s; the benchmarks are minutes, not seconds.
+* Pure Python. The range coder runs at roughly 30–110 KB/s on literal-heavy files and 0.6–1.1 MB/s
+  where matches dominate; the benchmarks are minutes, not seconds.
   A C or Rust port is the obvious next move for real use.
 * The match finder is greedy with no optimal parsing and no repeat offsets, which is why lzma is
-  2.35× smaller on the CSV.
+  1.6× smaller on the CSV (1.4× in size mode).
 * Text needs a secondary estimation (SSE/APM) stage and adaptive mixing weights; the current
   count-weighted mix is about one percent short of zlib.
 * Full detail, including two real bugs found in the literal model and the numbers behind every

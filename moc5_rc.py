@@ -35,6 +35,16 @@ Literal model (mode 4, optional)
     backoff PPM gets from escape symbols without coding any escapes.  Selected
     per file against the residual magnitude model.
 
+Parameter refinement (after the grid, always on)
+    The grid fixes min_match at 3 or 6 and carries only two candidate counts, so
+    the encoder then tries the min_match values (2, 4, 5, 7, 8) and the order
+    neighbours (-1, +1) that the winning candidate did not have.  Each round is
+    screened on the first 64 KiB of the residual, only the winner of that prefix
+    is full-encoded, and it is kept only if the full stream is smaller.  Two
+    rounds at most, and a containing grid starts from the smaller grid's refined
+    container.  The header records the winner, so the decoder is unchanged.
+    Part 31 of the report has the measurement.
+
 Layer 2 -- order-N context prediction (default N = 8)
     A 20-bit hash of the previous N residuals indexes a table holding the byte
     that followed that context last time.  Only when the table already has an
@@ -52,7 +62,7 @@ Container (same 24-byte header as the deflate engine, mode 3):
 Usage
     python3 moc5_rc.py selfcheck
     python3 moc5_rc.py bench [--corpus corpus] [--top 2]
-    python3 moc5_rc.py compress in.bin out.moc5r [--axis 4 --nx 512] [--no-order4]
+    python3 moc5_rc.py compress in.bin out.moc5r [--grid default|size] [--top N]
     python3 moc5_rc.py decompress out.moc5r back.bin
 """
 
@@ -60,6 +70,7 @@ from __future__ import annotations
 
 import argparse
 import lzma
+import math
 import os
 import sys
 import time
@@ -97,7 +108,6 @@ ORDERS_TRIED = (0, 4, 8)  # the encoder tries these and records the winner in th
 
 # ROLZ layer
 LZ_ORDER_DEFAULT = 4      # match-context length in bytes
-LZ_ORDERS_TRIED = (3, 6, 8)
 LZ_SLOTS = 4              # candidate matches kept per context (the "reduced offset" set)
 LZ_SLOT_BITS = 2          # log2(LZ_SLOTS): index field width in the token
 LZ_HASH_BITS = 18
@@ -106,8 +116,33 @@ MIN_MATCH = 3
 MAX_LEN = 65535
 # (context length, index bits, literal model) combinations the encoder tries;
 # the winner is recorded in the header.  Literal model 0 = residual magnitude
-# model, 1 = order-N byte context model (see LiteralModel).
-LZ_COMBOS = ((3, 2, 0, 3), (8, 4, 0, 3), (3, 2, 1, 3), (3, 2, 1, 6))
+# model, 1 = order-N byte context model (see LiteralModel), 2 = mixed contexts
+# + APM (see LiteralModel2).
+#
+# LZ_COMBOS is the default grid.  It carries both mixed literal models: mode 3
+# is smaller on every file it was measured on (text -4.4 %, table.csv -25.5 %,
+# volume3d -3.9 %, raster -0.6 % against mode 2 at the same combo), and with the
+# C literal core built it is also faster than mode 2 was in pure Python.  Without
+# the C core it costs 3.1-3.5x mode 2 on literal-heavy files, and the sizes it
+# produces are identical either way (tests.py checks that), so only speed moves.
+#
+# `_refine` then searches min_match values and order neighbours that the grid
+# does not carry, which is where most of the current CSV win comes from (report,
+# Part 31): table.csv 20 654 -> 17 087 with the default grid, no extra slots.
+#
+# LZ_COMBOS_SIZE adds order 8.  Since Part 31 it buys 1 188 bytes on volume3d
+# (10 513 -> 9 325, -11.3 %) and nothing else: the default grid plus refinement
+# already reproduces its table.csv result, so it stays opt-in -- pass
+# combos=LZ_COMBOS_SIZE, or run `lzbench --grid size`, and pay +39 % of candidate
+# encoding for the one file (report, Parts 17-18, 30, 31).
+#
+# Mode 3 is what the shipped grid selects on text, table.csv and raster; mode 0
+# still wins on volume3d there, because that file's residual is nearly all
+# matches.  Both grids carry both models, and the winner is recorded per file.
+LZ_COMBOS = ((3, 2, 0, 3), (8, 4, 0, 3), (3, 2, 1, 3), (3, 2, 1, 6),
+             (3, 2, 2, 3), (3, 2, 2, 6), (3, 2, 3, 3), (3, 2, 3, 6))
+LZ_COMBOS_SIZE = LZ_COMBOS + ((8, 4, 2, 3), (8, 4, 2, 6), (8, 4, 3, 3),
+                              (8, 4, 3, 6))
 
 # order-N literal model
 LIT_BITS = 20
@@ -557,6 +592,795 @@ def _lit_decode(lm, dec, hist: int) -> int:
     return byte
 
 
+# --------------------------------------------------------------------------
+# literal model 2: context mixing + APM
+# --------------------------------------------------------------------------
+MIX_MODELS = 4
+MIX_SHIFT = 17            # weight learning rate: dw = (err * stretch) >> MIX_SHIFT
+#                            retuned after the counters moved to shift 1, whose much
+#                            more volatile inputs want slower weights (16 was the
+#                            optimum against the old shift-5 counters)
+MIX_CLAMP = 4096
+APM_CTX = 4096            # (previous byte) x (high bits of the tree node)
+APM_BINS = 33
+APM2_CTX = 16384          # second APM stage: order-2 hash x (node >> 3)
+#                            (65 536 buys 3-6 more bytes on the corpus for 4x the table)
+APM2_BINS = 33
+APM2_W = 4                # final blend /4: (pr2 * W + pr1 * (4 - W));
+#                           4 = the order-2 stage replaces the order-1 output entirely
+CTR_SHIFT = 1             # literal counter adaptation (swept; 5 was the residual model's value)
+APM1_SHIFT = 5            # order-1 APM adaptation (swept; 6 was inherited)
+APM2_SHIFT = 4            # order-2 APM adaptation (swept; 6 was inherited)
+DEFAULT_SHIFTS = (CTR_SHIFT, APM1_SHIFT, APM2_SHIFT, MIX_SHIFT)
+
+# Candidate (counter, apm1, apm2, mix) adaptation sets the encoder tries per
+# file for literal model 2; the winner is recorded in the container.  This is
+# the same search shape as LZ_COMBOS: try them, keep the smallest.
+LZ_SHIFTS = ((1, 5, 4, 17), (2, 4, 4, 17), (1, 4, 5, 17))
+
+# Two gates that stop the search early when its answer is already known.
+# Part 24 has the measurements; both are size-neutral on the corpus.
+INCOMPRESSIBLE_MIN = 1 << 14   # below this the deflate probe costs more than it saves
+PROBE_BYTES = 1 << 16          # prefix used to predict the extra candidates
+PROBE_KEY = "probe"            # spend key for the probe itself (never a combo)
+
+# Local refinement, after the grid has picked a winner.  The grid carries only
+# min_match 3 and 6, and only order 3/8 with candidate counts 4/16; the files
+# that care are not all served by those points.  Measured on the corpus with
+# the shipped geometry, min_match 7 takes table.csv 20 654 -> 17 186 (-16.8 %)
+# and text 40 728 -> 40 555, at one extra encode.  Each round tries the values
+# the grid does not carry, screens them on the PROBE_BYTES prefix, and
+# full-encodes only the variant that won the prefix; a round that wins nothing
+# ends the search.  The container records whatever wins, so decode is unchanged.
+REFINE_KEY = "refine"          # spend key prefix, per grid index
+REFINE_MM = (2, 4, 5, 7, 8)    # min_match values the grid does not carry
+REFINE_ORDERS = (-1, 1)        # order neighbours of the grid's winner
+REFINE_ROUNDS = 2
+
+
+def incompressible(data: bytes) -> bool:
+    """True when deflate level 1 cannot take a single byte out of `data`.
+
+    A 32 KiB-window LZ with Huffman coding finding no redundancy is a strong
+    signal that the ROLZ search finds none either: it would have to beat
+    deflate by the 24 header bytes it costs, on data where nothing compressed.
+    """
+    return len(data) >= INCOMPRESSIBLE_MIN and len(zlib.compress(data, 1)) >= len(data)
+
+# Literal-model shift set: 2 control bytes, four 4-bit fields, present only when
+# lit_mode is 2 or 3.  The fixed header has no room (mode 4 uses all three shorts), so
+# the flag that says "these bytes exist" lives in the spare bits of `packed`:
+#     b0 = counter | apm1 << 4        b1 = apm2 | (mix - MIX_BIAS) << 4
+# MIX_BIAS lets realistic mix shifts (15-22) fit in four bits.
+SHIFT_FLAG = 0x80
+MIX_BIAS = 8
+
+
+def pack_shifts(sh: tuple[int, int, int, int]) -> bytes:
+    ctr, a1, a2, mix = sh
+    if not (0 <= ctr < 16 and 0 <= a1 < 16 and 0 <= a2 < 16
+            and MIX_BIAS <= mix < MIX_BIAS + 16):
+        raise ValueError(f"shift set out of range: {sh}")
+    return bytes((ctr | (a1 << 4), a2 | ((mix - MIX_BIAS) << 4)))
+
+
+def unpack_shifts(raw: bytes) -> tuple[int, int, int, int]:
+    return raw[0] & 15, raw[0] >> 4, raw[1] & 15, (raw[1] >> 4) + MIX_BIAS
+
+
+def _build_stretch() -> list[int]:
+    out = [0] * 2049      # counters start at 2048, so index 2048 must be valid
+    for p in range(2049):
+        q = p if p > 0 else 1
+        if q > 2047:
+            q = 2047
+        out[p] = int(round(math.log(q / (2048 - q)) * 256))
+    return out
+
+
+def _build_squash() -> list[int]:
+    out = [0] * 4096
+    for i in range(4096):
+        v = int(round(2048.0 / (1.0 + math.exp(-(i - 2047) / 256.0))))
+        out[i] = 1 if v < 1 else (2047 if v > 2047 else v)
+    return out
+
+
+STRETCH = _build_stretch()
+SQUASH = _build_squash()
+
+
+def _apm_table(contexts: int, bins: int) -> array:
+    """Starting APM mapping: squash((bin - 16) * 128) for every context.
+
+    No counter depends on the file, so this table is identical for every model
+    and every input: it is built once per process (72 ms of Python for both
+    stages on this host) and copied into each model, where the copy costs
+    3.7 ms, so a model's tables come to 5.1 ms instead of 72 (Part 28).
+    """
+    out = array("H", [0]) * (contexts * bins)
+    for c in range(contexts):
+        base = c * bins
+        for j in range(bins):
+            idx = (j - 16) * 128 + 2047
+            if idx < 0:
+                idx = 0
+            elif idx > 4095:
+                idx = 4095
+            out[base + j] = SQUASH[idx]
+    return out
+
+
+_APM_TEMPLATES: dict[tuple[int, int], array] = {}
+
+
+def _apm_template(contexts: int, bins: int) -> array:
+    """A fresh copy of the starting table; the cached one never leaves here.
+
+    Returning the cache itself would be a trap: the first model that adapts
+    would seed every model built afterwards in the same process, and the only
+    symptom would be containers that depend on what was compressed before them.
+    Measured, that is not a small effect: an 8 000-byte sample encodes to 121
+    bytes from a cold process and to 86 after another file has run in it.
+    """
+    key = (contexts, bins)
+    table = _APM_TEMPLATES.get(key)
+    if table is None:
+        table = _APM_TEMPLATES[key] = _apm_table(contexts, bins)
+    return array("H", table)
+
+
+class LiteralModel2:
+    """Four byte-context models combined by logistic mixing, then refined by an
+    APM (secondary symbol estimation) stage.
+
+    The models are order-0, order-1 exact, and order-2 / order-4 hashed.  Where
+    LiteralModel averages them with visit counts, this one mixes their stretched
+    probabilities with per-node weights trained online, so a context that keeps
+    being wrong loses its vote instead of merely staying quiet.  The APM then
+    re-maps the mixed probability through a table indexed by the previous byte
+    and the node, interpolating between two bins.
+    """
+
+    __slots__ = ("m0", "m1", "m2", "m3", "w", "apm", "apm2")
+
+    def __init__(self):
+        self.m0 = array("H", [2048]) * 256
+        self.m1 = array("H", [2048]) * (1 << 16)
+        self.m2 = array("H", [2048]) * LIT_SIZE
+        self.m3 = array("H", [2048]) * LIT_SIZE
+        self.w = array("i", [64]) * (256 * MIX_MODELS)
+        self.apm = _apm_template(APM_CTX, APM_BINS)
+        self.apm2 = _apm_template(APM2_CTX, APM2_BINS)
+
+
+def _lit2_encode(lm, enc, hist: int, byte: int, sh,
+                 STRETCH=STRETCH, SQUASH=SQUASH, LIT_MASK=LIT_MASK,
+                 LIT_SHIFT=LIT_SHIFT, MASK64=MASK64, MIX_MODELS=MIX_MODELS,
+                 MIX_CLAMP=MIX_CLAMP, APM_BINS=APM_BINS, APM2_BINS=APM2_BINS,
+                 APM2_CTX=APM2_CTX) -> None:
+    # The module constants this loop touches are default arguments on purpose:
+    # LOAD_FAST instead of LOAD_GLOBAL. Measured: ~7 % off a text encode over
+    # six interleaved pairs, nothing resolvable on raster or on decode, all of
+    # it inside this host's A/A spread (Part 28).
+    m0, m1, m2, m3, w = lm.m0, lm.m1, lm.m2, lm.m3, lm.w
+    apm, apm2 = lm.apm, lm.apm2
+    shc, sA1, sA2, shm = sh
+    prev = hist & 0xFF
+    h2 = (((hist & 0xFFFF) * 0x9E3779B97F4A7C15) & MASK64) >> LIT_SHIFT
+    h4 = (((hist & 0xFFFFFFFF) * 0xC2B2AE3D27D4EB4F) & MASK64) >> LIT_SHIFT
+    lim = APM_BINS - 2
+    lim2 = APM2_BINS - 2
+    node = 1
+    eb = enc.bit_p
+    for i in range(7, -1, -1):
+        bit = (byte >> i) & 1
+        i0 = node
+        i1 = (prev << 8) | node
+        i2 = (h2 ^ (node * 0x9E3779B9)) & LIT_MASK
+        i3 = (h4 ^ (node * 0x85EBCA6B)) & LIT_MASK
+        s0 = STRETCH[m0[i0]]
+        s1 = STRETCH[m1[i1]]
+        s2 = STRETCH[m2[i2]]
+        s3 = STRETCH[m3[i3]]
+        wb = node * MIX_MODELS
+        dot = (w[wb] * s0 + w[wb + 1] * s1 + w[wb + 2] * s2 + w[wb + 3] * s3) >> 8
+        if dot < -2047:
+            dot = -2047
+        elif dot > 2047:
+            dot = 2047
+        p = SQUASH[dot + 2047]
+        abase = ((prev << 4) | (node >> 4)) * APM_BINS
+        x = STRETCH[p] + 2047
+        j0 = x >> 7
+        if j0 > lim:
+            j0 = lim
+        frac = x & 127
+        a0 = apm[abase + j0]
+        a1 = apm[abase + j0 + 1]
+        pr = (a0 * (128 - frac) + a1 * frac) >> 7
+        bbase = ((h2 ^ ((node >> 3) * 0x9E3779B1)) & (APM2_CTX - 1)) * APM2_BINS
+        x2 = STRETCH[pr] + 2047
+        k0 = x2 >> 7
+        if k0 > lim2:
+            k0 = lim2
+        frac2 = x2 & 127
+        b0 = apm2[bbase + k0]
+        b1 = apm2[bbase + k0 + 1]
+        pr2 = (b0 * (128 - frac2) + b1 * frac2) >> 7
+        pf = (pr2 * APM2_W + pr * (4 - APM2_W)) >> 2
+        if pf < 1:
+            pf = 1
+        elif pf > 2047:
+            pf = 2047
+        eb(pf, bit)
+        err = (((1 - bit) << 11) - p)   # p is P(bit == 0), as in bit_p
+        wb0 = w[wb] + ((err * s0) >> shm)
+        w[wb] = MIX_CLAMP if wb0 > MIX_CLAMP else (-MIX_CLAMP if wb0 < -MIX_CLAMP else wb0)
+        wb0 = w[wb + 1] + ((err * s1) >> shm)
+        w[wb + 1] = MIX_CLAMP if wb0 > MIX_CLAMP else (-MIX_CLAMP if wb0 < -MIX_CLAMP else wb0)
+        wb0 = w[wb + 2] + ((err * s2) >> shm)
+        w[wb + 2] = MIX_CLAMP if wb0 > MIX_CLAMP else (-MIX_CLAMP if wb0 < -MIX_CLAMP else wb0)
+        wb0 = w[wb + 3] + ((err * s3) >> shm)
+        w[wb + 3] = MIX_CLAMP if wb0 > MIX_CLAMP else (-MIX_CLAMP if wb0 < -MIX_CLAMP else wb0)
+        tgt = (1 - bit) << 11
+        n0 = a0 + ((tgt - a0) >> sA1)
+        apm[abase + j0] = 1 if n0 < 1 else (2047 if n0 > 2047 else n0)
+        n1 = a1 + ((tgt - a1) >> sA1)
+        apm[abase + j0 + 1] = 1 if n1 < 1 else (2047 if n1 > 2047 else n1)
+        n0 = b0 + ((tgt - b0) >> sA2)
+        apm2[bbase + k0] = 1 if n0 < 1 else (2047 if n0 > 2047 else n0)
+        n1 = b1 + ((tgt - b1) >> sA2)
+        apm2[bbase + k0 + 1] = 1 if n1 < 1 else (2047 if n1 > 2047 else n1)
+        v = m0[i0]
+        m0[i0] = v + ((2048 - v) >> shc) if not bit else v - (v >> shc)
+        v = m1[i1]
+        m1[i1] = v + ((2048 - v) >> shc) if not bit else v - (v >> shc)
+        v = m2[i2]
+        m2[i2] = v + ((2048 - v) >> shc) if not bit else v - (v >> shc)
+        v = m3[i3]
+        m3[i3] = v + ((2048 - v) >> shc) if not bit else v - (v >> shc)
+        node = (node << 1) | bit
+
+
+def _lit2_decode(lm, dec, hist: int, sh,
+                 STRETCH=STRETCH, SQUASH=SQUASH, LIT_MASK=LIT_MASK,
+                 LIT_SHIFT=LIT_SHIFT, MASK64=MASK64, MIX_MODELS=MIX_MODELS,
+                 MIX_CLAMP=MIX_CLAMP, APM_BINS=APM_BINS, APM2_BINS=APM2_BINS,
+                 APM2_CTX=APM2_CTX) -> int:
+    m0, m1, m2, m3, w = lm.m0, lm.m1, lm.m2, lm.m3, lm.w
+    apm, apm2 = lm.apm, lm.apm2
+    shc, sA1, sA2, shm = sh
+    prev = hist & 0xFF
+    h2 = (((hist & 0xFFFF) * 0x9E3779B97F4A7C15) & MASK64) >> LIT_SHIFT
+    h4 = (((hist & 0xFFFFFFFF) * 0xC2B2AE3D27D4EB4F) & MASK64) >> LIT_SHIFT
+    lim = APM_BINS - 2
+    lim2 = APM2_BINS - 2
+    node = 1
+    byte = 0
+    db = dec.bit_p
+    for _ in range(8):
+        i0 = node
+        i1 = (prev << 8) | node
+        i2 = (h2 ^ (node * 0x9E3779B9)) & LIT_MASK
+        i3 = (h4 ^ (node * 0x85EBCA6B)) & LIT_MASK
+        s0 = STRETCH[m0[i0]]
+        s1 = STRETCH[m1[i1]]
+        s2 = STRETCH[m2[i2]]
+        s3 = STRETCH[m3[i3]]
+        wb = node * MIX_MODELS
+        dot = (w[wb] * s0 + w[wb + 1] * s1 + w[wb + 2] * s2 + w[wb + 3] * s3) >> 8
+        if dot < -2047:
+            dot = -2047
+        elif dot > 2047:
+            dot = 2047
+        p = SQUASH[dot + 2047]
+        abase = ((prev << 4) | (node >> 4)) * APM_BINS
+        x = STRETCH[p] + 2047
+        j0 = x >> 7
+        if j0 > lim:
+            j0 = lim
+        frac = x & 127
+        a0 = apm[abase + j0]
+        a1 = apm[abase + j0 + 1]
+        pr = (a0 * (128 - frac) + a1 * frac) >> 7
+        bbase = ((h2 ^ ((node >> 3) * 0x9E3779B1)) & (APM2_CTX - 1)) * APM2_BINS
+        x2 = STRETCH[pr] + 2047
+        k0 = x2 >> 7
+        if k0 > lim2:
+            k0 = lim2
+        frac2 = x2 & 127
+        b0 = apm2[bbase + k0]
+        b1 = apm2[bbase + k0 + 1]
+        pr2 = (b0 * (128 - frac2) + b1 * frac2) >> 7
+        pf = (pr2 * APM2_W + pr * (4 - APM2_W)) >> 2
+        if pf < 1:
+            pf = 1
+        elif pf > 2047:
+            pf = 2047
+        bit = db(pf)
+        err = (((1 - bit) << 11) - p)   # p is P(bit == 0), as in bit_p
+        wb0 = w[wb] + ((err * s0) >> shm)
+        w[wb] = MIX_CLAMP if wb0 > MIX_CLAMP else (-MIX_CLAMP if wb0 < -MIX_CLAMP else wb0)
+        wb0 = w[wb + 1] + ((err * s1) >> shm)
+        w[wb + 1] = MIX_CLAMP if wb0 > MIX_CLAMP else (-MIX_CLAMP if wb0 < -MIX_CLAMP else wb0)
+        wb0 = w[wb + 2] + ((err * s2) >> shm)
+        w[wb + 2] = MIX_CLAMP if wb0 > MIX_CLAMP else (-MIX_CLAMP if wb0 < -MIX_CLAMP else wb0)
+        wb0 = w[wb + 3] + ((err * s3) >> shm)
+        w[wb + 3] = MIX_CLAMP if wb0 > MIX_CLAMP else (-MIX_CLAMP if wb0 < -MIX_CLAMP else wb0)
+        tgt = (1 - bit) << 11
+        n0 = a0 + ((tgt - a0) >> sA1)
+        apm[abase + j0] = 1 if n0 < 1 else (2047 if n0 > 2047 else n0)
+        n1 = a1 + ((tgt - a1) >> sA1)
+        apm[abase + j0 + 1] = 1 if n1 < 1 else (2047 if n1 > 2047 else n1)
+        n0 = b0 + ((tgt - b0) >> sA2)
+        apm2[bbase + k0] = 1 if n0 < 1 else (2047 if n0 > 2047 else n0)
+        n1 = b1 + ((tgt - b1) >> sA2)
+        apm2[bbase + k0 + 1] = 1 if n1 < 1 else (2047 if n1 > 2047 else n1)
+        v = m0[i0]
+        m0[i0] = v + ((2048 - v) >> shc) if not bit else v - (v >> shc)
+        v = m1[i1]
+        m1[i1] = v + ((2048 - v) >> shc) if not bit else v - (v >> shc)
+        v = m2[i2]
+        m2[i2] = v + ((2048 - v) >> shc) if not bit else v - (v >> shc)
+        v = m3[i3]
+        m3[i3] = v + ((2048 - v) >> shc) if not bit else v - (v >> shc)
+        byte = (byte << 1) | bit
+        node = (node << 1) | bit
+    return byte
+
+
+# --- literal model 3: nine contexts, two mixer layers (Part 29) -------------
+CM3_INPUTS = 10
+CM3_W0 = 25               # layer 1 starts as an average: 10 x 25 = 250
+CM3_WF = 85               # layer 2 starts as an average: 3 x 85 = 255
+CM3_NONE = 256            # "the LZP predictor has nothing" slot
+
+
+class LiteralModel3:
+    """Nine context models, a two-layer mixer, two APM stages.
+
+    Contexts: order 0, 1, 2, 4 and 6; a sparse skip-gram (the bytes two and four
+    back); a word context (the trailing run of letters, hashed with its length);
+    a 2D neighbour context (left, up, up-left, up-right of the residual array,
+    used only when the file has a 2D geometry); an LZP prediction - the byte that
+    followed the most recent occurrence of the current order-N history - learned
+    per (tree node, predicted byte); and a gradient predictor over the same
+    neighbours (clamp(left + up - up-left)), learned per (node, prediction).
+
+    Layer 1 is three mixers over the same nine inputs: one selected by the bit
+    tree node, one by the previous byte, one by the top bits of the node (a
+    coarse global one).  Layer 2 mixes their three outputs.  One layer of
+    weights cannot let different models dominate in different contexts, and with
+    nine inputs its weights are pulled nine ways at once; the second layer is
+    what makes a wider context set usable (Part 29).
+    """
+
+    __slots__ = ("m0", "m1", "m2", "m3", "m4", "m5", "m6", "m7", "m8", "m9",
+                 "wa", "wb", "wc", "wf", "apm", "apm2")
+
+    def __init__(self):
+        self.m0 = array("H", [2048]) * 256
+        self.m1 = array("H", [2048]) * (1 << 16)
+        self.m2 = array("H", [2048]) * LIT_SIZE
+        self.m3 = array("H", [2048]) * LIT_SIZE
+        self.m4 = array("H", [2048]) * LIT_SIZE
+        self.m5 = array("H", [2048]) * LIT_SIZE
+        self.m6 = array("H", [2048]) * LIT_SIZE
+        self.m7 = array("H", [2048]) * LIT_SIZE
+        self.m8 = array("H", [2048]) * (256 * 257)
+        self.m9 = array("H", [2048]) * (256 * 257)
+        self.wa = array("i", [CM3_W0]) * (256 * CM3_INPUTS)
+        self.wb = array("i", [CM3_W0]) * (256 * CM3_INPUTS)
+        self.wc = array("i", [CM3_W0]) * (8 * CM3_INPUTS)
+        self.wf = array("i", [CM3_WF]) * (256 * 3)
+        self.apm = _apm_template(APM_CTX, APM_BINS)
+        self.apm2 = _apm_template(APM2_CTX, APM2_BINS)
+
+
+def _cm3_hashes(hist: int):
+    """Per-byte context indices: prev, order 2/4/6, sparse, word."""
+    prev = hist & 0xFF
+    h2 = (((hist & 0xFFFF) * 0x9E3779B97F4A7C15) & MASK64) >> LIT_SHIFT
+    h4 = (((hist & 0xFFFFFFFF) * 0xC2B2AE3D27D4EB4F) & MASK64) >> LIT_SHIFT
+    h6 = (((hist & 0xFFFFFFFFFFFF) * 0xD6E8FEB86659FD93) & MASK64) >> LIT_SHIFT
+    sp = (((((hist >> 8) & 0xFF) << 8) | ((hist >> 24) & 0xFF)) * 0x9E3779B1) & LIT_MASK
+    w = 0
+    k = 0
+    for shift in (0, 8, 16, 24, 32, 40):
+        b = (hist >> shift) & 0xFF
+        if 65 <= b <= 90:
+            w = w * 37 + b + 32
+            k += 1
+        elif 97 <= b <= 122:
+            w = w * 37 + b
+            k += 1
+        else:
+            break
+    wh = ((w * 0x85EBCA6B) ^ (k * 0x9E3779B1) ^ (prev * 0xC2B2AE35)) & LIT_MASK
+    return prev, h2, h4, h6, sp, wh
+
+
+def _lit3_code(lm, coder, hist: int, sh, mp: int, cx2: int, grad: int,
+               enc: bool, byte: int = 0):
+    """Code one literal byte through literal model 3; returns it when decoding.
+
+    One body for both directions on purpose: this project has already shipped an
+    encoder and a decoder that disagreed, and two hand-mirrored 100-line loops
+    are how that happens.
+    """
+    m0, m1, m2, m3, m4, m5, m6 = lm.m0, lm.m1, lm.m2, lm.m3, lm.m4, lm.m5, lm.m6
+    m7, m8, m9 = lm.m7, lm.m8, lm.m9
+    wa, wb, wc, wf = lm.wa, lm.wb, lm.wc, lm.wf
+    apm, apm2 = lm.apm, lm.apm2
+    shc, sA1, sA2, shm = sh
+    prev, h2, h4, h6, sp, wh = _cm3_hashes(hist)
+    lim = APM_BINS - 2
+    lim2 = APM2_BINS - 2
+    node = 1
+    code = coder.bit_p
+    out = 0
+    for i in range(7, -1, -1):
+        i0 = node
+        i1 = (prev << 8) | node
+        i2 = (h2 ^ (node * 0x9E3779B9)) & LIT_MASK
+        i3 = (h4 ^ (node * 0x85EBCA6B)) & LIT_MASK
+        i4 = (h6 ^ (node * 0xC2B2AE35)) & LIT_MASK
+        i5 = (sp ^ (node * 0x27D4EB2F)) & LIT_MASK
+        i6 = (wh ^ (node * 0x165667B1)) & LIT_MASK
+        i7 = 0 if cx2 < 0 else ((cx2 ^ (node * 0x9E3779B1)) & LIT_MASK)
+        i8 = node * 257 + mp
+        i9 = node * 257 + grad
+        s0 = STRETCH[m0[i0]]
+        s1 = STRETCH[m1[i1]]
+        s2 = STRETCH[m2[i2]]
+        s3 = STRETCH[m3[i3]]
+        s4 = STRETCH[m4[i4]]
+        s5 = STRETCH[m5[i5]]
+        s6 = STRETCH[m6[i6]]
+        s7 = STRETCH[m7[i7]]
+        s8 = STRETCH[m8[i8]]
+        s9 = STRETCH[m9[i9]]
+        a = node * CM3_INPUTS
+        da = (wa[a] * s0 + wa[a + 1] * s1 + wa[a + 2] * s2 + wa[a + 3] * s3
+              + wa[a + 4] * s4 + wa[a + 5] * s5 + wa[a + 6] * s6 + wa[a + 7] * s7
+              + wa[a + 8] * s8 + wa[a + 9] * s9) >> 8
+        if da < -2047:
+            da = -2047
+        elif da > 2047:
+            da = 2047
+        pa = SQUASH[da + 2047]
+        b = prev * CM3_INPUTS
+        dbb = (wb[b] * s0 + wb[b + 1] * s1 + wb[b + 2] * s2 + wb[b + 3] * s3
+               + wb[b + 4] * s4 + wb[b + 5] * s5 + wb[b + 6] * s6 + wb[b + 7] * s7
+               + wb[b + 8] * s8 + wb[b + 9] * s9) >> 8
+        if dbb < -2047:
+            dbb = -2047
+        elif dbb > 2047:
+            dbb = 2047
+        pb = SQUASH[dbb + 2047]
+        c = (node >> 5) * CM3_INPUTS
+        dc = (wc[c] * s0 + wc[c + 1] * s1 + wc[c + 2] * s2 + wc[c + 3] * s3
+              + wc[c + 4] * s4 + wc[c + 5] * s5 + wc[c + 6] * s6 + wc[c + 7] * s7
+              + wc[c + 8] * s8 + wc[c + 9] * s9) >> 8
+        if dc < -2047:
+            dc = -2047
+        elif dc > 2047:
+            dc = 2047
+        pc = SQUASH[dc + 2047]
+        ta = STRETCH[pa]
+        tb = STRETCH[pb]
+        tc = STRETCH[pc]
+        f = node * 3
+        df = (wf[f] * ta + wf[f + 1] * tb + wf[f + 2] * tc) >> 8
+        if df < -2047:
+            df = -2047
+        elif df > 2047:
+            df = 2047
+        p = SQUASH[df + 2047]
+        abase = ((prev << 4) | (node >> 4)) * APM_BINS
+        x = STRETCH[p] + 2047
+        j0 = x >> 7
+        if j0 > lim:
+            j0 = lim
+        frac = x & 127
+        a0 = apm[abase + j0]
+        a1 = apm[abase + j0 + 1]
+        pr = (a0 * (128 - frac) + a1 * frac) >> 7
+        bbase = ((h2 ^ ((node >> 3) * 0x9E3779B1)) & (APM2_CTX - 1)) * APM2_BINS
+        x2 = STRETCH[pr] + 2047
+        k0 = x2 >> 7
+        if k0 > lim2:
+            k0 = lim2
+        frac2 = x2 & 127
+        b0 = apm2[bbase + k0]
+        b1 = apm2[bbase + k0 + 1]
+        pr2 = (b0 * (128 - frac2) + b1 * frac2) >> 7
+        pf = (pr2 * APM2_W + pr * (4 - APM2_W)) >> 2
+        if pf < 1:
+            pf = 1
+        elif pf > 2047:
+            pf = 2047
+        if enc:
+            bit = (byte >> i) & 1
+            code(pf, bit)
+        else:
+            bit = code(pf)
+        tgt = (1 - bit) << 11
+        ef = tgt - p
+        v = wf[f] + ((ef * ta) >> shm)
+        wf[f] = MIX_CLAMP if v > MIX_CLAMP else (-MIX_CLAMP if v < -MIX_CLAMP else v)
+        v = wf[f + 1] + ((ef * tb) >> shm)
+        wf[f + 1] = MIX_CLAMP if v > MIX_CLAMP else (-MIX_CLAMP if v < -MIX_CLAMP else v)
+        v = wf[f + 2] + ((ef * tc) >> shm)
+        wf[f + 2] = MIX_CLAMP if v > MIX_CLAMP else (-MIX_CLAMP if v < -MIX_CLAMP else v)
+        ea = tgt - pa
+        v = wa[a] + ((ea * s0) >> shm)
+        wa[a] = MIX_CLAMP if v > MIX_CLAMP else (-MIX_CLAMP if v < -MIX_CLAMP else v)
+        v = wa[a + 1] + ((ea * s1) >> shm)
+        wa[a + 1] = MIX_CLAMP if v > MIX_CLAMP else (-MIX_CLAMP if v < -MIX_CLAMP else v)
+        v = wa[a + 2] + ((ea * s2) >> shm)
+        wa[a + 2] = MIX_CLAMP if v > MIX_CLAMP else (-MIX_CLAMP if v < -MIX_CLAMP else v)
+        v = wa[a + 3] + ((ea * s3) >> shm)
+        wa[a + 3] = MIX_CLAMP if v > MIX_CLAMP else (-MIX_CLAMP if v < -MIX_CLAMP else v)
+        v = wa[a + 4] + ((ea * s4) >> shm)
+        wa[a + 4] = MIX_CLAMP if v > MIX_CLAMP else (-MIX_CLAMP if v < -MIX_CLAMP else v)
+        v = wa[a + 5] + ((ea * s5) >> shm)
+        wa[a + 5] = MIX_CLAMP if v > MIX_CLAMP else (-MIX_CLAMP if v < -MIX_CLAMP else v)
+        v = wa[a + 6] + ((ea * s6) >> shm)
+        wa[a + 6] = MIX_CLAMP if v > MIX_CLAMP else (-MIX_CLAMP if v < -MIX_CLAMP else v)
+        v = wa[a + 7] + ((ea * s7) >> shm)
+        wa[a + 7] = MIX_CLAMP if v > MIX_CLAMP else (-MIX_CLAMP if v < -MIX_CLAMP else v)
+        v = wa[a + 8] + ((ea * s8) >> shm)
+        wa[a + 8] = MIX_CLAMP if v > MIX_CLAMP else (-MIX_CLAMP if v < -MIX_CLAMP else v)
+        v = wa[a + 9] + ((ea * s9) >> shm)
+        wa[a + 9] = MIX_CLAMP if v > MIX_CLAMP else (-MIX_CLAMP if v < -MIX_CLAMP else v)
+        eb2 = tgt - pb
+        v = wb[b] + ((eb2 * s0) >> shm)
+        wb[b] = MIX_CLAMP if v > MIX_CLAMP else (-MIX_CLAMP if v < -MIX_CLAMP else v)
+        v = wb[b + 1] + ((eb2 * s1) >> shm)
+        wb[b + 1] = MIX_CLAMP if v > MIX_CLAMP else (-MIX_CLAMP if v < -MIX_CLAMP else v)
+        v = wb[b + 2] + ((eb2 * s2) >> shm)
+        wb[b + 2] = MIX_CLAMP if v > MIX_CLAMP else (-MIX_CLAMP if v < -MIX_CLAMP else v)
+        v = wb[b + 3] + ((eb2 * s3) >> shm)
+        wb[b + 3] = MIX_CLAMP if v > MIX_CLAMP else (-MIX_CLAMP if v < -MIX_CLAMP else v)
+        v = wb[b + 4] + ((eb2 * s4) >> shm)
+        wb[b + 4] = MIX_CLAMP if v > MIX_CLAMP else (-MIX_CLAMP if v < -MIX_CLAMP else v)
+        v = wb[b + 5] + ((eb2 * s5) >> shm)
+        wb[b + 5] = MIX_CLAMP if v > MIX_CLAMP else (-MIX_CLAMP if v < -MIX_CLAMP else v)
+        v = wb[b + 6] + ((eb2 * s6) >> shm)
+        wb[b + 6] = MIX_CLAMP if v > MIX_CLAMP else (-MIX_CLAMP if v < -MIX_CLAMP else v)
+        v = wb[b + 7] + ((eb2 * s7) >> shm)
+        wb[b + 7] = MIX_CLAMP if v > MIX_CLAMP else (-MIX_CLAMP if v < -MIX_CLAMP else v)
+        v = wb[b + 8] + ((eb2 * s8) >> shm)
+        wb[b + 8] = MIX_CLAMP if v > MIX_CLAMP else (-MIX_CLAMP if v < -MIX_CLAMP else v)
+        v = wb[b + 9] + ((eb2 * s9) >> shm)
+        wb[b + 9] = MIX_CLAMP if v > MIX_CLAMP else (-MIX_CLAMP if v < -MIX_CLAMP else v)
+        ec = tgt - pc
+        v = wc[c] + ((ec * s0) >> shm)
+        wc[c] = MIX_CLAMP if v > MIX_CLAMP else (-MIX_CLAMP if v < -MIX_CLAMP else v)
+        v = wc[c + 1] + ((ec * s1) >> shm)
+        wc[c + 1] = MIX_CLAMP if v > MIX_CLAMP else (-MIX_CLAMP if v < -MIX_CLAMP else v)
+        v = wc[c + 2] + ((ec * s2) >> shm)
+        wc[c + 2] = MIX_CLAMP if v > MIX_CLAMP else (-MIX_CLAMP if v < -MIX_CLAMP else v)
+        v = wc[c + 3] + ((ec * s3) >> shm)
+        wc[c + 3] = MIX_CLAMP if v > MIX_CLAMP else (-MIX_CLAMP if v < -MIX_CLAMP else v)
+        v = wc[c + 4] + ((ec * s4) >> shm)
+        wc[c + 4] = MIX_CLAMP if v > MIX_CLAMP else (-MIX_CLAMP if v < -MIX_CLAMP else v)
+        v = wc[c + 5] + ((ec * s5) >> shm)
+        wc[c + 5] = MIX_CLAMP if v > MIX_CLAMP else (-MIX_CLAMP if v < -MIX_CLAMP else v)
+        v = wc[c + 6] + ((ec * s6) >> shm)
+        wc[c + 6] = MIX_CLAMP if v > MIX_CLAMP else (-MIX_CLAMP if v < -MIX_CLAMP else v)
+        v = wc[c + 7] + ((ec * s7) >> shm)
+        wc[c + 7] = MIX_CLAMP if v > MIX_CLAMP else (-MIX_CLAMP if v < -MIX_CLAMP else v)
+        v = wc[c + 8] + ((ec * s8) >> shm)
+        wc[c + 8] = MIX_CLAMP if v > MIX_CLAMP else (-MIX_CLAMP if v < -MIX_CLAMP else v)
+        v = wc[c + 9] + ((ec * s9) >> shm)
+        wc[c + 9] = MIX_CLAMP if v > MIX_CLAMP else (-MIX_CLAMP if v < -MIX_CLAMP else v)
+        n0 = a0 + ((tgt - a0) >> sA1)
+        apm[abase + j0] = 1 if n0 < 1 else (2047 if n0 > 2047 else n0)
+        n1 = a1 + ((tgt - a1) >> sA1)
+        apm[abase + j0 + 1] = 1 if n1 < 1 else (2047 if n1 > 2047 else n1)
+        n0 = b0 + ((tgt - b0) >> sA2)
+        apm2[bbase + k0] = 1 if n0 < 1 else (2047 if n0 > 2047 else n0)
+        n1 = b1 + ((tgt - b1) >> sA2)
+        apm2[bbase + k0 + 1] = 1 if n1 < 1 else (2047 if n1 > 2047 else n1)
+        v = m0[i0]
+        m0[i0] = v + ((2048 - v) >> shc) if not bit else v - (v >> shc)
+        v = m1[i1]
+        m1[i1] = v + ((2048 - v) >> shc) if not bit else v - (v >> shc)
+        v = m2[i2]
+        m2[i2] = v + ((2048 - v) >> shc) if not bit else v - (v >> shc)
+        v = m3[i3]
+        m3[i3] = v + ((2048 - v) >> shc) if not bit else v - (v >> shc)
+        v = m4[i4]
+        m4[i4] = v + ((2048 - v) >> shc) if not bit else v - (v >> shc)
+        v = m5[i5]
+        m5[i5] = v + ((2048 - v) >> shc) if not bit else v - (v >> shc)
+        v = m6[i6]
+        m6[i6] = v + ((2048 - v) >> shc) if not bit else v - (v >> shc)
+        v = m7[i7]
+        m7[i7] = v + ((2048 - v) >> shc) if not bit else v - (v >> shc)
+        v = m8[i8]
+        m8[i8] = v + ((2048 - v) >> shc) if not bit else v - (v >> shc)
+        v = m9[i9]
+        m9[i9] = v + ((2048 - v) >> shc) if not bit else v - (v >> shc)
+        out = (out << 1) | bit
+        node = (node << 1) | bit
+    return out
+
+
+# --- C fast path: the literal core from moc5_lit.c ---------------------------
+_LITC = None
+_LITC_TRIED = False
+_C_TABLES = None
+
+
+def _lit_c_lib():
+    """The compiled literal core, or None.
+
+    Built on first use into build/moc5_lit.so; MOC5_NO_C=1 skips it, which is
+    how the pure-Python path gets tested against it.  The two must produce the
+    same bytes (tests.py checks that): a size that depends on whether a compiler
+    was present is not reproducible.
+    """
+    global _LITC, _LITC_TRIED
+    if _LITC_TRIED:
+        return _LITC
+    _LITC_TRIED = True
+    import ctypes
+    import os
+    import subprocess
+    if os.environ.get("MOC5_NO_C"):
+        return None
+    here = os.path.dirname(os.path.abspath(__file__))
+    src = os.path.join(here, "moc5_lit.c")
+    build = os.path.join(here, "build")
+    so = os.path.join(build, "moc5_lit.so")
+    if not os.path.exists(src):
+        return None
+    try:
+        if not os.path.exists(so) or os.path.getmtime(so) < os.path.getmtime(src):
+            os.makedirs(build, exist_ok=True)
+            subprocess.run(["cc", "-O2", "-std=c99", "-shared", "-fPIC",
+                            "-o", so, src], check=True,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        lib = ctypes.CDLL(so)
+    except Exception:
+        return None
+    u16, i16 = ctypes.c_uint16, ctypes.c_int16
+    lib.moc5_new.restype = ctypes.c_void_p
+    lib.moc5_new.argtypes = [ctypes.c_int]
+    lib.moc5_tables.argtypes = [ctypes.c_void_p, ctypes.POINTER(u16),
+                                ctypes.POINTER(i16), ctypes.POINTER(u16),
+                                ctypes.POINTER(u16)]
+    lib.moc5_shifts.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+                                ctypes.c_int, ctypes.c_int]
+    lib.moc5_bit.restype = ctypes.c_int
+    lib.moc5_bit.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
+    lib.moc5_lit3.restype = ctypes.c_int
+    lib.moc5_lit3.argtypes = [ctypes.c_void_p, ctypes.c_uint64, ctypes.c_int,
+                              ctypes.c_uint32, ctypes.c_int, ctypes.c_int,
+                              ctypes.c_int]
+    lib.moc5_finish.restype = ctypes.POINTER(ctypes.c_uint8)
+    lib.moc5_finish.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_size_t)]
+    lib.moc5_decode_init.argtypes = [ctypes.c_void_p,
+                                     ctypes.POINTER(ctypes.c_uint8),
+                                     ctypes.c_size_t]
+    lib.moc5_free.argtypes = [ctypes.c_void_p]
+    _LITC = lib
+    return lib
+
+
+def _c_tables(lib, h, shifts) -> None:
+    """Copy the shared starting tables into a model and set its shifts."""
+    global _C_TABLES
+    import ctypes
+    if _C_TABLES is None:
+        u16, i16 = ctypes.c_uint16, ctypes.c_int16
+        _C_TABLES = (
+            (u16 * len(SQUASH))(*SQUASH),
+            (i16 * len(STRETCH))(*STRETCH),
+            (u16 * (APM_CTX * APM_BINS))(*_apm_template(APM_CTX, APM_BINS)),
+            (u16 * (APM2_CTX * APM2_BINS))(*_apm_template(APM2_CTX, APM2_BINS)),
+        )
+    lib.moc5_tables(h, *_C_TABLES)
+    lib.moc5_shifts(h, *shifts)
+
+
+class _CLitEncoder:
+    """A range coder whose literal model is the C one.
+
+    `bit` keeps the contract of RangeEncoder.bit -- code against probs[idx], then
+    adapt that counter -- so the ROLZ loop around it is unchanged; only the
+    literal bytes go through C's eight-bit body.
+    """
+
+    __slots__ = ("h", "lib")
+
+    def __init__(self, shifts):
+        lib = _lit_c_lib()
+        self.lib = lib
+        self.h = lib.moc5_new(1)
+        _c_tables(lib, self.h, shifts)
+
+    def bit(self, probs, idx, bit):
+        p = probs[idx]
+        self.lib.moc5_bit(self.h, p, bit)
+        probs[idx] = p - (p >> 5) if bit else p + ((2048 - p) >> 5)
+
+    def bit_p(self, p, bit):
+        self.lib.moc5_bit(self.h, p, bit)
+
+    def literal(self, hist, mp, cx2, grad, byte):
+        # "no 2D geometry" is its own flag: 0xFFFFFFFF is a legal cx2 hash
+        self.lib.moc5_lit3(self.h, hist, mp, cx2 & 0xFFFFFFFF,
+                           0 if cx2 < 0 else 1, grad, byte)
+
+    def finish(self):
+        import ctypes
+        n = ctypes.c_size_t()
+        ptr = self.lib.moc5_finish(self.h, ctypes.byref(n))
+        data = ctypes.string_at(ptr, n.value)
+        self.close()
+        return data
+
+    def close(self):
+        """Free the model and coder; safe to call twice.
+
+        `finish` is the normal exit, but an exception between construction and
+        finish would otherwise leak the whole model (13 MB), and a decoded file
+        that fails its checks is exactly that path.  __del__ covers it.
+        """
+        if self.h is not None:
+            try:
+                self.lib.moc5_free(self.h)
+            except Exception:
+                pass
+            self.h = None
+
+    __del__ = close
+
+
+class _CLitDecoder:
+    """The decoding half; same contract as RangeDecoder."""
+
+    __slots__ = ("h", "lib", "data", "_buf")
+
+    def __init__(self, stream, shifts):
+        import ctypes
+        lib = _lit_c_lib()
+        self.lib = lib
+        self.data = stream
+        self.h = lib.moc5_new(0)
+        _c_tables(lib, self.h, shifts)
+        self._buf = (ctypes.c_uint8 * len(stream)).from_buffer_copy(stream)
+        lib.moc5_decode_init(self.h, self._buf, len(stream))
+
+    def bit(self, probs, idx):
+        p = probs[idx]
+        bit = self.lib.moc5_bit(self.h, p, 0)
+        probs[idx] = p - (p >> 5) if bit else p + ((2048 - p) >> 5)
+        return bit
+
+    def bit_p(self, p):
+        return self.lib.moc5_bit(self.h, p, 0)
+
+    def literal(self, hist, mp, cx2, grad):
+        return self.lib.moc5_lit3(self.h, hist, mp, cx2 & 0xFFFFFFFF,
+                                  0 if cx2 < 0 else 1, grad, 0)
+
+    def close(self):
+        if self.h is not None:
+            try:
+                self.lib.moc5_free(self.h)
+            except Exception:
+                pass
+            self.h = None
+
+    __del__ = close
+
+
 def _match_len(buf, a: int, b: int, limit: int) -> int:
     n = 0
     while n < limit and buf[a + n] == buf[b + n]:
@@ -596,14 +1420,17 @@ def _decode_len(mm, db, tag: int, min_match: int = MIN_MATCH) -> int:
 
 def encode_lz(resid: bytes, nx: int, ny: int, order: int = LZ_ORDER_DEFAULT,
               slot_bits: int = LZ_SLOT_BITS, lit_mode: int = 0,
-              min_match: int = MIN_MATCH) -> bytes:
+              min_match: int = MIN_MATCH,
+              shifts=DEFAULT_SHIFTS, axis: int = AXIS_NONE) -> bytes:
     n = len(resid)
     nslots = 1 << slot_bits
     vbits = slot_bits - 1
-    enc = RangeEncoder()
+    clit = _lit_c_lib() if lit_mode == 3 else None
+    enc = _CLitEncoder(shifts) if clit else RangeEncoder()
     eb = enc.bit
     lit = ResidualModel()
-    lm = LiteralModel() if lit_mode else None
+    lm = ((None if clit else LiteralModel3()) if lit_mode == 3 else
+          LiteralModel2() if lit_mode == 2 else (LiteralModel() if lit_mode else None))
     mm = MatchModel()
     slots = [0] * (LZ_HASH_SIZE * nslots)
     ptr = [0] * LZ_HASH_SIZE
@@ -649,7 +1476,31 @@ def encode_lz(resid: bytes, nx: int, ny: int, order: int = LZ_ORDER_DEFAULT,
             i = end
             tag = 1
         else:
-            if lit_mode:
+            if lit_mode == 3:
+                mp = CM3_NONE
+                if i >= order:
+                    q = ptr[h]
+                    c = slots[h * nslots + ((q - 1) % nslots)] - 1
+                    if 0 <= c < i:
+                        mp = resid[c]
+                cx2 = -1
+                grad = CM3_NONE
+                # i > nx, not i >= nx: at i == nx the up-left index is -1,
+                # which is the last byte of resid to the encoder and a not-yet
+                # decoded zero to the decoder.
+                if axis != AXIS_NONE and nx > 1 and i > nx:
+                    cx2 = ((resid[i - 1] << 24) | (resid[i - nx] << 16)
+                           | (resid[i - nx - 1] << 8) | resid[i - nx + 1])
+                    cx2 = (cx2 * 0x9E3779B1) & 0xFFFFFFFF
+                    grad = resid[i - 1] + resid[i - nx] - resid[i - nx - 1]
+                    grad = 0 if grad < 0 else (255 if grad > 255 else grad)
+                if clit:
+                    enc.literal(hist, mp, cx2, grad, resid[i])
+                else:
+                    _lit3_code(lm, enc, hist, shifts, mp, cx2, grad, True, resid[i])
+            elif lit_mode == 2:
+                _lit2_encode(lm, enc, hist, resid[i], shifts)
+            elif lit_mode:
                 _lit_encode(lm, enc, hist, resid[i])
             else:
                 _encode_symbol(lit, eb, ctx, resid[i])
@@ -666,12 +1517,15 @@ def encode_lz(resid: bytes, nx: int, ny: int, order: int = LZ_ORDER_DEFAULT,
 def decode_lz(stream: bytes, n: int, nx: int, ny: int,
               order: int = LZ_ORDER_DEFAULT,
               slot_bits: int = LZ_SLOT_BITS, lit_mode: int = 0,
-              min_match: int = MIN_MATCH) -> bytes:
+              min_match: int = MIN_MATCH,
+              shifts=DEFAULT_SHIFTS, axis: int = AXIS_NONE) -> bytes:
     nslots = 1 << slot_bits
-    dec = RangeDecoder(stream)
+    clit = _lit_c_lib() if lit_mode == 3 else None
+    dec = _CLitDecoder(stream, shifts) if clit else RangeDecoder(stream)
     db = dec.bit
     lit = ResidualModel()
-    lm = LiteralModel() if lit_mode else None
+    lm = ((None if clit else LiteralModel3()) if lit_mode == 3 else
+          LiteralModel2() if lit_mode == 2 else (LiteralModel() if lit_mode else None))
     mm = MatchModel()
     slots = [0] * (LZ_HASH_SIZE * nslots)
     ptr = [0] * LZ_HASH_SIZE
@@ -711,7 +1565,28 @@ def decode_lz(stream: bytes, n: int, nx: int, ny: int,
             i = end
             tag = 1
         else:
-            if lit_mode:
+            if lit_mode == 3:
+                mp = CM3_NONE
+                if i >= order:
+                    q = ptr[h]
+                    c = slots[h * nslots + ((q - 1) % nslots)] - 1
+                    if 0 <= c < i:
+                        mp = out[c]
+                cx2 = -1
+                grad = CM3_NONE
+                if axis != AXIS_NONE and nx > 1 and i > nx:
+                    cx2 = ((out[i - 1] << 24) | (out[i - nx] << 16)
+                           | (out[i - nx - 1] << 8) | out[i - nx + 1])
+                    cx2 = (cx2 * 0x9E3779B1) & 0xFFFFFFFF
+                    grad = out[i - 1] + out[i - nx] - out[i - nx - 1]
+                    grad = 0 if grad < 0 else (255 if grad > 255 else grad)
+                if clit:
+                    out[i] = dec.literal(hist, mp, cx2, grad)
+                else:
+                    out[i] = _lit3_code(lm, dec, hist, shifts, mp, cx2, grad, False)
+            elif lit_mode == 2:
+                out[i] = _lit2_decode(lm, dec, hist, shifts)
+            elif lit_mode:
                 out[i] = _lit_decode(lm, dec, hist)
             else:
                 out[i] = _decode_symbol(lit, db, ctx)
@@ -722,15 +1597,188 @@ def decode_lz(stream: bytes, n: int, nx: int, ny: int,
             hist = ((hist << 8) | out[i]) & MASK64
             i += 1
             tag = 0
+    if clit:
+        dec.close()
     return bytes(out)
+
+
+def _shifts_for(lit_mode: int, shift_tries) -> tuple:
+    """The mixed literal models search the shift sets; older ones take the default."""
+    return shift_tries if lit_mode >= 2 else (DEFAULT_SHIFTS,)
+
+
+def _lz_search(resid: bytes, choices: bytes, axis: int, n: int, gx: int, gy: int,
+               combos, shift_tries, cache: dict | None = None,
+               spend: dict | None = None):
+    """Smallest (blob, combo, shift) over `combos`.
+
+    `cache` memoises encodes by candidate, which is how the default and size
+    grids are measured for the price of the larger one: every candidate they
+    share is encoded once.
+    """
+    best = None
+    for od, sb, lm, mm_len in combos:
+        ctrl = SHIFT_FLAG if lm >= 2 else 0
+        head = HEADER.pack(MAGIC, 4, axis, od, sb, ctrl + lm * 16 + mm_len, n, gx, gy)
+        for sh in _shifts_for(lm, shift_tries):
+            key = (od, sb, lm, mm_len, sh)
+            blob = cache.get(key) if cache is not None else None
+            if blob is None:
+                t0 = time.perf_counter()
+                prefix = pack_shifts(sh) if lm >= 2 else b""
+                blob = head + choices + prefix + encode_lz(resid, gx, gy, od, sb, lm,
+                                                          mm_len, sh, axis=axis)
+                if spend is not None:
+                    combo = (od, sb, lm, mm_len)
+                    spend[combo] = spend.get(combo, 0.0) + time.perf_counter() - t0
+                if cache is not None:
+                    cache[key] = blob
+            if best is None or len(blob) < len(best[0]):
+                best = (blob, (od, sb, lm, mm_len), sh)
+    return best
+
+
+def _probe_extra(resid: bytes, gx: int, gy: int, base, extras, shift_tries,
+                 axis: int = AXIS_NONE) -> bool:
+    """Do the extra candidates win on the first PROBE_BYTES of the residual?
+
+    Matches only look back, so the first PROBE_BYTES of a candidate's stream is
+    exactly what encoding that prefix produces: this asks the question the full
+    search would answer, for a fraction of the price.  A tie is a skip - the
+    extras have to actually win the prefix to earn a full-file search.
+    """
+    chunk = resid[:PROBE_BYTES]
+    od, sb, lm, mm, sh = base
+    best_base = len(encode_lz(chunk, gx, gy, od, sb, lm, mm, sh, axis=axis))
+    best_extra = min(len(encode_lz(chunk, gx, gy, *c, s, axis=axis))
+                     for c in extras for s in _shifts_for(c[2], shift_tries))
+    return best_extra < best_base
+
+
+def _refine(resid: bytes, choices: bytes, axis: int, n: int, gx: int, gy: int,
+            entry, shift_tries, spend: dict | None = None, key=None):
+    """Improve a grid winner with min_match values and order neighbours it lacks.
+
+    Only one variant per round is full-encoded: the round's candidates are
+    screened on the same PROBE_BYTES prefix `_probe_extra` uses, and the winner
+    of that prefix has to beat the current stream to be worth the full pass.
+    A candidate that loses at full length is discarded, so this can never make
+    the output larger; the header carries the winner, so the decoder needs no
+    change at all.
+    """
+    blob, combo, sh, geom = entry
+    charge = key if key is not None else (REFINE_KEY, 0)   # one bucket per grid
+    od, sb, lm, mm = combo
+    if n < PROBE_BYTES:
+        return entry
+    chunk = resid[:PROBE_BYTES]
+    best = entry
+    for _round in range(REFINE_ROUNDS):
+        od, sb2, lm2, mm = best[1]
+        variants = [(od, sb2, lm2, m2) for m2 in REFINE_MM if m2 != mm]
+        variants += [(od + d, sb2, lm2, mm) for d in REFINE_ORDERS if od + d >= 1]
+        t0 = time.perf_counter()
+        base = len(encode_lz(chunk, gx, gy, od, sb2, lm2, mm, sh, axis=axis))
+        screen = None
+        for c in variants:
+            length = len(encode_lz(chunk, gx, gy, *c, sh, axis=axis))
+            if length < base and (screen is None or length < screen[0]):
+                screen = (length, c)
+        improved = False
+        if screen is not None:
+            od2, sb3, lm3, mm3 = screen[1]
+            ctrl = SHIFT_FLAG if lm3 >= 2 else 0
+            head = HEADER.pack(MAGIC, 4, axis, od2, sb3, ctrl + lm3 * 16 + mm3,
+                               n, gx, gy)
+            prefix = pack_shifts(sh) if lm3 >= 2 else b""
+            cand = head + choices + prefix + encode_lz(
+                resid, gx, gy, od2, sb3, lm3, mm3, sh, axis=axis)
+            if len(cand) < len(best[0]):
+                best = (cand, screen[1], sh, geom)
+                improved = True
+        if spend is not None:
+            spend[charge] = spend.get(charge, 0.0) + time.perf_counter() - t0
+        if not improved:
+            break
+    return best
+
+
+def lz_best(data: bytes, axis: int = AXIS_NONE, nx: int | None = None,
+            ny: int | None = None, grids=(LZ_COMBOS, LZ_COMBOS_SIZE),
+            level: int = 9, shifts=None, spend: dict | None = None,
+            gate: dict | None = None, refine: bool = True):
+    """Best entry of each grid in `grids`, for one predictor geometry.
+
+    Returns [(blob, combo, shift, (axis, gx, gy))] in the order of `grids`.
+    A grid that only adds candidates to an earlier one is probed first (see
+    `_probe_extra`): if its extras lose the PROBE_BYTES prefix it gets the
+    earlier grid's entry, container and all.  `gate` carries that one verdict
+    ({"keep": bool}) across a file's geometries, so the prefix is paid for once.
+
+    With `refine`, each grid's winner is then improved by `_refine`, which
+    searches min_match values and order neighbours the grid does not carry.
+    Pass `refine=False` to measure the grid alone.
+    """
+    n = len(data)
+    if axis == AXIS_NONE:
+        gx, gy, _ = grid_shape(n)
+        choices, resid = b"", data
+    else:
+        gx, gy, _ = shape_from(n, nx, ny) if nx else grid_shape(n)
+        choices, resid = residualise(data, axis, gx, gy)
+    shift_tries = tuple(shifts) if shifts else LZ_SHIFTS
+    cache: dict = {}
+    geom = (axis, gx, gy)
+    verdict = None if gate is None else gate.get("keep")
+    out = [_lz_search(resid, choices, axis, n, gx, gy, grids[0], shift_tries, cache,
+                      spend) + (geom,)]
+    for combos in grids[1:]:
+        extras = tuple(c for c in combos if c not in grids[0])
+        if extras and verdict is None:      # decide before paying, not after
+            if n < PROBE_BYTES:
+                verdict = True              # too short to say anything about
+            else:
+                blob, combo, sh, _g = out[0]
+                t0 = time.perf_counter()
+                verdict = _probe_extra(resid, gx, gy, combo + (sh,), extras,
+                                       shift_tries, axis=axis)
+                if spend is not None:
+                    spend[PROBE_KEY] = spend.get(PROBE_KEY, 0.0) + time.perf_counter() - t0
+            if gate is not None:
+                gate["keep"] = verdict
+        out.append(out[0] if extras and not verdict else
+                   _lz_search(resid, choices, axis, n, gx, gy, combos, shift_tries,
+                              cache, spend) + (geom,))
+    if not refine:
+        return out
+    refined: list = []
+    for i, entry in enumerate(out):
+        nested = i > 0 and set(grids[i - 1]) <= set(grids[i])
+        if i and entry[0] is out[0][0]:      # skipped grid: ships grid 0's container
+            refined.append(refined[0])
+            continue
+        if nested and len(refined[i - 1][0]) <= len(entry[0]):
+            # A containing grid refines from whichever candidate is already
+            # smaller: on table.csv the default grid's refined 3/4/3/8 (17 087)
+            # beats the size grid's own winner (18 721), and re-refining that
+            # loser cost 89 s to find nothing.
+            refined.append(refined[i - 1])
+            continue
+        refined.append(_refine(resid, choices, axis, n, gx, gy, entry,
+                               shift_tries, spend, (REFINE_KEY, i)))
+    return refined
 
 
 def compress_lz(data: bytes, axis: int = 4, nx: int | None = None,
                 ny: int | None = None, level: int = 9, fallback: bool = True,
                 order: int = LZ_ORDER_DEFAULT,
                 orders: tuple[int, ...] | None = None,
-                combos: tuple[tuple[int, int], ...] | None = None) -> bytes:
+                combos: tuple[tuple[int, int], ...] | None = None,
+                shifts: tuple[tuple[int, int, int, int], ...] | None = None) -> bytes:
     n = len(data)
+    plain = HEADER.pack(MAGIC, 2, 0, 0, 0, 0, n, 0, 0) + zlib.compress(data, level)
+    if fallback and len(plain) >= n + HEADER.size:
+        return plain                # deflate took nothing out: nothing else will
     if axis == AXIS_NONE:
         gx, gy, _ = grid_shape(n)
         choices, resid = b"", data
@@ -740,15 +1788,10 @@ def compress_lz(data: bytes, axis: int = 4, nx: int | None = None,
     tries = tuple(combos) if combos else (
         tuple((od, LZ_SLOT_BITS, 0, MIN_MATCH) for od in orders) if orders
         else ((order, LZ_SLOT_BITS, 0, MIN_MATCH),))
-    best = None
-    for od, sb, lm, mm_len in tries:
-        head = HEADER.pack(MAGIC, 4, axis, od, sb, lm * 16 + mm_len, n, gx, gy)
-        blob = head + choices + encode_lz(resid, gx, gy, od, sb, lm, mm_len)
-        if best is None or len(blob) < len(best):
-            best = blob
+    shift_tries = tuple(shifts) if shifts else LZ_SHIFTS
+    best = _lz_search(resid, choices, axis, n, gx, gy, tries, shift_tries)[0]
     if not fallback:
         return best
-    plain = HEADER.pack(MAGIC, 2, 0, 0, 0, 0, n, 0, 0) + zlib.compress(data, level)
     return best if len(best) <= len(plain) else plain
 
 
@@ -756,6 +1799,8 @@ def decompress_lz(blob: bytes) -> bytes:
     if len(blob) < HEADER.size:
         raise ValueError("truncated container")
     magic, mode, axis, order, slot_bits, packed, n, gx, gy = HEADER.unpack_from(blob, 0)
+    has_shifts = bool(packed & SHIFT_FLAG)
+    packed &= ~SHIFT_FLAG
     lit_mode = packed // 16
     min_match = packed % 16
     if magic != MAGIC:
@@ -770,7 +1815,16 @@ def decompress_lz(blob: bytes) -> bytes:
     if mode == 3:
         resid = decode_residuals(body, n, gx, gy, order)
     elif mode == 4:
-        resid = decode_lz(body, n, gx, gy, order, slot_bits, lit_mode, min_match)
+        if lit_mode >= 2:
+            if not has_shifts:
+                raise ValueError(
+                    "literal model 2 or 3 without a shift block: this blob "
+                    "predates per-file shifts and cannot be decoded - recompress it")
+            resid = decode_lz(body[2:], n, gx, gy, order, slot_bits, lit_mode,
+                              min_match, unpack_shifts(body[:2]), axis=axis)
+        else:
+            resid = decode_lz(body, n, gx, gy, order, slot_bits, lit_mode, min_match,
+                              axis=axis)
     else:
         raise ValueError(f"unknown mode {mode}")
     out = restore(resid, axis, gx, gy, choices)
@@ -919,67 +1973,163 @@ def bench(files, level: int = 9, top: int = 1) -> None:
           f"({100.0 * (1 - tot['rc'] / tot['lzma']):+.1f}% vs lzma)")
 
 
-def lzbench(files, level: int = 9, top: int = 1) -> None:
-    print(f"level={level}  predictor chosen by deflate proxy (top {top}) + raw bytes; "
-          f"(N, candidates, literal model) chosen per file from {LZ_COMBOS}")
-    print("literal model 0 = residual magnitude model, 1 = order-N byte context model")
-    print("sizes are containers including the 24 byte header; the plain-deflate "
-          "fallback applies to the ROLZ pipeline too\n")
-    head = (f"{'file':<14}{'bytes':>9}{'zlib':>8}{'lzma':>8}{'pred+deflate':>13}"
-            f"{'rolz':>9}{'N/K/L/M':>9}{'axis':>6}{'shape':>10}"
-            f"{'vs defl':>9}{'vs lzma':>9}")
+GRID_MODES = (("default", LZ_COMBOS), ("size", LZ_COMBOS_SIZE))
+
+
+def best_time(fn, repeat: int = 3):
+    """(seconds, result) of the fastest of `repeat` calls of `fn`."""
+    secs, out = float("inf"), None
+    for _ in range(repeat):
+        t0 = time.perf_counter()
+        out = fn()
+        secs = min(secs, time.perf_counter() - t0)
+    return secs, out
+
+
+def lz_best_file(data: bytes, top: int = 1, grids=(LZ_COMBOS, LZ_COMBOS_SIZE),
+                 level: int = 9, spend: dict | None = None,
+                 ranked: list | None = None):
+    """Best entry of each grid in `grids`, over the top-ranked geometry and raw bytes.
+
+    Returns `None` for every grid when `incompressible(data)`: no candidate is
+    tried, and the caller ships the deflate fallback it would have chosen anyway.
+    `ranked` hands in an existing `rank_predictors` result, so a caller that has
+    already ranked the file does not pay for the proxy sweep a second time.
+    """
+    if incompressible(data):
+        return [None] * len(grids)
+    if ranked is None:
+        ranked = rank_predictors(data)
+    geoms = [(axis, gx, gy) for _s, axis, gx, gy in ranked[:top]]
+    geoms.append((AXIS_NONE, None, None))
+    best = [None] * len(grids)
+    gate: dict = {}             # filled with "keep" by the first geometry probed
+    for axis, gx, gy in geoms:
+        for i, entry in enumerate(lz_best(data, axis, gx, gy, grids, level=level,
+                                          spend=spend, gate=gate)):
+            if best[i] is None or len(entry[0]) < len(best[i][0]):
+                best[i] = entry
+    return best
+
+
+def lzbench(files, level: int = 9, top: int = 1, grid: str = "both") -> None:
+    modes = [m for m in GRID_MODES if grid == "both" or m[0] == grid]
+    grids = [c for _name, c in modes]
+    print(f"level={level}  predictor geometry (top {top} ranked + raw bytes) and "
+          f"(N, candidates, literal model) are chosen per file")
+    print(f"grid default = {len(LZ_COMBOS)} candidates (LZ_COMBOS), what compression "
+          f"ships; size = {len(LZ_COMBOS_SIZE)} (LZ_COMBOS_SIZE)")
+    print("literal model 0 = residual magnitude, 1 = order-N byte context model, "
+          "2 = mixed contexts + APM, 3 = nine contexts + two mixer layers + LZP; "
+          "shifts (counter, apm1, apm2, mix) are stored per file")
+    print("sizes include the 24 byte header; a pipeline that would lose falls back to deflate")
+    print("a '-' configuration, or 0 sd of search, means the input was incompressible "
+          "by deflate -1: the search was skipped")
+    print("enc s is the time spent encoding this grid's candidates; ranking and the deflate "
+          "proxy are per file, not per grid")
+    print("dec MB/s is the fastest of three decodes of the container that actually ships\n")
+    head = (f"{'file':<14}{'grid':>8}{'bytes':>9}{'zlib':>8}{'lzma':>8}{'pred+deflate':>13}"
+            f"{'rolz':>9}{'enc s':>7}{'dec MB/s':>9}{'N/K/L/M':>9}{'shifts':>12}{'axis':>6}"
+            f"{'shape':>10}{'vs defl':>9}{'vs lzma':>9}")
     print(head)
     print("-" * len(head))
-    tot = {"raw": 0, "zlib": 0, "lzma": 0, "df": 0, "lz": 0}
+    tot = {name: {"raw": 0, "zlib": 0, "lzma": 0, "df": 0, "lz": 0, "dec_sec": 0.0,
+                  "enc_sec": 0.0}
+           for name, _c in modes}
+    rows = []
     for path in files:
         data = open(path, "rb").read()
         n = len(data)
-        zl = len(zlib.compress(data, level))
-        lz = len(lzma.compress(data))
+        zblob = zlib.compress(data, level)
+        zl, lz = len(zblob), len(lzma.compress(data))
         ranked = rank_predictors(data)
+        best_df = min(len(deflate_pipeline(data, "delta", axis=ranked[0][1],
+                                          nx=ranked[0][2], ny=ranked[0][3],
+                                          level=level, fallback=False)),
+                      zl + HEADER.size)
 
-        df_x = len(deflate_pipeline(data, "delta", axis=ranked[0][1], nx=ranked[0][2],
-                                    ny=ranked[0][3], level=level, fallback=False))
-        best_df = min(df_x, zl + HEADER.size)
+        plain = None            # only built when a mode loses to deflate
+        previous, previous_secs, previous_ok = None, 0.0, True
+        seen = {}
+        spend: dict = {}
+        for gi, ((name, combos), entry) in enumerate(zip(
+                modes, lz_best_file(data, top, grids, level=level, spend=spend,
+                                    ranked=ranked))):
+            if entry is None:               # incompressible: no candidate was tried
+                od = sb = lit = mm = 0
+                sh, ax, gx, gy = (), AXIS_NONE, 0, 0
+                blob = None
+            else:
+                blob, (od, sb, lit, mm), sh, (ax, gx, gy) = entry
+            if blob is None or len(blob) > zl + HEADER.size:
+                if plain is None:
+                    plain = HEADER.pack(MAGIC, 2, 0, 0, 0, 0, n, 0, 0) + zblob
+                shipped, container = zl + HEADER.size, plain
+            else:
+                shipped, container = len(blob), blob
+            if container != previous:       # the two grids usually ship the same bytes
+                previous_secs, out = best_time(lambda: decompress_lz(container))
+                previous, previous_ok = container, out == data
+            dec = n / previous_secs / 1e6
+            enc = sum(dt for combo, dt in spend.items()
+                      if isinstance(combo, tuple) and len(combo) == 4 and combo in combos)
+            enc += spend.get((REFINE_KEY, gi), 0.0)
+            if any(c not in LZ_COMBOS for c in combos):     # probe serves the extra grid
+                enc += spend.get(PROBE_KEY, 0.0)
 
-        best = None
-        for _s, axis, gx, gy in ranked[:top]:
-            blob = compress_lz(data, axis, gx, gy, level=level, fallback=False,
-                               combos=LZ_COMBOS)
-            if best is None or len(blob) < best[0]:
-                best = (len(blob), axis, (gx, gy), blob)
-        raw_blob = compress_lz(data, AXIS_NONE, level=level, fallback=False,
-                               combos=LZ_COMBOS)
-        if len(raw_blob) < best[0]:
-            best = (len(raw_blob), AXIS_NONE, grid_shape(n)[:2], raw_blob)
-
-        _h = HEADER.unpack_from(best[3], 0)
-        chosen_order = _h[3]
-        chosen_slots = 1 << _h[4]
-        chosen_lit = _h[5] // 16
-        chosen_mm = _h[5] % 16
-        shipped = min(best[0], zl + HEADER.size)
-        ok = decompress_lz(best[3]) == data
-        tot["raw"] += n
-        tot["zlib"] += zl
-        tot["lzma"] += lz
-        tot["df"] += best_df
-        tot["lz"] += shipped
-        axis_txt = "raw" if best[1] == AXIS_NONE else AXES[best[1]]
-        shape_txt = f"{best[2][0]}x{best[2][1]}"
-        nk = f"{chosen_order}/{chosen_slots}/{chosen_lit}/{chosen_mm}"
-        print(f"{os.path.basename(path):<14}{n:>9}{zl:>8}{lz:>8}{best_df:>13}"
-              f"{shipped:>9}{nk:>9}{axis_txt:>6}{shape_txt:>10}"
-              f"{100.0 * (1 - shipped / best_df):>8.1f}%"
-              f"{100.0 * (1 - shipped / lz):>8.1f}%"
-              f"  roundtrip={'ok' if ok else 'FAIL'}")
-        if not ok:
-            raise SystemExit(f"ROUND TRIP FAILED for {path}")
+            seen[name] = (shipped, previous_secs)
+            t = tot[name]
+            t["enc_sec"] += enc
+            t["raw"] += n
+            t["zlib"] += zl
+            t["lzma"] += lz
+            t["df"] += best_df
+            t["lz"] += shipped
+            t["dec_sec"] += previous_secs
+            print(f"{os.path.basename(path):<14}{name:>8}{n:>9}{zl:>8}{lz:>8}{best_df:>13}"
+                  f"{shipped:>9}{enc:>7.1f}{dec:>9.2f}"
+                  f"{(f'{od}/{1 << sb}/{lit}/{mm}' if od else '-'):>9}"
+                  f"{('/'.join(str(v) for v in sh) if lit >= 2 else '-'):>12}"
+                  f"{('- ' if not od else ('raw' if ax == AXIS_NONE else AXES[ax])):>6}"
+                  f"{(f'{gx}x{gy}' if gx else '-'):>10}"
+                  f"{100.0 * (1 - shipped / best_df):>8.1f}%"
+                  f"{100.0 * (1 - shipped / lz):>8.1f}%"
+                  f"  roundtrip={'ok' if previous_ok else 'FAIL'}", flush=True)
+            if not previous_ok:
+                raise SystemExit(f"ROUND TRIP FAILED for {path} [{name}]")
+        rows.append((os.path.basename(path), n, seen))
     print("-" * len(head))
-    print(f"{'TOTAL':<14}{tot['raw']:>9}{tot['zlib']:>8}{tot['lzma']:>8}{tot['df']:>13}"
-          f"{tot['lz']:>9}{'':>9}{'':>6}{'':>10}"
-          f"{100.0 * (1 - tot['lz'] / tot['df']):>8.1f}%"
-          f"{100.0 * (1 - tot['lz'] / tot['lzma']):>8.1f}%")
+    for name, _c in modes:
+        t = tot[name]
+        print(f"{'TOTAL':<14}{name:>8}{t['raw']:>9}{t['zlib']:>8}{t['lzma']:>8}{t['df']:>13}"
+              f"{t['lz']:>9}{t['enc_sec']:>7.0f}{t['raw'] / t['dec_sec'] / 1e6:>9.2f}"
+              f"{'':>9}{'':>12}{'':>6}{'':>10}"
+              f"{100.0 * (1 - t['lz'] / t['df']):>8.1f}%"
+              f"{100.0 * (1 - t['lz'] / t['lzma']):>8.1f}%")
+    if len(modes) != 2:
+        return
+    dname, sname = (nm for nm, _c in modes)
+    a, b = tot[dname], tot[sname]
+    print(f"\nsearch: {a['enc_sec']:.0f} s of candidate encoding for the default grid, "
+          f"{b['enc_sec']:.0f} s for the size grid "
+          f"({100.0 * (b['enc_sec'] / a['enc_sec'] - 1):+.0f} % for its extra candidates)")
+    moved = [(f, n, r) for f, n, r in rows if r[dname][0] != r[sname][0]]
+    if not moved:
+        print("\nsize mode changes nothing on these files: both grids pick the same "
+              "containers, so there is no size/decode trade to report")
+        return
+    t0 = sum(r[dname][1] for _f, _n, r in moved)
+    t1 = sum(r[sname][1] for _f, _n, r in moved)
+    print(f"\nsize mode saves {a['lz'] - b['lz']} bytes "
+          f"({100.0 * (a['lz'] - b['lz']) / a['lz']:.1f} %); on the {len(moved)} file(s) "
+          f"it changes, decode time goes up {100.0 * (t1 / t0 - 1):+.0f} % (corpus-wide "
+          f"only {100.0 * (b['dec_sec'] / a['dec_sec'] - 1):+.0f} %, the other files are "
+          f"identical)")
+    for fname, n, r in moved:
+        (s0, q0), (s1, q1) = (r[nm] for nm, _c in modes)
+        print(f"  {fname:<14}{s0:>9} -> {s1:<9}({s1 - s0:+d} B, "
+              f"{100.0 * (s1 - s0) / s0:+.1f} %)   decode {n / q0 / 1e6:.2f} -> "
+              f"{n / q1 / 1e6:.2f} MB/s ({q1 / q0:.2f}x slower)")
 
 
 def main(argv: list[str]) -> int:
@@ -999,16 +2149,19 @@ def main(argv: list[str]) -> int:
     lb.add_argument("--corpus", default="corpus")
     lb.add_argument("--level", type=int, default=9)
     lb.add_argument("--top", type=int, default=1)
+    lb.add_argument("--grid", choices=("both", "default", "size"), default="both",
+                    help="candidate grid: the default 8, the size-mode 12, or both")
     lb.add_argument("files", nargs="*")
 
     c = sub.add_parser("compress")
     c.add_argument("src")
     c.add_argument("dst")
-    c.add_argument("--axis", type=int, default=4)
-    c.add_argument("--nx", type=int, default=None)
-    c.add_argument("--ny", type=int, default=None)
-    c.add_argument("--level", type=int, default=9)
-    c.add_argument("--no-order4", action="store_true")
+    c.add_argument("--grid", choices=("default", "size"), default="default",
+                   help="candidate grid: the default 8 (what ships) or the 12 of size mode")
+    c.add_argument("--top", type=int, default=1,
+                   help="ranked predictor geometries to try, plus the raw bytes")
+    c.add_argument("--level", type=int, default=9,
+                   help="deflate level of the fallback container")
     d = sub.add_parser("decompress")
     d.add_argument("src")
     d.add_argument("dst")
@@ -1023,20 +2176,28 @@ def main(argv: list[str]) -> int:
         print(f"\ntotal bench time {time.time() - t0:.1f}s")
     elif args.cmd == "compress":
         data = open(args.src, "rb").read()
-        blob = compress_rc(data, args.axis, args.nx, args.ny, args.level,
-                           order=0 if args.no_order4 else ORDER_DEFAULT,
-                           orders=None if args.no_order4 else ORDERS_TRIED)
+        grids = (LZ_COMBOS_SIZE,) if args.grid == "size" else (LZ_COMBOS,)
+        plain = HEADER.pack(MAGIC, 2, 0, 0, 0, 0, len(data), 0, 0) + zlib.compress(data, args.level)
+        entry = lz_best_file(data, args.top, grids, level=args.level)[0]
+        if entry is None or len(entry[0]) > len(plain):
+            blob, chosen = plain, "deflate"
+        else:
+            blob, (od, sb, lit, mm), sh, (ax, gx, gy) = entry
+            chosen = (f"rolz order {od} slots {1 << sb} literal {lit} min {mm} "
+                      f"{'-' if not od else ('raw' if ax == AXIS_NONE else AXES[ax])} "
+                      f"{gx or '-'}x{gy or '-'}"
+                      + (f" shifts {'/'.join(str(v) for v in sh)}" if lit >= 2 else ""))
         open(args.dst, "wb").write(blob)
         print(f"{len(data)} -> {len(blob)} bytes "
-              f"({100 * (1 - len(blob) / max(1, len(data))):.1f}% smaller)")
+              f"({100 * (1 - len(blob) / max(1, len(data))):.1f}% smaller) [{chosen}]")
     elif args.cmd == "lzbench":
         files = args.files or build_corpus(args.corpus)
         t0 = time.time()
-        lzbench(files, args.level, args.top)
+        lzbench(files, args.level, args.top, args.grid)
         print(f"\ntotal bench time {time.time() - t0:.1f}s")
     elif args.cmd == "decompress":
         blob = open(args.src, "rb").read()
-        out = decompress_rc(blob)
+        out = decompress_lz(blob)
         open(args.dst, "wb").write(out)
         print(f"{len(blob)} -> {len(out)} bytes")
     return 0

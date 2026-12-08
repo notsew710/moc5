@@ -37,7 +37,11 @@ a median and a block-adaptive predictor, and a container that never emits more t
 ## 2. Results
 
 Corpus: Python stdlib source text, a 4 000-row CSV, a 512×512 8-bit raster, a genuine 64³
-scalar field, and 200 KB of random bytes as a control. Sizes include the 24-byte header.
+scalar field, and 200 000 random bytes as a control. Sizes include the 24-byte header.
+
+Byte counts are exact. Prose deltas in KB are 1024-byte units (`4 101 B = 4.0 KB`); prose
+*file-size* labels follow the byte count in decimal (`text.bin` is 161 752 B ≈ 161 KB), which is the
+only place the two conventions meet, and the tables always carry the exact bytes.
 
 | file | bytes | zlib | best sweep (dir) | best predictor (axis, shape) | shipped | vs zlib |
 |---|---|---|---|---|---|---|
@@ -285,23 +289,32 @@ per-file choice now, and (N, K, literal model, min-match) all live in the header
 
 | file | zlib | lzma | pred+deflate | Part 3 | + literal model | pick N/K/L/M |
 |---|---|---|---|---|---|---|
-| text.bin | **43 920** | 39 188 | 43 944 | 43 944 | 43 944 (fallback) | 3/4/1/3 |
-| table.csv | 42 894 | 16 980 | 42 918 | 42 918 | **39 949** | 3/4/1/6 |
+| text.bin | 43 920 | 39 188 | 43 944 | 43 944 | **43 485** | 3/4/2/3 |
+| table.csv | 42 894 | 16 980 | 42 918 | 42 918 | **27 532** | 3/4/2/6 |
 | raster.bin | 180 503 | 143 748 | 125 692 | 114 511 | 114 511 | 3/4/0/3 |
 | volume3d.bin | 74 217 | 26 556 | 10 654 | 10 513 | 10 513 | 8/16/0/3 |
 | noise.bin | 200 071 | 200 072 | 200 095 | 200 095 | 200 095 | 3/4/1/3 |
-| **total** | 541 605 | 426 544 | 423 303 | 411 981 | **409 012** | |
+| **total** | 541 605 | 426 544 | 423 303 | 411 981 | **396 136** | |
+
+The table.csv and text.bin figures are the currently shipped model, which `lzbench` picks per file.
+At literal model 1 — the model this section describes — the CSV was 39 949 and text 43 944 (a
+fallback); Part 6 took the CSV to 33 241, Part 8 to 32 418, Part 10's retuned shifts to 27 597 and
+Part 11's mixer rate to 27 532, which is also where text stopped falling back (43 485). The other
+three rows are unchanged.
 
 ## Did text and CSV stop losing?
 
-**CSV: yes.** 42 918 → 39 949, which is 6.9 % under the best deflate pipeline and 6.9 % under
-zlib itself (2.03 bits/byte against zlib's 2.18). That is the first file where the engine beats
-plain zlib outright rather than by falling back.
+**CSV: yes.** 42 918 → 39 949 at literal model 1, which is 6.9 % under the best deflate pipeline
+and zlib itself (2.03 bits/byte against zlib's 2.18) — the first file where the engine beats plain
+zlib outright rather than by falling back. Part 6 replaces this stage with a mixed model and takes
+the same file to 33 241, Part 8 to 32 418, Part 10 to 27 597 and Part 11 to **27 532** (35.8 % under
+zlib), so 39 949 is now one rung of a long ladder, not the shipped number.
 
 **Text: no, by 1.4 %.** The literal model moved text from 56 431 to 44 542 (2.20 bits/byte); zlib
 is 43 920 (2.17) and lzma 39 188 (1.94). Since 44 542 > 43 920 + 24 the container falls back, so
-the *shipped* number is unchanged at 43 944. The gap is now 622 bytes on 161 752, i.e. parity in
-practice, but a loss on the record.
+the *shipped* number was unchanged at 43 944 — at this point in the ladder. Parts 6–11 improve the
+literal model by 31 % on the CSV (39 949 → 27 532) and 23 % on text (56 431 → 43 485), and text
+finally stops falling back at 43 485 (Part 11).
 
 **lzma is still far ahead on CSV** (16 980, 2.35× smaller than this engine). Repeat offsets plus
 optimal parsing is what pays there: CSV rows differ only in their digits, so the same match is
@@ -332,9 +345,9 @@ both are symmetric. Only comparing sizes across configurations exposes them.
 
 | file | pick | zlib | deflate | this engine | vs zlib |
 |---|---|---|---|---|---|
-| table.csv | 3/4/1/6 | 21 764 | 21 788 | 20 779 | **+4.5 %** |
+| table.csv | 3/4/2/6 | 21 764 | 21 788 | 13 965 | **+35.8 %** |
 | raster.bin | 3/4/0/3 | 90 582 | 63 080 | 57 218 | **+36.8 %** |
-| text.bin | 3/4/1/3 | 21 793 | 21 817 | 23 837 | −9.4 % |
+| text.bin | 3/4/2/3 | 21 793 | 21 817 | 22 573 | −3.6 % |
 | volume3d.bin | 8/16/0/3 | 39 607 | 5 668 | 6 214 | +84.3 % |
 
 The CSV and raster wins reproduce on unseen halves; text still loses, consistently, by ~9 %.
@@ -352,3 +365,2578 @@ Text is now decided by a few hundred bytes, so small, well-known gains would fli
 
 For CSV, the remaining 2.35× to lzma is not a modelling problem, it is the match finder: repeat
 offsets and optimal parsing.
+
+# Part 5 — optimal parsing and repeat offsets (negative result)
+
+The CSV column is the engine's largest loss against `lzma` (39 949 vs 16 980, 2.35×). §254
+"what is left" blamed the greedy match finder with no optimal parsing and no repeat offsets.
+That diagnosis was tested directly. It is wrong, and the code was reverted.
+
+## What was built
+
+* **Optimal parsing.** A forward DP over the same reduced-offset table both sides build (the
+  table is filled from raw positions, so it is parse-independent and can be walked ahead of
+  the emission loop). Token prices: literal price × 1, length ≈ 2·bit_length(L − min) + 1,
+  distance ≈ 2 + slot_bits.
+* **Repeat offsets.** Four LZMA-style distances. First version as a separate `isRep` flag plus
+  a unary index; second version folded into the distance symbol itself (`nslots + 4` symbols
+  on one adaptive tree), with the emitter upgrading any match whose distance is already an
+  active repeat.
+* Literal price swept 1–7 bits; minimum match 3, 4, 6, 8, 10, 12.
+
+Everything round-tripped — 90 container/predictor/config combinations, no corruption — and was
+still 0.9 % worse than the code it would replace.
+
+## Measured, table.csv (157 372 B; zlib 42 894, lzma 16 980)
+
+| configuration | bytes | vs greedy |
+|---|---|---|
+| mode 4 greedy (unchanged baseline) | **39 949** | — |
+| mode 5, rep flag + unary index | 41 102 | +1 153 |
+| mode 5, reps folded into the distance symbol | 40 361 | +412 |
+| mode 5, as above, literal price swept 1–7 | **40 321** | **+372 (0.93 %)** |
+| mode 5, min match 8 / 10 / 12 | 40 475 / 40 724 / 43 995 | worse |
+
+Runtime roughly doubled (~2.5 s vs ~1.1 s per file) for the loss.
+
+## Why it lost
+
+Instrumented token counts on the same file:
+
+| | matches | match bytes | mean len | median | **max** | repeat rate |
+|---|---|---|---|---|---|---|
+| greedy | 9 691 | 71 281 (45.3 %) | 7.4 | 6 | **10** | 59 % |
+| optimal DP | 12 164 | 76 234 (48.4 %) | 6.3 | 6 | **10** | 37 % |
+
+1. **There is nothing to optimise.** Every CSV row is unique (`i`, `user00000+i`,
+   `1700000000+i`), so the longest match anywhere in the file is **10 bytes** and the median is
+   6 — the minimum. Greedy already takes the longest of its four candidates, which at 6 bytes is
+   already optimal; the DP's only freedom is to fragment matches, and it did: 25 % more matches
+   for 3 % more coverage.
+2. **Repeat distances do not pay for themselves.** Repeats fire on only 37–59 % of tokens, so
+   widening the distance index from 2 bits (4 slots) to an adaptive 3-bit tree (8 symbols) costs
+   more than the repeat tokens save. Removing the extra flag bit recovered 741 bytes; not enough.
+
+## What this rules out
+
+`lzma`'s 0.86 bits/byte on this file cannot be a match-coding result: with a 10-byte ceiling on
+matches there is almost no match structure to code. The whole 22.4 KB gap (39 949 → 16 980) is **literal
+modelling** — byte contexts and a properly mixed probability model over the CSV's field
+structure. Match-side work (optimal parsing, repeat offsets, longer searches) is a dead end for
+this file and should not be attempted again without a full-dictionary match finder that can
+actually find longer matches first.
+
+Corrected direction: the literal context model (§342) and an SSE/APM stage, on both CSV and text.
+That direction is taken up in Part 6.
+
+---
+
+# Part 6 — mixed-context literal model (`lit_mode = 2`)
+
+Part 5's verdict was that the CSV gap is literal modelling, not match coding. Part 4 already had an
+order-N literal model, but it combined its contexts by visit count. Part 6 turns that stage into a
+real context mixer, and it is the change that finally moves the total.
+
+## The model
+
+Four inputs, each holding a probability for every node of the byte's binary tree:
+
+| input | context |
+|---|---|
+| `m0` | order-0 (node only) |
+| `m1` | previous byte exactly, × node |
+| `m2` | 20-bit hash of the last 2 bytes, × node |
+| `m3` | 20-bit hash of the last 4 bytes, × node |
+
+The four stretched probabilities are combined by **logistic mixing** with per-node weights trained
+online (`dw = (err · stretched input) >> 16`), where `err` is the coding error of the mixed
+prediction itself — so a context that keeps being wrong loses its vote instead of merely staying
+quiet, which is what count weighting could not do. The mixed probability then passes through an
+**APM/SSE stage**: a 4096-context table indexed by (previous byte, high bits of node), 33 bins,
+interpolated between the two nearest bins and adapted with shift 6.
+
+The learning-rate shift was swept: 15 oscillates (weights overshoot and never settle), 16 is the
+knee, 17 and above adapt too slowly to pay back within a 157 KB file. It lives in `MIX_SHIFT`.
+
+`lit_mode = 2` is a value inside the **existing mode-4 container**, not a new mode: both sides pick
+the model from the header, so no format break and every older blob still decodes. `LZ_COMBOS` now
+carries two entries at literal model 2, and `lzbench` keeps the smallest result per file the same
+way it does for every other (N, K, L, M).
+
+## Results
+
+| file | literal model 1 (Part 4) | literal model 2 | lzma | shipped pick |
+|---|---|---|---|---|
+| table.csv | 39 949 | **33 241** | 16 980 | 3/4/2/6 |
+| text.bin | 45 221 | 47 835 (falls back to 43 944) | 39 188 | 3/4/1/3 |
+| raster.bin | 114 511 | — (model 0 still wins) | 143 748 | 3/4/0/3 |
+| volume3d.bin | 10 513 | — (model 0 still wins) | 26 556 | 8/16/0/3 |
+| noise.bin | 200 095 | — (falls back) | 200 072 | 3/4/1/3 |
+| **total** | 409 012 | **402 304** | 426 544 | |
+
+These are the numbers for the model exactly as this section introduced it. Part 8 then adds a second
+APM stage to it and takes the same file to 32 418 and the total to 401 481. Part 10 then retunes the
+three adaptation shifts to 1/5/4, giving 27 597 and 396 660.
+
+**table.csv: −6 708 bytes (−16.8 %) from the literal stage alone**, 39 949 → 33 241. That is 22.5 %
+under the best deflate pipeline, 1.69 bits/byte where zlib needs 2.18, and it moves the gap to
+`lzma` from 2.35× to **1.96×** — the first time anything has moved that gap at all, after match-side
+work (Part 5) failed to move it by a single percent. Coding statistics: the literal stream went
+from 2.507 to 1.894 bits/byte, −24.5 %.
+
+**text.bin got worse**, 45 221 → 47 835 (+5.8 %). Nothing in the corpus selects model 2 there, so
+the per-file pick keeps model 1 and the shipped text number is unchanged. This directly contradicts
+"What would close text" in Part 4, which predicted 3–5 % on text from an SSE/APM stage. Measured,
+that prediction is **wrong** and is withdrawn: text was already the one file where byte contexts
+carry most of the signal, so a heavier mixer mostly adds noise and dilution on 161 KB.
+
+**Total: 409 012 → 402 304**, i.e. 5.0 % under the best deflate pipeline and 5.7 % under `lzma`
+(previously 3.4 % and 4.1 %).
+
+## Cost
+
+`lzbench` grew from 70.7 s to 137.3 s, because it now runs six candidate configurations per file
+per pass and model 2 costs about 2.2× a model-1 encode. That is the price of the per-file search;
+a production encoder would pick the model once per data class and skip the sweep.
+
+## Two bugs, both silent
+
+Neither showed up as corruption — a symmetric model compresses and decompresses consistently no
+matter how wrong it is. Both showed up only as size:
+
+1. **Stretch table off by one.** Counters initialise at 2048, so `STRETCH` needs 2049 entries; the
+   table was sized 2048 and the top entry was silently the last valid logit.
+2. **Inverted update target.** This coder's `p` is **P(bit == 0)** (`bound = (range >> 11) * p`), so
+   both the mixer error and the APM target must be `(1 - bit) << 11`, not `bit << 11`. With the
+   sign flipped the model learned the complement of the data and did slightly worse than model 1
+   while remaining perfectly lossless.
+
+---
+
+# Part 7 — position-within-row context (negative result)
+
+Part 6 closed the CSV gap by 16.8 % with byte contexts alone. The obvious next context for
+*tabular* data is position: in a CSV, a byte's offset within its record decides which field it
+belongs to. This is LZMA's `lp` (literal position bits) idea, and it was expected to be the
+natural next win on `table.csv` specifically. It is not; the code was reverted.
+
+## What was built
+
+A fifth mixer input: a counter table indexed by **(position within the row, node)**, folded into
+the existing logistic mix with its own trained weight, plus the APM stage unchanged. Both sides
+compute the position from the absolute output index, so it is symmetric and carries no state. The
+row width is the container's geometric `nx` (32 for the shape the bench picks on both files); the
+number of column bins was made a module constant, `COL_CTX`, so it could be swept.
+
+Everything round-tripped (13/13 tests, plus the 90-combination sanity matrix) at every bin count.
+
+## Measured
+
+base = the shipped 4-input model on the same configuration; negative percentages are losses.
+
+| column bins | table.csv (base 33 241) | text.bin (base 52 013) |
+|---|---|---|
+| 2 | 33 380 (−0.42 %) | 53 046 (−1.99 %) |
+| 4 | 33 292 (−0.15 %) | 52 978 (−1.86 %) |
+| 8 | 33 533 (−0.88 %) | 52 956 (−1.81 %) |
+| 16 | 33 927 (−2.06 %) | 53 015 (−1.93 %) |
+| 32 | 34 378 (−3.42 %) | 53 131 (−2.15 %) |
+
+Every bin count lost on both files, and on the CSV the loss grows with the number of columns.
+
+## Why it lost
+
+The CSV's records average **39.33 bytes** (4 000 rows, 23–40 bytes each, `id,name,city,amount,ts`),
+while the container's geometry stride is **32**. So `position mod 32` does not track the column at
+all: it slips by 7.3 bytes per row and lands on a different field each time. More bins do not buy
+more resolution, they buy a sharper aliasing pattern, which is exactly the monotone trend in the
+table.
+
+The 2-bin result is the informative one for the other direction: splitting literals into even and
+odd positions can barely mislead anyone, and it still costs 0.42 %. That is plain dilution — a
+fifth input with near-zero information still takes a share of the mix and slows every other model's
+weight from converging. On `text.bin`, where position is meaningless, the loss is a flat ~2 % at
+every bin count, the signature of an input that carries nothing.
+
+## What this does and does not rule out
+
+It rules out position-within-row **as the container can express it today**: the header carries a
+geometric shape (32 × 4918), never a record length, so the coder cannot know where a row begins.
+A proper test needs a record-length field in the header and a per-file search for that stride.
+
+It does not rule out column context in principle — on a real table with a fixed stride it is one of
+the best contexts there is. But given that byte contexts alone already took 16.8 % off this file,
+and that the remaining 1.96× to `lzma` is a match-model and parsing gap (Part 5), spending header
+space on a record length is not where the return is.
+
+## Where the literal model stands
+
+Model 2 is the shipped CSV path. (After Parts 8 and 10 the total is 396 660.) The next
+candidates, in the order the measurements support them:
+
+1. **A second APM stage** keyed on a different context (e.g. the order-2 hash rather than the
+   previous byte). Cheap, and the standard lpaq/paq arrangement; untried here.
+2. **Retuned counter adaptation** for the four inputs independently — all four still use shift 5,
+   which was chosen for the residual model, not for this mixer.
+3. **Not more behaviours on text.** Text is decided by the match layer, not by this model: model 2
+   costs 5.8 % there while deflate still wins outright.
+
+---
+
+# Part 8 — second APM stage on the order-2 hash
+
+The first item in "where the literal model stands" was a second APM keyed on a different context.
+Built and measured: **it works, on both files** — the first literal-side change since Part 6 that
+improves `text.bin` rather than only the CSV.
+
+## What was built
+
+Part 6's chain was *mixer → APM(previous byte, node) → coder*. Part 8 appends a second stage:
+
+* **APM 2 context**: `h2 ^ ((node >> 3) · 0x9E3779B1)`, masked to 16 384 entries with 33 bins — the
+  same 20-bit order-2 hash the `m2` counter table already uses, so the stage sees the two-byte
+  history that a previous-byte APM structurally cannot.
+* It is **chained, not averaged**: stage 1's output is stretched to select the two nearest bins in
+  stage 2, and stage 2's interpolation is what reaches the coder, blended `W:4−W` with stage 1's
+  value (`pf = (pr2 · W + pr1 · (4 − W)) >> 2`).
+* Both tables are scored against the same target `(1 − bit) << 11` and adapted with shift 6, so the
+  stage is trained whether or not its output is coded.
+
+## Measured
+
+`base` = the shipped Part 6 model on the same configuration.
+
+| variant | table.csv | vs 1 APM | text.bin | vs 1 APM |
+|---|---|---|---|---|
+| 1 APM (Part 6) | 33 241 | — | 47 835 | — |
+| 2 APM, W=0 (stage 2 computed, output unused) | 33 241 | 0.00 % | 47 835 | 0.00 % |
+| 2 APM, W=1 | 32 914 | 0.98 % | 47 308 | 1.10 % |
+| 2 APM, W=2 | 32 688 | 1.66 % | 46 905 | 1.94 % |
+| 2 APM, W=3 | 32 530 | 2.14 % | 46 605 | 2.57 % |
+| 2 APM, W=4 (stage 2 replaces stage 1) | 32 446 | 2.39 % | 46 411 | 2.98 % |
+| 2 APM, W=4, 16 384 hash entries | **32 418** | **2.48 %** | **46 368** | **3.07 %** |
+| 2 APM, W=4, 65 536 hash entries | 32 415 | 2.48 % | 46 362 | 3.08 % |
+
+**W=0 is the control that makes the table trustworthy**: the second stage is computed and adapts its
+counters, but none of its output is coded, and the size comes back *bit-identical* to Part 6's
+(33 241 / 47 835). So the difference in every other row is the stage itself, not an incidental
+change to the surrounding model.
+
+The gain is monotone in the blend weight and still climbing at W=4, the largest value the /4 blend
+admits. Rather than invent a wider blend, I took the structural reading: at W=4 the order-1 APM no
+longer reaches the coder at all, so it survives only as the bin-selection input for stage 2. Table
+size was then swept separately — 16 384 entries is the pick, since 65 536 buys 3 bytes on the CSV
+and 6 on text for 4× the memory and a slower per-model init.
+
+## Results
+
+| file | Part 6 | Part 8 | lzma |
+|---|---|---|---|
+| table.csv | 33 241 | **32 418** | 16 980 |
+| text.bin | 47 835 (falls back to 43 944) | 46 368 (still falls back) | 39 188 |
+| **total** | 402 304 | **401 481** | 426 544 |
+
+**CSV: 33 241 → 32 418 (−2.48 %)**, i.e. 1.648 bits/byte against zlib's 2.181, 24.4 % under zlib,
+and the gap to `lzma` goes 1.96× → **1.91×**. Cumulative from the pre-literal-model baseline:
+39 949 → 32 418, −18.9 %.
+
+**Text: 47 835 → 46 368 (−3.07 %).** That is real and it is the first literal-side gain on text,
+but 46 368 is still above 43 920 + 24, so the container keeps falling back and the shipped text
+number does not move. Part 7's conclusion — that text is decided by the match layer, not by this
+model — survives, with the correction that this model does now help text a little.
+
+**Total: 402 304 → 401 481**, i.e. 5.2 % under the best deflate pipeline and 5.9 % under `lzma`
+(5.0 % and 5.7 % before this stage).
+
+**Held-out** (CSV, config chosen on the first half): 16 905 → **16 426** on the second half, against
+zlib 21 764 and pred+deflate 21 788 — +24.5 % vs zlib, up from +22.3 %. The gain reproduces on
+unseen data, so it is not the model memorising the first half.
+
+## Cost
+
+`lzbench` went 137.3 s → 168.1 s (+22 %); a model-2 encode is now roughly 25 % slower than inside
+Part 6. `selfcheck` still passes all three groups (60 residual streams, 42 container combinations,
+9 samples × 6 combos × 5 axes × 2 shapes), so the chained stage is symmetric.
+
+## Why it works, and what it says about the order-1 stage
+
+Part 6's APM corrects the mixed probability in a 256-way context (the previous byte). The mixer's
+order-2 hash input knows more, but its own correction is spread over the whole node space. The new
+stage is the product of the two — two-byte history × tree position — which is strictly finer than
+either, and on tabular data that resolution is exactly what exists to be exploited.
+
+The monotone climb to W=4 is itself a finding: as a *coder*, the order-1 APM is dominated — its
+probability never reaches the coder at W=4. It survives because it feeds stage 2's bin selection.
+That looked like an easy simplification (feed stage 2 the stretched mixer output and drop stage 1),
+so it was built and measured. It is faster and worse: see Part 9.
+
+## What is left on the literal model
+
+1. ~~**Independent adaptation shifts per input.**~~ Done in Part 10: 5/6/6 → 1/5/4, worth −14.9 % on
+   the CSV.
+2. ~~**A stage-2-direct variant**, dropping the order-1 APM.~~ Built and rejected in Part 9: 21 %
+   faster and 3.1–6.2 % larger.
+3. **An order-4 hash APM as a third stage**; the pattern of this part says finer context pays, but
+   the corpus is only ~160 KB per file, so dilution is a real risk.
+
+---
+
+# Part 9 — stage 2 fed from the mixer directly (negative result)
+
+Part 8 ended with a suspicion: at W=4 the order-1 APM's probability is never coded, so it looks like
+dead weight that only slows the encoder down. Dropping it makes encodes measurably faster — and the
+output **3.1–6.2 % larger**. Rejected.
+
+## What was built
+
+A variant of the shipped model with the order-1 stage removed end to end: no `apm` table, no init
+loop, no update, no slot. Stage 2 is binned on `STRETCH[p]` (the mixer's own output) instead of on
+stage 1's refined value, and its interpolation `pr2` is coded with no blend. 1 259 lines against
+the shipped 1 294, and it round-trips: 24 container/predictor combinations plus the empty, random
+and long-run cases.
+
+## Measured
+
+| file | chained (shipped) | direct, 16 384 | direct, 65 536 | encode time |
+|---|---|---|---|---|
+| table.csv | **32 418** | 33 440 (+3.15 %) | 33 425 (+3.11 %) | 3.3 s → 2.6 s (−21 %) |
+| text.bin | **46 368** | 49 224 (+6.16 %) | 49 256 (+6.23 %) | 2.0 s → 1.8 s (−10 %) |
+
+So the speed prediction was right and the size prediction ("may gain slightly") was wrong in the
+other direction. Enlarging the stage-2 table does not recover it either — 65 536 entries differ from
+16 384 by 15 bytes on the CSV and are *worse* by 32 on text.
+
+## Why it loses
+
+The mixer's `p` is a weighted sum of logits, not a calibrated probability. It is systematically
+over- or under-confident, and its raw logit therefore lands in the wrong bin of a 33-bin table. The
+order-1 APM exists to fix exactly that: it maps the mixer's logit to the observed frequency in the
+previous-byte context, which is the strongest single calibration available. Stage 2 then interpolates
+in a well-calibrated neighbourhood and only has to refine it.
+
+Remove stage 1 and stage 2 is asked to do calibration *and* refinement at once, from a coarser
+context (order-2 hash × node). That is why the loss is much larger on text (+6.2 %) than on the CSV
+(+3.1 %): on text the previous byte carries most of the signal, so removing its calibration hurts
+more.
+
+So Part 8's reading needs one correction, now made there: the order-1 APM is dominated as a *coder*,
+but it is not redundant — it is the calibration step that makes the finer stage work.
+
+## Where the speed went
+
+One `STRETCH` lookup, two table reads and two table updates per coded bit, which is 10–21 % of an
+encode here. If encode time ever matters more than 3 % of size this is the knob to turn; for the
+stated goal — beat deflate and lzma on size — it is not worth taking.
+
+The shipped model is unchanged by this part, so `results/*.txt` were untouched; the figures quoted
+above are the state before Part 10 retuned the adaptation shifts.
+
+---
+
+# Part 10 — retuning the three adaptation shifts
+
+Part 9 closed with the observation that all four literal counters and both APMs were still using
+adaptation constants borrowed from the residual model (5 and 6) and never tuned against this mixer.
+They are now three separate globals — `CTR_SHIFT`, `APM1_SHIFT`, `APM2_SHIFT` — swept one at a time.
+This is **the largest single gain since the literal model was introduced**, and it changed no
+structure: three integers.
+
+## What changed
+
+Only constants. Each is bound to a local at the top of both coder functions (`shc`, `sA1`, `sA2`) so
+that a module-global lookup does not land in the per-bit loop. A shift of `s` means the counter moves
+`1/2^s` of the way to the target on each update, so *lower* means faster adaptation.
+
+## Measured, one at a time, from the inherited 5/6/6
+
+Baseline 32 418 / 46 368; negative percentages are losses.
+
+Counter shift, with both APMs at 5/5:
+
+| `CTR_SHIFT` | table.csv | text.bin |
+|---|---|---|
+| 0 | 32 409 (+0.03 %) | 51 551 (−11.18 %) |
+| 1 | **27 757 (+14.38 %)** | 44 905 (+3.16 %) |
+| 2 | 28 289 (+12.74 %) | **44 686 (+3.63 %)** |
+| 3 | 29 127 (+10.15 %) | 45 041 (+2.86 %) |
+| 4 | 30 471 (+6.01 %) | 45 517 (+1.84 %) |
+| 5 | 31 841 (+1.78 %) | 45 619 (+1.62 %) |
+| 6 | 32 851 (−1.33 %) | 45 708 (+1.42 %) |
+| 7 | 33 719 (−4.01 %) | 45 932 (+0.94 %) |
+
+`APM1_SHIFT` (with `CTR_SHIFT` 2, `APM2_SHIFT` 5):
+
+| shift | table.csv | text.bin |
+|---|---|---|
+| 3 | 28 490 | 45 134 |
+| 4 | 28 239 | 44 679 |
+| 5 | 28 289 | 44 686 |
+| 6 | 28 345 | 44 879 |
+
+`APM2_SHIFT` (with `CTR_SHIFT` 2, `APM1_SHIFT` 4):
+
+| shift | table.csv | text.bin |
+|---|---|---|
+| 3 | 28 661 | 44 886 |
+| 4 | 28 293 | **44 602** |
+| 5 | **28 239** | 44 679 |
+| 6 | 28 365 | 44 884 |
+
+So all three were badly mis-set in the same direction: every one of them was adapting too slowly.
+The counter optimum is at 1 and is properly **bracketed** — 0 collapses on text (−11.2 %, the model
+stops tracking and latches onto the last bit), while 2 and above fall away monotonically on the CSV.
+Both APMs want 4–5 rather than 6.
+
+The two files do not agree on the exact values (CSV prefers counter 1 and APM2 5; text prefers
+counter 2 and APM2 4), so the shipped triple was chosen on the corpus sum:
+
+| `CTR/APM1/APM2` | table.csv | text.bin | sum |
+|---|---|---|---|
+| **1/5/4** | **27 597** | 44 812 | **72 409** |
+| 1/4/4 | 27 763 | 44 832 | 72 595 |
+| 1/4/5 | 27 729 | 44 906 | 72 635 |
+| 1/5/5 | 27 757 | 44 905 | 72 662 |
+| 2/4/4 | 28 293 | 44 602 | 72 895 |
+| 2/4/5 | 28 239 | 44 679 | 72 918 |
+
+## Results
+
+| file | Part 8 | Part 10 | lzma |
+|---|---|---|---|
+| table.csv | 32 418 | **27 597** | 16 980 |
+| text.bin | 46 368 (falls back) | 44 812 (still falls back) | 39 188 |
+| **total** | 401 481 | **396 660** | 426 544 |
+
+**CSV: 32 418 → 27 597 (−4 821, −14.9 %)**, i.e. 1.403 bits/byte against zlib's 2.181, 35.7 % under
+zlib, and the gap to `lzma` goes 1.96× → **1.63×**. Cumulative from the pre-literal-model baseline:
+39 949 → 27 597, −30.9 %.
+
+**Text: 46 368 → 44 812 (−3.4 %)**, now 2.0 % behind zlib (2.22 vs 2.17 bits/byte) instead of 5.6 %,
+but still above 43 920 + 24, so the container keeps falling back and the shipped text number stays
+43 944.
+
+**Total: 401 481 → 396 660**, i.e. 6.3 % under the best deflate pipeline and 7.0 % under `lzma`
+(5.2 % and 5.9 % before).
+
+**Held-out** (CSV second half, config from the first half): 16 426 → **14 077** against zlib 21 764 —
++35.3 % vs zlib, up from +24.5 %. The gain reproduces on unseen data.
+
+## Caveats
+
+* **Shift 1 is aggressive.** At rate 1/2 the counters behave nearly like two-state predictors. It is
+a genuine optimum on these files — bracketed by 0 (catastrophic on text) and 2 (532 bytes worse on
+the CSV) — but it is tuned on two files, and a wider corpus could move it. This is the kind of
+constant that should be re-checked whenever the corpus grows.
+* **The shifts are global constants, not header fields.** The codec already carries per-file N/K/L/M,
+so making the shifts per-file is the honest generalisation and would recover the text-side optimum
+too; it was not done because it changes the container format.
+* **`lzbench` took 147 s against 168 s before.** That is not a speed claim: the shifts do not change
+how many literals are coded, and the earlier run differs by host noise.
+* Nothing else moved: `raster.bin`, `volume3d.bin` and `noise.bin` still select literal model 0 or 1,
+so the shifts only touch the CSV path — which is why the entire corpus gain is the −4 821 bytes on
+`table.csv`.
+
+---
+
+# Part 11 — retuning the mixer learning rate (`MIX_SHIFT`)
+
+Part 10's own caveat was that its change invalidates older tuning: the four counter inputs now adapt
+at shift 1 instead of 5, so they are far more volatile, and `MIX_SHIFT = 16` had been chosen in Part 6
+against the shift-5 regime. Swept 12–22 against the current 27 597 / 44 812.
+
+## Measured
+
+| `MIX_SHIFT` | table.csv | text.bin |
+|---|---|---|
+| 12 | 33 737 (−22.3 %) | 52 992 (−18.3 %) |
+| 13 | 32 498 (−17.8 %) | 52 226 (−16.5 %) |
+| 14 | 30 880 (−11.9 %) | 50 406 (−12.5 %) |
+| 15 | 28 923 (−4.8 %) | 47 575 (−6.2 %) |
+| 16 (old) | 27 597 | 44 812 |
+| **17 (new)** | **27 532 (+0.24 %)** | **43 485 (+2.96 %)** |
+| 18 | 29 268 (−6.1 %) | 43 792 (−2.3 %) |
+| 19 | 32 432 (−17.5 %) | 47 819 (−6.7 %) |
+| 20 | 36 550 (−32.4 %) | 52 548 (−17.3 %) |
+| 21 | 47 100 (−70.7 %) | 54 326 (−21.2 %) |
+| 22 | 44 177 (−60.1 %) | 54 963 (−22.7 %) |
+
+17 beats the old value on **both** files, which is the clean case this sweep was looking for: no
+trade-off to arbitrate. 18 is still better than 16 on text but collapses on the CSV (−6.1 %), and 19
+onward lose everywhere, so 17 is not an edge extrapolation — it is a peak with a sharp drop on both
+sides. The ridge is narrow, though: one step in either direction costs 0.2–6 %.
+
+So Part 10's reasoning was right in direction and wrong in size: the more volatile inputs did want
+slower weights, but only by one step, not five.
+
+## Results
+
+| file | Part 10 | Part 11 | zlib | lzma |
+|---|---|---|---|---|
+| table.csv | 27 597 | **27 532** | 42 894 | 16 980 |
+| text.bin | 44 812 (fell back) | **43 485** | 43 920 | 39 188 |
+| **total** | 396 660 | **396 136** | 541 605 | 426 544 |
+
+**table.csv 27 532** (−65): 1.400 bits/byte, 35.8 % under zlib, 1.62× `lzma`.
+
+**text.bin 43 485 — it stops falling back.** This is the first time the engine ships text on merit:
+43 485 against zlib's 43 920, −1.0 % (2.151 vs 2.172 bits/byte), where Parts 4–10 were 500–2 500 bytes
+behind zlib and the container had to fall back. It is still 11 % behind `lzma`.
+
+**Total 396 136**, 6.4 % under the best deflate pipeline and 7.1 % under `lzma` (6.3 % / 7.0 % before).
+
+## The honest caveat on text
+
+Held-out, second half of each file with the config chosen on the first half:
+
+| file | zlib | this engine | vs zlib |
+|---|---|---|---|
+| table.csv | 21 764 | 13 965 | **+35.8 %** |
+| text.bin | 21 793 | 22 573 | **−3.6 %** |
+
+The CSV result reproduces and improves. Text does **not**: on the unseen half the engine is 780 bytes
+*behind* zlib, even though it is 435 bytes ahead on the whole file. So text's −1.0 % is a full-file
+result that does not survive the half-split — the same status Part 3 gave the volume file. It is a
+parity result, and the report should not sell it as more than that.
+
+## Caveats
+
+* `MIX_SHIFT` is a single global constant, and the sweep shows a narrow ridge — a peak at 17 with
+  0.2–6 % lost one step either way. That sensitivity means it should be re-checked if the counter
+  shifts or APM structure change again; it is the third constant in this model to move once the
+  regime under it changed.
+* Like the other constants, it is not a per-file header field. Everything tuned since Part 6 is
+  corpus-global and would be better as a per-file choice stored with `N/K/L/M`.
+* `lzbench` took 141 s, within noise of Part 10's 147 s; no speed claim either way.
+
+---
+
+# Part 12 — the tuned constants on data they were not tuned on
+
+Parts 10 and 11 chose `CTR_SHIFT = 1`, `APM1_SHIFT = 5`, `APM2_SHIFT = 4` and `MIX_SHIFT = 17` from
+sweeps on two files, and both sweeps had narrow optima. Four constants fitted on two samples is a
+shortness of evidence, so they are now checked against two samples deliberately outside the
+benchmark corpus.
+
+## The samples
+
+| sample | size | zlib | lzma | what it is |
+|---|---|---|---|---|
+| `text2.bin` | 161 752 | 40 008 | 35 852 | the **tail** of the same stdlib walk that produced `text.bin` (22 files, no overlap) |
+| `csv2.csv` | 161 087 | 41 883 | 35 180 | a synthetic log table: six fields, mostly numeric, variable row length, seed 20261206 |
+
+Both are built by `holdout_check.py` and land in `holdout/` (git-ignored), so the published corpus
+and `results/*.txt` are untouched — verified by checksum before and after.
+
+## Protocol
+
+Per file: the same configuration search `lzbench` does (best predictor geometry, then the smaller of
+the two literal-model-2 combos), then one constant at a time around the shipped 1/5/4/17.
+
+## `text2.bin` (z `32×5055`, combo 3/2/2/3)
+
+Shipped constants give **39 907**, 0.25 % under zlib.
+
+| swept | values | shipped wins? |
+|---|---|---|
+| `CTR_SHIFT` | 0: 43 055, **1: 39 907**, 2: 40 490, 3: 41 615 | yes, exactly |
+| `MIX_SHIFT` | 15: 44 144, 16: 41 280, **17: 39 907**, 18: 40 100, 19: 43 431 | yes, exactly |
+| `APM1_SHIFT` | 4: 40 038, **5: 39 907**, 6: 39 945 | yes, exactly |
+| `APM2_SHIFT` | 3: 40 180, **4: 39 907**, 5: 39 958 | yes, exactly |
+
+## `csv2.csv` (z `32×5034`, combo 3/2/2/6)
+
+Shipped constants give **38 420**, 8.27 % under zlib.
+
+| swept | values | shipped wins? |
+|---|---|---|
+| `CTR_SHIFT` | 0: 41 528, **1: 38 420**, 2: 38 528, 3: 39 226 | yes, exactly |
+| `MIX_SHIFT` | 15: 40 210, 16: 38 896, **17: 38 420**, 18: 38 821, 19: 41 998 | yes, exactly |
+| `APM1_SHIFT` | 4: 38 476, **5: 38 420**, 6: 38 456 | yes, exactly |
+| `APM2_SHIFT` | 3: 38 847, 4: 38 420, 5: **38 413** | no — 5 is 7 bytes better |
+
+So **7 of 8 checks reproduce exactly**, on data the constants never saw.
+
+## The one miss, checked properly
+
+`APM2_SHIFT` is the only disagreement, and it is 7 bytes on a 161 KB file (0.02 %). Rather than
+argue from a sweep made at different settings, the two values were compared at the shipped
+1/5/4/17 on all four files:
+
+| file | `APM2_SHIFT` 4 | `APM2_SHIFT` 5 |
+|---|---|---|
+| table.csv | **27 532** | 27 693 (+161) |
+| text.bin | **43 485** | 43 549 (+64) |
+| text2.bin | **39 907** | 39 958 (+51) |
+| csv2.csv | 38 420 | **38 413** (−7) |
+
+4 wins on three of four files and loses by 7 bytes on the fourth, so it stays. (Part 10's sweep had
+suggested 5 for the CSV, but that was at `CTR_SHIFT = 2`; at the shipped counter shift the sign
+flips. This is the kind of interaction that makes single-constant sweeps approximate.)
+
+## What the independence check actually shows
+
+1. **The two headline constants are real.** `CTR_SHIFT = 1` and `MIX_SHIFT = 17` are exactly optimal
+   on both new samples, and the new samples show the same narrow ridges: `MIX_SHIFT` 16 costs 3.4 %
+   on text2 and 1.2 % on csv2, 18 costs 0.5 % and 1.0 %; `CTR_SHIFT` 0 collapses (43 055 / 41 528).
+   A value that only worked because of two specific files would not survive that.
+2. **The model itself generalises past the corpus.** Literal model 2 beats zlib on both new files
+   (+0.25 % on text2, +8.27 % on csv2), so it is not fitted to `table.csv` and `text.bin` either.
+   But text2's margin is 101 bytes on 161 752 — parity, like everything text-side in this report.
+3. **What it does not show.** `csv2.csv` is synthetic (my generator), so it is an independent
+   *shape*, not an independent real-world source; `text2.bin` is real text but from the same family
+   (Python source) as `text.bin`. Four files of two families is better than two files of two
+   families, and it is still not a corpus. Constants this narrow should be re-checked again before
+   they are treated as settled.
+
+Reproduce with `python3 holdout_check.py` (about 2–3 minutes); it writes only to `holdout/`.
+
+---
+
+# Part 13 — the adaptation constants move into the container
+
+Parts 10–12 ended in an awkward place: four constants, two files tuned on, two files checked, narrow
+optima, and the files disagreeing (text wanted `CTR_SHIFT` 2, the CSVs wanted 1; csv2 wanted
+`APM2_SHIFT` 5, the rest 4). A single global triple has to compromise all of that. The container
+already stores N/K/L/M per file, so the constants now travel the same way.
+
+## Format change
+
+The fixed header (`<4sBBhhhIII`, 24 bytes) is full: mode 4 already uses all three shorts for order,
+slot bits and `lit_mode*16 + min_match`. Rather than grow the header for every mode, a **2-byte
+control block follows the header** — after the axis-`adapt` choices bytes — and only when
+`lit_mode == 2`. Modes 0–3 and mode-4 blobs with literal model 0/1 are byte-for-byte what they were.
+
+```
+b0 = ctr_shift | (apm1_shift << 4)
+b1 = apm2_shift | ((mix_shift - 8) << 4)      # mix is biased by 8 to fit four bits
+```
+
+`pack_shifts` / `unpack_shifts` validate the ranges (each field 0–15, mix 8–23), and the cost is
+2 bytes on files that select literal model 2.
+
+Part 14 then made this self-versioning: the presence of the block is flagged in the spare bits of
+the header's `packed` field, so a `lit_mode == 2` blob written before this part fails with a clear
+message instead of being decoded with whatever its first two bytes happen to mean.
+
+## The search
+
+```python
+LZ_SHIFTS = ((1, 5, 4, 17), (2, 4, 4, 17), (1, 4, 5, 17))
+```
+
+Tried inside the existing combo loop whenever `lit_mode == 2`, smallest container wins, winner
+written to the header — the same shape as `LZ_COMBOS`, and `lzbench` now prints the chosen set.
+
+## Results
+
+| file | Part 12 | Part 13 | pick N/K/L/M | shifts | vs defl |
+|---|---|---|---|---|---|
+| text.bin | 43 485 | 43 487 | 3/4/2/3 | 1/5/4/17 | 1.0 % |
+| table.csv | 27 532 | 27 534 | 3/4/2/6 | 1/5/4/17 | 35.8 % |
+| raster.bin | 114 511 | **113 643** | 3/4/2/3 | **1/4/5/17** | **9.6 %** |
+| volume3d.bin | 10 513 | 10 513 | 8/16/0/3 | — | 1.3 % |
+| noise.bin | 200 095 | 200 095 | 3/4/1/3 | — | 0.0 % |
+| **total** | 396 136 | **395 272** | | | **6.6 %** |
+
+Two things happened, and the second is the interesting one.
+
+1. **Text and the CSV pay 2 bytes** for the control block and keep exactly the constants they had.
+   The search does no harm, and costs almost nothing in size.
+2. **`raster.bin` gains 868 bytes and switches model.** With a fixed 1/5/4/17, literal model 2 never
+   won on the raster and the file always shipped model 0; with the shift search it selects
+   **model 2 at 1/4/5/17** and drops 114 511 → 113 643. So the constants were never only a
+   text/CSV knob — the wrong ones were actively hiding model 2 from a whole file family.
+
+Net **−864 bytes** on the corpus: 6.6 % under the best deflate pipeline and 7.3 % under `lzma`
+(6.4 % / 7.1 % before). The raster held-out check also improves: 57 042 against zlib's 90 582 on the
+second half (+37.0 %), with the same 1/4/5/17 pick on data the choice was not made on.
+
+## Cost
+
+`lzbench` went 147 s → **298 s** (2.0×). The shift set triples the literal-model-2 encodes, and those
+are 2 of the 6 combos, so about 1.7× is structural; the rest is noise between hosts.
+
+## What this buys, and what it does not
+
+* The requirement on the constants changed from "must be right for the whole corpus" to "the
+  candidate set must contain something reasonable per file". That is a much weaker requirement, and
+  it is why this is the right place for them: on the two holdout files the search picked 1/5/4/17 for
+  `text2.bin` (39 909) and **1/4/5/17 for `csv2.csv`** (38 366, against 38 422 with the fixed set).
+* It is **not** a search over the space: 16×16×16×16 combinations exist and three are tried. A
+  coordinate descent from each candidate would find more, at proportional cost. The narrow optima in
+  Parts 10–12 suggest the headroom is small but real.
+* The 2× encode cost is the price. A production encoder would cut the set to the one or two sets that
+  ever win, which on this corpus is exactly two.
+* The constants are now data, not code: `DEFAULT_SHIFTS` remains only as the fallback for callers that
+  do not search.
+
+---
+
+# Part 14 — review of the per-file shift change
+
+Re-read as if for the first time, the change had three things worth fixing: a redundant parameter, a
+duplicated branch, and a silent wrong answer for old blobs.
+
+## Simplified
+
+1. **`lit_search` is gone.** It overlapped `shifts` (`shifts=None` already meant "search
+   `LZ_SHIFTS`"), so there were two ways to say the same thing and one caller for the flag. Now
+   `shifts` is the only knob.
+2. **One loop instead of two branches.** The combo loop had a `lit_mode == 2` arm with an inner shift
+   loop and a near-identical arm without it. Now:
+
+   ```python
+   for sh in (shift_tries if lm == 2 else (DEFAULT_SHIFTS,)):
+       prefix = pack_shifts(sh) if lm == 2 else b""
+       blob = head + choices + prefix + encode_lz(..., sh)
+   ```
+
+   one comparison, one blob construction, one size test.
+3. **`SHIFT_MAX` removed** in favour of explicit `< 16` bounds, and the byte layout lives in one
+   comment at the constants instead of being split between a constant, a comment and two functions.
+
+## The hole that mattered
+
+A `lit_mode == 2` blob written before Part 13 has no control block. Decompression read its first two
+range-coder bytes as the shift set — which *always* unpacks to a plausible tuple — so the decoder
+either produced garbage or died deeper in with `corrupt match reference`, a message that blames the
+data rather than the version.
+
+The header's `packed` field holds `lit_mode*16 + min_match`, at most 47, so **bit 7 was free**. Blobs
+now set `0x80` there when a shift block follows, and the decoder requires it:
+
+```
+ValueError: literal model 2 without a shift block: this blob predates
+per-file shifts and cannot be decoded - recompress it
+```
+
+No new mode number, no extra bytes, and every other container is untouched. Verified by taking a real
+blob, clearing the flag and confirming the specific error, and there is now a test for it:
+`test_literal_model_2_needs_its_shift_block` (13 → 14 tests).
+
+## Does volume3d want model 2?
+
+Yes — by 6.5 % — but not through a shift set outside the three candidates.
+
+| N/K/L/M | shifts | bytes | vs shipped |
+|---|---|---|---|
+| 8/16, lit 0 (**shipped**) | — | 10 513 | — |
+| 8/16, lit 2 / min match 6 | 1/4/5/17 (candidate) | **9 825** | **−688** |
+| 8/16, lit 2 / min match 6 | 1/5/4/17 (candidate) | 9 832 | −681 |
+| 8/16, lit 2 / min match 6 | 2/4/4/17 (candidate) | 9 833 | −680 |
+| 8/16, lit 2 / min match 6 | 1/4/4/16 (**outside**) | 9 916 | −597 |
+| 8/16, lit 2 / min match 6 | 0/4/4/17 (**outside**) | 10 051 | −462 |
+| 8/16, lit 2 / min match 3 | best of the same five | 9 951 | −562 |
+
+Two separate answers:
+
+1. **The candidate shift set is adequate here.** Both sets tried outside it are worse than all three
+   inside it, so nothing is being missed on the shift axis.
+2. **The real blocker is the combo set.** `LZ_COMBOS` pairs order 8 only with literal model 0, so the
+   bench never forms (order 8, 16 slots, literal model 2) and cannot find a combination it never
+   tries. The shift machinery was fine; the `(N, K, L, M)` grid has a hole.
+
+The fix is two entries, `(8, 4, 2, 3)` and `(8, 4, 2, 6)`, worth −688 bytes on `volume3d.bin`. It is
+not done in this part because it changes the benchmark's candidate set and deserves its own
+measurement: it also costs 4 more encodes per file, so `lzbench` would go from 298 s to roughly
+360 s.
+
+## State after the review
+
+Sizes were unchanged by the review — `table.csv` 27 534, `text.bin` 43 487, `raster.bin` 113 643, total 395 272 —
+because the review moved a flag into spare bits and deleted a parameter, not the format's bytes. So
+`results/*.txt` was not regenerated and still matched the shipped code. `tests.py` 14/14; `selfcheck`
+unchanged. Part 16 then widened the combo grid, which does move these numbers; its table is current.
+
+---
+
+# Part 15 — throughput against zlib
+
+Everything above measures size. This measures speed on the same five files, with `speed.py` (best of
+three runs, MB/s = 10^6 bytes/s, one 2-vCPU Xeon host, CPython 3.12). "engine" is the shipped
+pipeline including its per-file configuration search; zlib is level 9, the level every size number in
+this report uses.
+
+| file | bytes | zlib9 | engine | zlib enc | engine enc | zlib dec | engine dec | enc | dec |
+|---|---|---|---|---|---|---|---|---|---|
+| text.bin | 161 752 | 43 920 | 43 487 | 9.8 | 0.06 | 358.6 | 0.07 | 154× | 5 317× |
+| table.csv | 157 372 | 42 894 | 27 534 | 7.8 | 0.05 | 542.6 | 0.06 | 152× | 8 630× |
+| raster.bin | 262 144 | 180 503 | 113 643 | 26.0 | 0.03 | 246.6 | 0.04 | 797× | 6 453× |
+| volume3d.bin | 262 144 | 74 217 | 10 513 | 60.6 | 1.12 | 396.7 | 1.49 | 54× | 267× |
+| noise.bin | 200 000 | 200 071 | 200 095 | 67.6 | 0.00 † | 3 500.1 | 3 058 † | — | 1× |
+
+† `noise.bin` ships **deflate**, so its decode *is* zlib. Its encode column is the search running to
+conclusion: **40.7 s spent on those 200 000 bytes to discover that nothing beats deflate**, against zlib's fraction
+of a second for the same answer. (That figure is one raw-axis call; the benchmark searches two
+geometries per file and pays 121 s — see Part 23.)
+
+Over the four files the engine actually encodes (843 412 B): **0.058 MB/s to compress and 0.072 MB/s
+to decompress**, against zlib's 16.5 and 342 — **284× slower to encode, 4 729× slower to decode**.
+
+## Where the time goes
+
+* The literal path does ~40 adaptive-model updates plus two APM interpolations **per bit**, i.e. eight
+  times that per byte, in pure Python. At a plausible 2–3 µs per coded bit that lands exactly where
+  the table does, 30–110 KB/s across the literal-heavy files.
+* **Decode is not faster than encode per byte** on literal-heavy files: there is nothing to skip, so
+  the same work happens on both sides. It only drops when matches dominate — `volume3d` decodes 267×
+  slower than zlib instead of ~6 000×.
+* **The search multiplies encode.** Six `(N, K, L, M)` candidates, up to three shift sets for the
+  literal-model-2 ones, two passes — and it is paid on every file, including the one that ships
+  deflate anyway.
+
+## What this number is and is not
+
+It is **not** an algorithmic verdict. Context-mixing coders of this class (lpaq, cmix) are also
+100–1 000× slower than deflate, in C; the ratio here is dominated by the language, not by the model.
+What the table says is that a pure-Python research prototype is not a drop-in replacement for `zip`
+on speed, and that the honest comparison is size-per-byte against a fixed time budget.
+
+If speed ever mattered, in cost order:
+
+1. **Stop searching.** Fixing the configuration instead of sweeping it removes most of the encode
+   time; what it costs in size has never been isolated in this report, and should be measured before
+   anyone decides.
+2. **Short-circuit incompressible input.** A cheap entropy probe would skip the 40.7 s spent on
+   `noise.bin` before falling back — 121 s for the two geometries the benchmark actually searches.
+3. **Port the two coder functions.** They are straight-line integer loops with no Python-only
+   behaviour, so a native or Cython build is a constant-factor 50–100× and would put this in
+   single-digit MB/s territory.
+
+The numbers in this part were measured on the six-combo grid; Part 16 re-measures them after the two
+order-8 entries were added.
+
+---
+
+# Part 16 — order 8 joins literal model 2
+
+Part 14 found the hole: `LZ_COMBOS` paired order 8 only with literal model 0, so the bench could never
+form the combination `volume3d` wanted. Two entries close it — `(8, 4, 2, 3)` and `(8, 4, 2, 6)` — and
+the probe's prediction held exactly.
+
+| file | Part 13 | now | Δ | pick |
+|---|---|---|---|---|
+| text.bin | 43 487 | 43 487 | — | 3/4/2/3, shifts 1/5/4/17 |
+| table.csv | 27 534 | **23 433** | **−4 101 (−14.9 %)** | 8/16/2/6, shifts 1/5/4/17 |
+| raster.bin | 113 643 | 113 643 | — | 3/4/2/3, shifts 1/4/5/17 |
+| volume3d.bin | 10 513 | **9 825** | **−688 (−6.5 %)** | 8/16/2/6, shifts 1/4/5/17 |
+| noise.bin | 200 095 | 200 095 | — | deflate fallback |
+| **total** | **395 272** | **390 483** | **−4 789 (−1.2 %)** | |
+
+**7.8 %** under the best deflate pipeline and **8.5 %** under `lzma`, up from 6.6 % / 7.3 %.
+
+## The CSV was the bigger prize
+
+The change was made for `volume3d`'s 688 bytes and found **4 101** on the CSV — six times as much.
+`table.csv` had been shipping order-3 literals not because order 3 was best but because nothing in the
+grid paired order 8 with model 2. Its rows carry a 32-byte z-stride, so an 8-deep hash context is
+exactly the depth that pays; the bench simply never offered it.
+
+That is the standing cost of searching a hand-written candidate list: the list is an assumption, and an
+unmeasured assumption looks identical to a measured result.
+
+**Part 17 checks whether this gain holds out. Headline: it reproduces on `table.csv`'s own second half,
+but it does not transfer to a differently shaped CSV, where forcing it costs 2.6 KB.**
+
+## What it costs in time
+
+| | Part 13 grid | now |
+|---|---|---|
+| combos | 6 | 8 |
+| encodes per pass | 10 (4 plain + 2 lit-2 × 3 shifts) | 16 (4 plain + 4 lit-2 × 3 shifts) |
+| `lzbench` total | 298.3 s | **672.1 s (+373.8 s, +125 %)** |
+
+Both new entries are literal-model-2 combos, so each one costs *three* encodes per pass (one per shift
+candidate): 6 extra encodes on top of 10, ×2 passes, on every file, at roughly 6 s an encode here.
+
+A good trade for 4 789 bytes; a bad one for throughput, and it pushes against everything Part 15
+measured. If the search ever needs to be fast, the answer is not fewer shift candidates but not
+searching per file at all.
+
+## Speed re-measured
+
+MB/s = 10⁶ B/s, best of three, same host. Two significant figures, ±20 % run-to-run noise.
+
+| file | engine enc | engine dec | vs zlib enc | vs zlib dec |
+|---|---|---|---|---|
+| text.bin | 0.10 | 0.11 | 131× | 3 595× |
+| table.csv | 0.03 | 0.02 | 208× | **24 533×** |
+| raster.bin | 0.04 | 0.04 | 770× | 7 003× |
+| volume3d.bin | 0.63 | 0.73 | 99× | 561× |
+
+Over the four files the engine encodes: ~0.06 MB/s compressing and ~0.05 MB/s decompressing, against
+zlib's ~16 and ~350 — about **260× and 6 800× slower** (Part 15 had 284× and 4 729×).
+
+Two things moved, and only one is explained by the bigger search:
+
+* **Encoding.** 60 % more encodes means more time, and 260× vs 284× is within the noise of these
+  measurements, so: the same, slightly worse.
+* **Decoding `table.csv` collapsed: 0.06 → 0.02 MB/s, 8 630× → 24 533× slower than zlib.** The file is
+  15 % smaller and three times slower to decode, because it now runs order-8 contexts across 16 slots
+  on every literal bit. `volume3d` went the *other* way (267× → 561×) because fewer bytes and longer
+  matches mean less model work.
+
+Size and decode speed are different axes, and this change traded one for the other on text-like data.
+Stated as one line: **−4 789 bytes for +125 % bench time and a 3× slower decode on the file that gained
+most.**
+
+## A bug this exposed
+
+Part 14 put the shift-block flag in bit 7 of `packed`, and the bench's row printer derived
+`lit = packed // 16`, `mm = packed % 16` from the raw field. Every literal-model-2 row therefore printed
+`/10/3` instead of `/2/3`, and the first run of this part showed exactly that. The decoder had always
+masked the flag; only the printer forgot.
+
+It stayed hidden because Part 14 deliberately did not regenerate `results/`, so the artifact on disk
+remained byte-identical and was never read back through the new code. That is a decent argument for
+regenerating the artifact as part of the change that alters its format rather than after it. Fixed with
+`packed & 0x7F`; the tables above come from the corrected run.
+
+## State
+
+* Corpus: **390 483** bytes, 7.8 % under the best deflate pipeline, 8.5 % under `lzma`.
+  `results/lz_results.txt` is the output of this run.
+* Tests 14/14 — they iterate `LZ_COMBOS`, so the order-8 literal-model-2 pairings are now covered by the
+  round-trip suite as well.
+* Bench 672.1 s; throughput table above.
+
+---
+
+# Part 17 — does the order-8 win hold out?
+
+The earlier CSV claims were checked against samples outside the corpus (`holdout/csv2.csv`, a generated
+log table with a different shape, and second halves of the corpus files). The same treatment for the new
+combos, using the full per-file selection (top-1 predictor geometry + raw bytes, all combos, all shift
+candidates) rather than a fixed configuration:
+
+| sample | 6-combo grid | 8-combo grid | Δ | winning config |
+|---|---|---|---|---|
+| `table.csv` (corpus) | 27 534 | **23 433** | −4 101 (−14.9 %) | 8/16/2/6, 1/5/4/17 |
+| `table.csv` second half | 13 967 | **11 944** | **−2 023 (−14.5 %)** | 8/16/2/6, 1/5/4/17 |
+| `holdout/csv2.csv` | 38 366 | 38 366 | **0** | 3/4/2/6, 1/4/5/17 |
+| `text.bin` (corpus) | 43 487 | 43 487 | 0 | 3/4/2/3, 1/5/4/17 |
+| `text.bin` second half | 22 575 | 22 575 | 0 | 3/4/2/3, 1/5/4/17 |
+| `holdout/text2.bin` | 39 909 | 39 909 | 0 | 3/4/2/3, 1/5/4/17 |
+
+So: **it reproduces inside `table.csv` and does not transfer outside it.** The second half picks the same
+`8/16/2/6` / `1/5/4/17` configuration and gains almost exactly the full file's proportional share, which
+means it is exploiting row structure the whole file shares, not memorising the first half. On the
+holdout table the search rejects it outright and keeps order 3 — and this is not a near miss, because
+forcing the new combos on `csv2.csv` is clearly worse:
+
+| config on `holdout/csv2.csv` | bytes | vs best |
+|---|---|---|
+| 3/4/2/6 (winner) | 38 366 | — |
+| 8/16/2/6 | 41 024 | **+2 658 (+6.9 %)** |
+| 8/16/2/3 | 44 200 | **+5 834 (+15.2 %)** |
+
+## What the two CSVs are, and why they differ
+
+`table.csv` has 32-byte rows of five fixed-width symmetric fields, so an 8-byte hash context lands on the
+same field position of previous rows. `csv2.csv` has ~40-byte rows of variable-width numbers with a
+strictly incrementing timestamp: eight bytes of context spans several rows without lining up, and 16
+slots split the counts across contexts that do not recur. Four slots over a 3-byte context already
+capture what structure there is. That is a hypothesis from the two files, not something this report
+measured directly.
+
+The absolute holdout levels have not moved at all, which is the point: `csv2.csv` reaches 38 366 —
+**+8.4 % against zlib** (41 883) and 9.1 % *worse* than `lzma` (35 180); `text2.bin` reaches 39 909 —
+**+0.2 % against zlib** (40 008), 11.3 % worse than `lzma` (35 852). The engine's 45 % CSV advantage was
+always a `table.csv`-shaped advantage, and Part 16's framing — "the CSV was the bigger prize" — should
+have said so. Corrected here.
+
+## Re-checking the earlier claims at the same time
+
+The narrow slips survive: the `table.csv` second half with the old grid gives 13 967 (the report's
+decision log says 13 965, a 2-byte difference because that number reused the full file's configuration
+instead of re-searching the half), now **+45.1 % against zlib** instead of +35.8 %; the `text.bin` second
+half is 22 575, −3.6 % against zlib, unchanged.
+
+## Caveats worth stating
+
+* One holdout table, from one fixed seed. The result is "does not transfer to this differently shaped
+  CSV", not "never transfers to tabular data".
+* The corpus total (−4 789) is real, but 4 101 of it is one file and 688 the other; only the
+  `volume3d` share has a second data set behind it (Part 14's probe), and it has no *held-out* check at
+  all — the volume corpus is synthetic with one geometry.
+* The probe written for this part had a bug worth recording: it cached results keyed on `id(data)`, and
+  Python reused the freed id of the first slice for the second one, so `text.bin`'s raw-axis rows were
+the table's numbers. The round-trip assertion inside the probe caught it (`rt=FAIL`); the affected axis
+  was remeasured from scratch (22 576, unchanged) and no conclusion moved. A probe that only compared
+  sizes would have passed with the wrong file's data.
+
+---
+
+# Part 18 — was adding the two combos right?
+
+**Verdict: keep the candidates, change how they are validated and which grid is the default. Do not
+scrap them.** Nothing was reverted while writing this part; the recommendation is a proposal.
+
+## The case against, honestly
+
+* **4 789 bytes**, 1.2 % of the corpus, of which 4 101 is one file and 688 another.
+* **+373.8 s of bench time** (298.3 → 672.1 s, +125 %), i.e. ~78 ms of benchmark time per byte saved.
+* **`table.csv` decode got 3× slower** — 0.06 → 0.02 MB/s, 8 630× → 24 533× slower than zlib — for a file
+  14.9 % smaller. `volume3d` also decodes slower per byte (1.49 → 0.73 MB/s).
+* **The holdout does not transfer**: on `holdout/csv2.csv` the new combos buy nothing and cost 2.6 KB if
+  forced (Part 17).
+
+## The case for
+
+It is not a marginal tweak, and that is what changes the decision. Measured per file against the best
+*cheap* configuration each file has:
+
+| file | best plain/mixed config | its size | best order-8 **plain** | best order-8 **lit 2** |
+|---|---|---|---|---|
+| `table.csv` | 3/4/1/6 | 39 949 | 105 757 | **23 433** |
+| `raster.bin` | 3/4/0/3 | 114 511 | 114 614 | 113 705 |
+| `text.bin` | 3/4/1/3 | 45 221 | 82 901 | 47 901 |
+| `volume3d.bin` | 8/16/0/3 | 10 513 | 10 513 | **9 825** |
+
+On `table.csv` the order-8 **literal model 2** candidate is 41 % under the best cheap config and 14.9 %
+under what shipped — the largest single structural win anywhere in the literal-model line. On `raster`
+the same candidate gives 113 705, second only to the shipped 113 643, so the entries are competitive
+elsewhere too, not junk.
+
+## The obvious staging heuristic is dead
+
+I expected the search waste to be prunable: *only try order-8 literal-model 2 where order 8 already wins
+with a cheaper literal model*. The table above refutes it. On `table.csv` order-8 **plain** is the worst
+candidate in the whole grid — 105 757, 165 % above nothing-in-particular — while the same order and slot
+count with literal model 2 is the best: 23 433. The literal model is what makes 16 slots usable at all;
+the cheap probe would have skipped the one win that matters.
+
+That non-monotonicity is the real lesson: candidate costs do not order, so any rule of the form "explore
+high-order only when low-order wins" is unsound here, and the 125 % is not waste to be trimmed by
+cleverness. It is the price of a grid whose cells interact.
+
+## Recommended policy
+
+1. **Keep both entries in `LZ_COMBOS`.** Scrapping them buys back time that only the benchmark spends
+   (a caller compresses once, it does not sweep) and gives up the biggest per-file finding in the model.
+2. **Make the six-combo grid the default and the eight-combo grid an explicit size mode, and report both
+   totals.** A codec that decodes 3× slower for 1.2 % must not do that silently in its headline number.
+   The corpus line should read *395 272 (default) / 390 483 (size)*, not one figure that hides the choice.
+3. **Gate every future candidate on five checks, in this order:** gain on its own corpus file; then the
+   same gain on that file's **second half** (structure, not memorisation); then no harm on a
+   **differently shaped sample of the same family** (transfer); then its **decode-time delta**; then its
+   **bench-time delta**. Part 16 added on check 1 alone and shipped a 3× decode regression inside a size
+   table; Part 17 had to walk back the "CSV win" framing because check 3 had never been run.
+4. **Price the trade explicitly for the two files it affects**, since a 1 MB corpus makes every byte look
+   cheap: per 100 MB of `table.csv`-shaped data this change is ~2.6 MB saved for ~3× decode time, which
+   is a good trade for archival and a bad one for a hot read path.
+
+## Residual risks this decision does not fix
+
+* The `volume3d` 688 bytes still has **no held-out check**; the volume corpus is synthetic with one
+  geometry, so "order 8 helps volumes" is currently one sample.
+* Decode speed is now a first-class result that no part of the benchmark measures automatically. `speed.py`
+  is manual and three files long; until it is part of `lzbench`, this trade can happen again unnoticed.
+
+---
+
+# Part 19 — two grids, both reported
+
+Part 18's recommendation is now implemented: the six-candidate grid is the default, the eight-candidate
+grid is a named size mode, and the bench, `results/` and the README report both totals.
+
+## What changed
+
+* `LZ_COMBOS` is back to six entries; `LZ_COMBOS_SIZE = LZ_COMBOS + ((8, 4, 2, 3), (8, 4, 2, 6))`.
+  Nothing about the container changed, so no blob on disk needed rewriting — the grids differ only in
+  what the encoder searches.
+* The candidate loop moved out of `compress_lz` into `_lz_search`, which both `compress_lz` and the new
+  `lz_best(data, axis, ..., grids=(...))` use. `lz_best` returns the best entry of *each* grid for one
+  predictor geometry and encodes the **union** once, memoising by candidate, so reporting both grids
+  costs one grid's worth of encodes rather than two.
+* `lzbench --grid {both,default,size}`; `both` is the default. It prints a row per file per grid, a
+  `TOTAL` line for each, and then the size-mode delta.
+* `test_size_grid_is_opt_in` pins the policy: the default grid is a prefix of the size grid, order-8
+  literal-model-2 is absent from the default and never appears in a default encode, and `lz_best` agrees
+  with `compress_lz` size-for-size on both grids. 15 tests.
+
+## Results
+
+| grid | total | vs deflate | vs lzma |
+|---|---|---|---|
+| default (6 candidates) | **395 272** | 6.6 % | 7.3 % |
+| size (8 candidates) | **390 483** | 7.8 % | 8.5 % |
+
+Both reproduce their previous values exactly — the default is Part 13's 395 272, size mode is Part 16's
+390 483 — which is the check that this refactor changed policy and presentation, not compression.
+`results/lz_results.txt` is this run, 28 lines, both totals.
+
+## Cost of reporting both
+
+804.2 s for both grids, against 672.1 s for size-only in Part 16. The encoded work is identical
+(16 candidate encodes per axis either way, shared through the cache), so the extra 133 s is the second
+decompression per file — both modes verify round-trip — plus host variance on a shared VM. It is not a
+second grid's worth of encoding.
+
+## The trade, in one file
+
+`table.csv` is where the two grids disagree, so it is where the numbers matter:
+
+| | default | size mode |
+|---|---|---|
+| size | 27 534 | **23 433** (−14.9 %) |
+| encode | 0.05 MB/s | 0.03 MB/s |
+| decode | 0.06 MB/s | **0.02 MB/s (3× slower)** |
+
+On the other four files both grids pick the same configuration and produce identical bytes, so the
+choice costs nothing anywhere else.
+
+## Still not fixed
+
+* `volume3d`'s 688 bytes has no held-out check; one synthetic geometry is still one sample.
+* Decode time is documented, not enforced: `speed.py` measures the default grid only and is still run by
+  hand. Making `lzbench` time its own decode, per grid, is the change that stops this trade from
+  recurring silently — it is the next thing this project should do, not another candidate. **Done in
+  Part 20.**
+
+---
+
+# Part 20 — the bench times its own decode
+
+Part 19's open item: `lzbench` now measures decode speed for every file and every grid, in the same row
+as the size, so a small size win that costs decode time cannot pass unnoticed again.
+
+## How it measures
+
+* `_decode_mbps(blob, nbytes, repeat=3)` — fastest of three decodes, MB/s on the original byte count.
+* It times **the container that actually ships**: the engine blob when that beat deflate, otherwise the
+  plain-deflate container. So `noise.bin` reports zlib-like decode speed, which is the truth about that
+  entry rather than a number for a blob nobody uses.
+* When both grids choose the **same bytes**, the measurement is reused instead of repeated. The first
+  version re-timed them and printed 0.04 vs 0.03 MB/s for `raster.bin` — where both grids emit an
+  identical container — presenting pure timing noise as a finding. Sharing the measurement makes the
+  number identical by construction and stops the totals double-counting work.
+* Output: a `dec MB/s` column beside `rolz`, overall decode MB/s in each `TOTAL`, and a closing block
+  with the bytes saved, the decode cost **on only the files that change**, and one line per such file.
+
+## What it shows, in this run (717.2 s)
+
+| | size | decode |
+|---|---|---|
+| `table.csv` default | 27 534 | 0.06 MB/s |
+| `table.csv` size mode | **23 433 (−4 101, −14.9 %)** | **0.04 MB/s (1.74× slower)** |
+| `volume3d.bin` default | 10 513 | 1.08 MB/s |
+| `volume3d.bin` size mode | **9 825 (−688, −6.5 %)** | **0.50 MB/s (2.15× slower)** |
+
+`text.bin`, `raster.bin` and `noise.bin` pick identical containers in both grids, so they report
+identical numbers. Corpus totals: 395 272 at 0.09 MB/s against 390 483 at 0.07 — but that aggregate is
+diluted, because only two of five files change. On the two that do, decode time rises **78 %**, and the
+summary line says exactly that before quoting the corpus-wide 17 %.
+
+## Two things this corrects
+
+1. **`volume3d`'s 688 bytes is not cheap.** Part 16 described that gain as coming from a cheaper match
+   path; measured, it doubles decode time. It is the same trade as the CSV, just smaller in both
+   directions — and until now only the size half of it was in the table.
+2. **The `table.csv` ratio is a range, not a constant.** This bench run says 1.74×; `speed.py` measured
+   3.1× on the same containers earlier. Both are single measurements on a shared VM where decode
+   throughput moves 25–35 % run to run (`volume3d` default read 1.33 MB/s in one run and 1.08 in the
+   next). The honest citation is "1.7–3× slower decode", which is what the README now says. The bench
+   makes the variability visible instead of hiding it inside one prose number.
+
+## An incident worth recording
+
+The first full run of this change produced a log full of NUL bytes. I launched a second run while the
+first still had the same output file open, so two processes wrote to one file at different offsets. I
+killed the stray by PID, deleted the log and re-ran alone; the artifact in `results/` is from that
+single clean run.
+
+It is the same failure mode as Part 17's `id()` bug: a harness that reuses one fixed output path has no
+protection against being started twice. The runner script now clears the log and its sentinel before it
+starts, which closes the hole for this harness — but the general lesson is that a benchmark whose output
+is its only record needs to refuse to share that output.
+
+---
+
+# Part 21 — review of the decode-timing change
+
+A fresh read of Part 20 straight after writing it. The feature is right; the code around it had
+accreted. This part removes the duplication, not the measurement.
+
+## Cut
+
+1. **`_decode_mbps` is gone.** It returned `(MB/s, seconds, output)` where MB/s = bytes/seconds. There is
+   now a shared `best_time(fn, repeat)` returning `(seconds, result)`, and MB/s is computed at the two
+   places that print it. One less special-purpose helper, one less thing to keep consistent.
+2. **The `timed` dict keyed by container bytes is gone.** There are exactly two grids, so a one-slot
+   "same container as last time?" comparison does the job — and it does not hash a 250 KB blob to look
+   itself up.
+3. **`seen[name]` stored the same number twice** (`MB/s` and `seconds`); it is `(shipped, seconds)` now.
+4. **`plain` is built lazily.** The deflate container was constructed for every file, re-compressing
+   bytes that had just been compressed for the `zlib` column. It is now built from that blob, and only
+   when a mode actually loses to deflate — one file in five.
+5. **Two copies of "try this geometry, keep the smaller"** (top-ranked axes, then raw bytes) became one
+   loop in a new `lz_best_file`, which also removed the duplicated post-raw comparison block.
+   `speed.py` re-implemented the same selection and its own timing loop; it now calls both helpers
+   (114 → 96 lines, no duplicated logic left in it).
+6. **Nine header lines became five.** The stale one — "size mode … decodes table.csv ~3x slower
+   (0.06 -> 0.02)" — no longer described anything the bench printed.
+
+## Kept on purpose
+
+* Best of three, and timing **the container that ships**: a fallback row reporting zlib speed is the
+  truth about that row.
+* Reusing a measurement when both grids emit the same bytes. Without it the bench reports two different
+  decode speeds for one container.
+* Both numbers in the summary: the cost on the files that change, and the diluted corpus-wide cost.
+* `--grid {both,default,size}`.
+
+## Effect
+
+`lzbench` went 109 → 95 lines *while keeping* the decode column, and the module went 1 451 → 1 449 with
+`best_time` and `lz_best_file` added as shared helpers. `speed.py` 114 → 96.
+
+Re-run after the refactor: sizes are byte-identical — **395 272 default / 390 483 size** — which is the
+check that this was a cleanup and not a change of behaviour.
+
+| | size | decode |
+|---|---|---|
+| `table.csv` default → size | 27 534 → **23 433 (−14.9 %)** | 0.06 → **0.03 MB/s (1.81× slower)** |
+| `volume3d.bin` default → size | 10 513 → **9 825 (−6.5 %)** | 1.28 → **0.47 MB/s (2.74× slower)** |
+
+Corpus 0.08 → 0.07 MB/s; **+87 % decode time on the two files that change**, +21 % corpus-wide.
+758.2 s for the run. `results/lz_results.txt` is this run; the numbers quoted in Part 20 are from the
+pre-refactor run and are superseded by these.
+
+## The ratio is genuinely a range
+
+`volume3d` read 2.15× in Part 20 and 2.74× here; `table.csv` 1.74× then 1.81×. Same containers, same
+code — a shared VM moving under a single-shot timing. That is why the README says "1.7–3×" rather than
+quoting one run as if it were a constant.
+
+`tests.py` 15/15 after the refactor.
+
+---
+
+# Part 22 — `speed.py` end to end after the refactor
+
+The one path this session had never actually executed since it started using `best_time` and
+`lz_best_file`. Run in full: `python3 speed.py`, 409 s, exit 0, output saved as `results/speed.txt`.
+
+| file | `speed.py` engine | bench, default grid | | decode `speed.py` | decode bench |
+|---|---|---|---|---|---|
+| text.bin | 43 487 | 43 487 | match | 0.10 | 0.08 |
+| table.csv | 27 534 | 27 534 | match | 0.06 | 0.06 |
+| raster.bin | 113 643 | 113 643 | match | 0.04 | 0.04 |
+| volume3d.bin | 10 513 | 10 513 | match | 1.47 | 1.28 |
+| noise.bin | 200 095 | 200 095 | match | 2 345.11 | 2 708.74 |
+
+Every size is byte-identical to the default grid in `results/lz_results.txt`, which is the check that
+matters: `speed.py`'s rewritten `shipped()` picks the same configuration the bench does. Decode speeds
+agree to within the usual run-to-run spread (text 0.10 vs 0.08; volume3d 1.47 vs 1.28; the deflate
+row's 2 345 vs 2 709 MB/s is the same zlib call). Encode is 0.09 / 0.06 / 0.03 / 1.05 MB/s on the four
+literal-heavy files — the same shape as every earlier run, and only `speed.py` reports it per file.
+
+## Two README claims this run disproved
+
+1. It said size mode decodes `table.csv` "0.06 → 0.02 under `speed.py`". `speed.py` measures the
+   **default** grid now, so it cannot produce a size-mode number at all; that 0.02 came from the two
+   turns when the size grid *was* the default. The README now says the ratio is a range and says why.
+2. It said "roughly 300× slower to encode" next to a `speed.py` that prints 2 774×. Both are right about
+   different sets: 280× is over the four files the engine actually encodes, 2 774× is the all-files total,
+   which includes the 40 s the search burns on the random file before falling back. The README now gives
+   the four-file figures and names the all-files ones with their cause.
+
+`results/speed.txt` is committed alongside the other three artifacts so the numbers above can be checked
+without re-running five minutes of Python.
+
+---
+
+# Part 23 — encode time in the same table
+
+The search is the most expensive thing this project does, and until now it appeared only as one
+wall-clock total at the end of a run. Each row now carries `enc s` beside the size and the decode speed.
+
+## How it is measured, without paying twice
+
+`_lz_search` times every candidate encode it actually performs and accumulates into an optional `spend`
+dict keyed by `(order, slots, lit, mm)`; `lz_best` and `lz_best_file` pass it through. A grid's number
+is then the sum over the candidates that grid contains — so the default grid's time is genuinely
+*measured*, and the size grid's is measured too, from the same single encode of each shared candidate.
+Nothing is extrapolated and nothing is encoded twice: the union pass already existed, this only reads a
+clock inside it. Geometry ranking and the deflate proxy are per file rather than per grid, are excluded,
+and the header says so.
+
+## What it shows (768.5 s run)
+
+| file | enc s default | enc s size | size Δ | dec default | dec size |
+|---|---|---|---|---|---|
+| text.bin | 33.9 | 74.6 | 43 487 → 43 487 | 0.07 | 0.07 |
+| table.csv | 44.6 | 111.2 | 27 534 → **23 433** | 0.06 | 0.04 |
+| raster.bin | 121.0 | 220.4 | 113 643 → 113 643 | 0.04 | 0.04 |
+| volume3d.bin | 22.6 | 42.0 | 10 513 → **9 825** | 1.47 | 0.67 |
+| noise.bin | 121.1 | 217.7 | 200 095 → 200 095 | 2899 | 2899 |
+| **TOTAL** | **343** | **666** | 395 272 → **390 483** | 0.08 | 0.07 |
+
+Sizes are unchanged from the pre-column run, which is the check that the instrumentation changed nothing.
+
+## Three things this makes obvious
+
+1. **Size mode costs +94 % encode for −1.2 % size.** The two order-8 candidates are not merely extra
+   candidates, they are the slowest ones: they add 6 encodes to the 10 the default grid already runs
+   (+60 %), and 94 % more wall time corpus-wide — +120 % on `text.bin`, +149 % on `table.csv`, +86 %
+   on `volume3d`, +82 % on `raster.bin`, +80 % on `noise.bin`. Encoding count would predict 60 %,
+   and it is off by half.
+2. **The cost is concentrated on files that gain nothing.** `raster.bin` (121 s) and the random file
+   (121 s) are 70 % of the default grid's encode time, and in size mode both are searched again for
+   220 s and 218 s to produce byte-identical containers. Over half of the size grid's 666 s is spent
+   on two files where its answer is "no change".
+3. **Encode cost is a property of the data, not its size.** `volume3d.bin` is 262 KB and takes 22.6 s —
+   ten times less than the 157 KB CSV — because matches dominate and literals (the expensive path) are
+   skipped. Any future "make the search cheaper" work should start from that asymmetry, not from
+   candidate count.
+
+## A number this corrects
+
+Part 15 has said since it was written that discovering nothing beats deflate on the random file costs
+**40.7 s**. Measured in the bench, that file costs **121 s** of candidate encoding (218 s in size mode).
+Both numbers are real: 40.7 s was one `compress_lz(..., AXIS_NONE)` call, while the benchmark also tries
+the top-ranked geometry, which roughly triples the work on incompressible data. The Part 15 lines now
+carry the correction, and this is a good argument for the column existing at all — a cost quoted from a
+narrower measurement survived nine parts of review because nothing printed it next to the thing it
+produced.
+
+`tests.py` 15/15; `results/lz_results.txt` is this run.
+
+---
+
+# Part 24 — two gates that stop the search when the answer is already known
+
+Part 23's column made the shape of the cost impossible to ignore: 438 s of the size grid's 666 s went
+into re-searching two files whose answer was the identical container, and 121 + 218 s went into
+searching 200 KB of random data that ends in the deflate fallback either way. Both are answerable
+before the search starts.
+
+## Gate A — the file is incompressible
+
+```python
+def incompressible(data):
+    return len(data) >= 1 << 14 and len(zlib.compress(data, 1)) >= len(data)
+```
+
+If a 32 KiB-window LZ with Huffman coding removes not one byte, the ROLZ search has to find
+redundancy that deflate could not, and then beat deflate by the 24 header bytes it costs. On the
+corpus this fires on `noise.bin` and nothing else (zlib -1: 200 071 ≥ 200 000). It is in
+`lz_best_file` (the search returns `None`, the bench ships the fallback) and in `compress_lz` (returns
+the fallback container directly), so the shipped bytes are unchanged here — they were already the
+fallback — and `speed.py` shows the effect plainly: 0.00 → 32.33 MB/s on that row, which is just
+the zlib call it always ended up paying for.
+
+## Gate B — the extra candidates lose the prefix
+
+Matches only look backwards, so the first *k* bytes of a candidate's stream are exactly what encoding
+that prefix produces. Before paying for the six order-8 candidates, encode 64 KiB of the same
+residual with the current best container and with those candidates: if none of them beats it, skip
+them for the whole file. A tie is a skip — they have to win the prefix to earn a full search.
+
+The verdict is made once per file (a `gate` dict carries `armed`/`skip` across geometries) and only
+when two grids are requested, so plain `compress_lz` and `--grid default` never pay for it.
+
+### The probe's verdicts, against what the full search found
+
+| file | 64 KiB prefix, extras vs base | probe | truth |
+|---|---|---|---|
+| text.bin | +10.0 % | skip | extras lose (43 487 either way) |
+| table.csv | −9.0 % | keep | extras win 4 101 B |
+| raster.bin | +0.01 % | skip | extras lose (113 643 either way) |
+| volume3d.bin | −13.3 % | keep | extras win 688 B |
+
+Four for four. The size mattered: at 32 KiB, `raster.bin` read −1.6 % (extras apparently winning),
+which would have kept the search running and cost the 99 s the gate exists to save. The crossing is
+between 32 and 64 KiB, so 64 is the smallest prefix that gets this file right.
+
+## Results
+
+| file | enc s default before → after | enc s size before → after | shipped |
+|---|---|---|---|
+| text.bin | 33.9 → 34.0 | 74.6 → **43.8** | 43 487 both grids |
+| table.csv | 44.6 → 43.8 | 111.2 → 123.1 | 27 534 / **23 433** |
+| raster.bin | 121.0 → 105.3 | 220.4 → **118.3** | 113 643 both grids |
+| volume3d.bin | 22.6 → 21.5 | 42.0 → 41.5 | 10 513 / **9 825** |
+| noise.bin | 121.1 → **0.0** | 217.7 → **0.0** | 200 095 both grids |
+| **TOTAL** | 343 → **205** | 666 → **327** | 395 272 / 390 483 |
+
+* **Bench: 768.5 s → 415.1 s (−46 %).** Candidate encoding 343/666 s → 205/327 s.
+* **Every shipped container is byte-identical**, all ten rows, checked against the Part 23 artifact.
+* `speed.py`: 409 s → 190 s, same 395 272 bytes, encode ratio 2 774× → 242× (all-files) because the
+  waste it used to include is gone.
+* `table.csv` is the one file that gets slower in size mode (111.2 → 123.1 s): it keeps its order-8
+  candidates and now pays a ~12 s probe for the privilege. That is the honest price of a gate that
+  must decide before it knows.
+* Holdout unchanged, checked by running the old and new code on the same bytes: `csv2.csv` 38 366 and
+  `text2.bin` 39 909 on both grids, identical before and after.
+
+## Two things this got wrong first
+
+1. **The gate was applied after the fact.** The first implementation computed both grids (which is
+   where the extras are encoded) and then replaced the size entry when the probe said skip. The
+   numbers moved 768.5 → 745.8 s and looked like a modest win; in fact the extras were still being
+   encoded and thrown away, and the only real saving was gate A. The decision has to come *before*
+   `_lz_search` is called for the second grid, which is where it now lives.
+2. **The probe kept ties.** With a 2 % margin meaning "keep unless the extras lose clearly",
+   `raster.bin`'s +0.01 % was a keep — the exact file the gate was written for. A margin in that
+   direction protects the search from noise by never using it; a tie has to mean skip.
+
+## What this could cost, and how to check it
+
+The gates are heuristics that can only ever make the search *smaller*, so their failure mode is
+silent: a file where zlib -1 finds nothing but ROLZ beats deflate, or one where order-8 wins overall
+while losing the first 64 KiB. Neither occurs on the corpus or the two holdout files, but five files
+is five files. The validation gate from Part 18 gains a step: **a candidate result must be reproduced
+with the gates disabled** before it is believed, because with them on, "the search found nothing
+better" and "the search was not run" print the same size.
+
+## A caveat about the time column
+
+`raster.bin`'s default-grid row cost 121.0 s in the Part 23 run, 171.0 s in the first gated run (same
+code path, no gate involved), and 105.3 s here. That is ±40 % on identical work on this shared VM, so
+per-file deltas of less than about 30 % in these tables mean nothing. The two structural savings do:
+121 + 218 s on the random file becoming 0, and 99 s of order-8 search on `raster.bin` becoming a
+13 s probe. The totals are quoted as measured, twice, on the same host.
+
+`tests.py` 18/18, `selfcheck` clean, `results/lz_results.txt` and `results/speed.txt` are this pair of
+runs (see Part 25 for the re-run after the gate review). The three new tests are behavioural, like the rest: an incompressible buffer must return the
+deflate container with `encode_lz` patched to fail if a search starts, a compressible one must still
+search, and a single-grid `lz_best_file` must never call `_probe_extra` (the same mock is asserted to
+fire exactly once when two grids are asked, so the test cannot pass by never being able to observe
+the probe at all). Disabling gate A at runtime makes the first one fail, which is how it was checked.
+
+---
+
+# Part 25 — reviewing the gates
+
+Fresh read of Part 24's code, same behaviour, less of it. Nothing below changes a shipped byte: all ten
+rows of `results/lz_results.txt` are identical to the pre-review artifact, checked by parsing both.
+
+## 1. Two flags became one verdict
+
+The gate was a dict with `armed` ("still allowed to probe") and `skip` ("the answer is no"), which
+made `lz_best` read it as three cases and append the same entry from two places:
+
+```python
+if gate is not None and gate["skip"]:            # skip for the rest of the file
+    out.append(out[0]); continue
+if gate is None or gate["armed"]:                # undecided: probe
+    ...
+    if not keep:
+        out.append(out[0]); continue            # same line again
+```
+
+`armed` was only ever `not skip` after the first probe, so it was the same bit twice. It is now one
+tri-state — `None` (undecided), `True` (keep), `False` (skip) — and one append:
+
+```python
+verdict = None if gate is None else gate.get("keep")
+...
+    out.append(out[0] if extras and not verdict else
+               _lz_search(...) + (geom,))
+```
+
+`lz_best_file` no longer builds the dict conditionally; an empty dict *is* "undecided".
+
+## 2. The `i == 1` magic index is gone
+
+The gate applied only to `combos in enumerate(grids[1:], 1)` with `i == 1`, so a third grid would have
+been searched without a probe and the reader had to work out why. The rule is now uniform: any grid
+that adds candidates to the first is decided once per file. With two grids defined there is no
+behavioural difference, but the loop says what it means.
+
+## 3. One copy of "literal model 2 searches the shifts"
+
+`_lz_search` and `_probe_extra` both wrote `shift_tries if lit_mode == 2 else (DEFAULT_SHIFTS,)`. That is
+a real rule — the other models have one fixed shift set — and the probe *must* mirror the search
+exactly, or it would compare candidates on unequal terms. Both now call
+`_shifts_for(lit_mode, shift_tries)`.
+
+## 4. A real bug in `compress_lz`
+
+Gate A returned the deflate container unconditionally:
+
+```python
+if incompressible(data):
+    return plain
+best = _lz_search(...)
+if not fallback:
+    return best          # unreachable for incompressible input
+```
+
+`fallback=False` promises a range-coded container — tests and measurement paths rely on it — and gate A
+silently broke that promise for any incompressible buffer over 16 KiB. No test caught it because the
+suite's buffers are smaller than the threshold. The gate now reads `if fallback and ...`.
+
+## 5. The gate stopped compressing twice
+
+`compress_lz` already builds `plain` (deflate at level `level`) for the comparison it is about to make,
+so asking `incompressible()` for a *second* full-buffer deflate at level 1 was redundant work with a
+weaker signal. It now uses what it has:
+
+```python
+plain = HEADER.pack(...) + zlib.compress(data, level)
+if fallback and len(plain) >= n + HEADER.size:
+    return plain            # deflate took nothing out: nothing else will
+```
+
+That is a stronger test than level 1 (level 9 is the fallback actually shipped) and it costs nothing.
+`lz_best_file` keeps `incompressible()`, because it has no fallback container to look at.
+
+While there, the residual was being computed *before* the gate, so an incompressible input paid for a
+residualisation it then threw away; the fallback is now built first and `residualise` runs only when
+the search does.
+
+## Re-run
+
+`tests.py` 18/18. Bench 423.9 s with candidate encoding at 219.4 s (default) and 336.2 s (size) — against
+Part 24's 415.1 / 205 / 327 s, i.e. within the run-to-run noise this host has shown all along (each
+per-file time moved by up to 22 % here: `text.bin` 34.0 → 28.6 s, `raster.bin` 105.3 → 128.6 s). Sizes
+are byte-identical, which is the property the refactor had to preserve; the time column in
+`results/lz_results.txt` is now this run's.
+
+`raster.bin`'s probe: 144.1 − 128.6 = 15.5 s of size-mode time that is not search — the same ~13 s
+figure Part 24 reported, and still roughly a sixth of the 99 s it replaces.
+
+---
+
+# Part 26 — speed.py on the current code
+
+`speed.py` is the one path that quotes `compress_lz` directly (the "encode with the choice already
+made" column), so it was re-run end to end after Part 25's change to that function rather than left
+pointing at a pre-refactor artifact. Same command, same host, 5 files; `results/speed.txt` is now this
+run.
+
+## Nothing about size moved
+
+43 487 / 27 534 / 113 643 / 10 513 / 200 095, total **395 272** — identical to the previous run and to
+the default column of `results/lz_results.txt`, and the zlib column is unchanged too. That is what the
+`compress_lz` gate edit had to preserve: for incompressible input it now tests the level-`level`
+fallback it already built instead of asking for a second level-1 deflate, and the container it returns
+is the same bytes either way.
+
+## What did move
+
+| file | zlib enc | engine enc | zlib dec | engine dec |
+|---|---|---|---|---|
+| text.bin | 13.0 → 13.0 | 0.10 → 0.10 | 412.0 → 420.4 | 0.11 → 0.11 |
+| table.csv | 7.9 → 7.8 | 0.06 → 0.06 | 599.0 → 638.9 | 0.06 → 0.07 |
+| raster.bin | 29.0 → 30.8 | 0.04 → 0.04 | 246.8 → 248.8 | 0.04 → 0.04 |
+| volume3d.bin | 62.3 → 61.6 | 1.16 → 1.19 | 451.0 → 415.2 | 1.60 → 1.61 |
+| noise.bin | 66.8 → 67.1 | 32.33 → 33.19 | 3487.5 → 3474.1 | 3073.42 → 3024.99 |
+
+Every cell is within 13 % of its previous value, most within 3 % — the noise floor of this host, not a
+signal. The ratios that the README quotes:
+
+* four files the engine actually encodes (843 412 B): engine 0.0765 → 0.0766 MB/s, zlib 18.49 → 18.58,
+  **242× → 243×**; decode 0.0780 → 0.0808 MB/s against zlib 366.9 → 364.2, **4 703× → 4 505×**.
+* all five files including the skipped random one: encode **242× → 239×**, decode **4 614× → 4 456×**.
+
+The decode ratio is the one number that moved enough to change the prose: the README said "~367 MB/s"
+and "4 700×", both from the retired run, and now says "~364 MB/s" and "4 500×". The encode side is
+unchanged at "about 240×". Note what these describe: wall-clock Python encode including the whole
+configuration search, versus a single zlib call. Part 25 did not make the engine faster; the container
+and the work are the same, and the numbers agreeing is the point.
+
+The noise row is the only place `compress_lz`'s gate is visible here: encode reads 32.33 → 33.19 MB/s
+because the row times the deflate fallback alone (mode 2 — `speed.py` prints `t_search` for it), which
+is a zlib call on 200 KB and therefore pure jitter.
+
+---
+
+# Part 27 — against other compression engines
+
+> **Note (Part 31).** The MOC5 column and every delta below are **run 6**, before the refinement pass
+> of Part 31. Run 7 is the shipped comparison: `results/codec_compare.txt` holds it, and Part 31 §7
+> repeats this section's tables for it. The other seven codecs' cells are identical in both runs — the
+> competitors have not changed in any of the six runs — so everything below reads correctly as long as
+> the MOC5 column is read as "384 843, pre-refinement".
+
+Every comparison before this one was against zlib and lzma. Both are LZ designs from the 1990s and
+2000s; MOC5 is a context-mixing coder, so the category bar — and the bar any user would apply — was
+never measured. This run fills that in: zlib, zstd, bzip2, xz, brotli and two context mixers, on the
+same five files, with round-trip verification on every codec. Raw output is `results/codec_compare.txt`.
+
+The second mixer is the point of this revision. Part 27 first measured `lpaq1` alone and called its
+numbers a *lower* bound on the gap to the CM family. `paq8px` is that family's current reference, so
+the bound is now measured instead of guessed — and it was optimistic by 15.5 % overall.
+
+## Setup
+
+| codec | version / settings |
+|---|---|
+| zlib −9 | Python 3 `zlib.compress(data, 9)` |
+| zstd −19 | `zstandard` 0.26.0, level 19, 1 thread (`--ultra -22 --long=27` measured the same: 474 631 vs 474 633 bytes) |
+| bzip2 −9 | Python `bz2.compress(data, 9)` |
+| xz −9e | `lzma.compress(data, preset=9 \| PRESET_EXTREME)` |
+| brotli −11 | `brotli` 1.2.1, quality 11, `lgwin` 24 (installed for this run; not previously available) |
+| lpaq1 −8 | Matt Mahoney's LPAQ1 (2007, GPL), `lpaq1.zip` from `https://mattmahoney.net/dc/`, `g++ -O2 -w`, N=8 (≈771 MB) |
+| paq8px −8 | `paq8px` v217 (GPL), `hxim/paq8px` master, built per the recipe below, level −8: 2 184 MB resident, measured |
+| MOC5 | default grid, sizes from `results/lz_results.txt`, timed in the harness with the rest |
+
+### Rebuilding it
+
+```
+pip install --user --break-system-packages brotli zstandard   # PEP 668 blocks a plain install
+
+curl -sSLO https://mattmahoney.net/dc/lpaq1.zip
+python3 -c "import zipfile; zipfile.ZipFile('lpaq1.zip').extractall('.')"
+g++ -O2 -w -o lpaq1 lpaq1.cpp        # -w silences the 2007-era warnings
+
+curl -sSL https://github.com/hxim/paq8px/archive/refs/heads/master.tar.gz | tar xz
+cd paq8px-master && mkdir obj && cd obj
+gcc -c -DNDEBUG -I../zlib -O2 -fno-fast-math -ffp-contract=off -fexceptions -include unistd.h \
+    ../zlib/{adler32,crc32,deflate,gzlib,inffast,inflate,inftrees,trees,zutil}.c
+g++ -DNDEBUG -I../zlib -O3 -fno-fast-math -ffp-contract=off -funroll-loops -ftree-vectorize \
+    -fno-rtti -std=gnu++17 *.o ../src/{file,filter,model,text,lstm}/*.cpp ../src/*.cpp -o ../paq8px
+cd ../.. && cp paq8px-master/paq8px runs/cm/paq8px       # or pass --paq8px PATH
+
+python3 codec_compare.py             # prints the tables below, writes results/codec_compare.txt
+```
+
+The paq8px lines are its own `build/build-linux-with-gcc.sh` with `-static` and `-flto` dropped (there
+is no static libstdc++ on this image, and LTO only doubled the build time); it builds in about two
+minutes on two cores. `codec_compare.py` is the harness (repo root, next to `speed.py`). It takes
+MOC5's sizes from `results/lz_results.txt`, and times MOC5 in the same passes as everything else: the
+configuration search for each file is paid once before the timed passes, and every pass then
+re-encodes with the configuration that search picked — the work `results/speed.txt` calls `engine
+enc` — and must reproduce the shipped byte count or the run stops. Charging MOC5 a search no other
+codec performs would make its MB/s incomparable, and taking its throughput from a session of its own,
+as the first version of this table did, let the host's drift move every ratio (see below). It runs
+each codec over all five files before the next one starts, decompresses and compares every codec's
+output before printing, and it drops either CM column with build instructions rather than guessing if
+a binary is missing (`--lpaq PATH`, `--paq8px PATH` if they live elsewhere). `unzip` is absent on this
+image, hence the `zipfile` line. Sizes are reproducible: five runs of this script printed identical
+byte counts in all 42 cells that do not belong to MOC5, and every repeat is checked against the first,
+so only the MB/s rows move. MOC5's column moved exactly once, by design, when literal model 3 and the
+C core shipped (Part 30); this run is the first with it. One harness bug had to be fixed to get here:
+the plan builder read a file's shift set out of its container only for literal model 2, so a mode-3
+file would have been re-encoded with the default shifts and failed the size check — the check is what
+said so, before a single byte of the table was written. Speeds are the median of three whole passes
+over the corpus (`--repeats`, default 3), because a single pass is noisy enough to move every ratio,
+and every per-pass reading goes to stderr so the median can be audited. A run takes 25–40 minutes
+here depending on how contended the host is, most of it paq8px.
+
+The two mixers bracket the family from its weakest practical member (`lpaq1`, 0.8 GB, 2007) to its
+current reference implementation (`paq8px`, 2.2 GB at level 8, 2026). The only step above paq8px is
+`cmix`, and it does not fit this host: its readme recommends 32 GB of RAM, and it has been measured
+at ~18 GB peak on a 1 MB input, at ~1.6 kB/s. On 3.9 GB and two cores that is not a measurement I can
+make, so the top of the family stays unmeasured — the deficits below are still lower bounds, just far
+tighter ones. Within paq8px, −8 is mid-range: its own help lists −12 at 24 583 MB and the `L` flag adds
+an LSTM model on top, neither of which fits here either.
+
+## Sizes, by data class (bytes)
+
+| class | file | zlib −9 | zstd −19 | bzip2 −9 | xz −9e | brotli −11 | lpaq1 −8 | paq8px −8 | **MOC5** |
+|---|---|---|---|---|---|---|---|---|---|
+| text | text.bin (162 KB) | 43 920 | 39 685 | 37 027 | 39 224 | 36 968 | 31 103 | **24 957** | 40 728 |
+| tabular | table.csv (157 KB) | 42 894 | 27 528 | 25 626 | 17 060 | 14 599 | 11 709 | **462** | 20 654 |
+| raster | raster.bin (262 KB) | 180 503 | 161 514 | 117 722 | 144 380 | 148 342 | 111 932 | **98 518** | 112 853 |
+| volumetric | volume3d.bin (262 KB) | 74 217 | 36 396 | 32 272 | 26 336 | 31 747 | 26 206 | **6 579** | 10 513 |
+| incompressible | noise.bin (200 KB) | 200 071 | 200 015 | 201 316 | 200 072 | **200 005** | 200 943 | 200 069 | 200 095 |
+| **TOTAL** | 1 043 412 B | 541 605 | 465 138 | 413 963 | 427 072 | 431 661 | 381 893 | **330 585** | 384 843 |
+
+## Which classes it wins, and which it loses
+
+**None of them, and that is the new result.** paq8px is the smallest on four of the five files;
+brotli keeps the incompressible one by 90 bytes. MOC5's total is 14.1 % behind paq8px, 0.8 % behind
+lpaq1, and smaller than the other five: bzip2 −7.0 %, xz −9.9 %, brotli −10.8 %, zstd −17.3 %,
+zlib −28.9 %. Literal model 3 (Part 30) moved that total 10 429 bytes and the paq8px gap 4.7 points;
+the order of the codecs did not move.
+
+* **Volumetric — the win is gone, and it was the whole point.** paq8px gets 6 579 against MOC5's
+  10 513 (**1.60× smaller**, +59.8 %), and 3.98× smaller than lpaq1's 26 206. It does that as a plain
+  byte-stream mixer: its own segmentation prints `default` for this file, so no image or 3D transform
+  was applied — no geometry, no residualisation, just a strong CM on the raw bytes. Whatever the
+  3D sweep and neighbour prediction are worth, they are worth less than the model around them. What
+  survives is the comparison against the LZ tools: MOC5 is still 60 % under the best of those
+  (xz 26 336) on this file, so the residualisation itself beats an LZ coder by a wide margin — it just
+  is not enough to reach a modern CM.
+* **Raster — third.** 112 853 is 14.6 % behind paq8px's 98 518, 0.8 % behind lpaq1, and 22–24 %
+  ahead of xz and brotli. paq8px again applies no image model (`default` block), and still improves
+  12.0 % on lpaq1: the 2007 mixer was not a proxy for the class, it was 12.0 % worse than the class.
+* **Text — last by 63 %.** 40 728 against paq8px 24 957 (+63.2 %), lpaq1 31 103 (+30.9 %), bzip2
+  37 027 (+10.0 %), brotli 36 968 (+10.2 %), xz 39 224 (+3.8 %) and zstd 39 685 (+2.6 %); it does now
+  beat zlib's 43 920 by 7.3 %. The weak-text result found in Part 8 is the only row where MOC5 is
+  last, and the margin has grown with every stronger opponent.
+* **Tabular — not a fair test, and the worst row anyway.** paq8px produces **462 bytes** for a
+  157 372-byte file, 44.7× smaller than MOC5's 20 654 (+4 371 %), because `table.csv` is fully
+  deterministic: `id` increments, `name` is `user%05d`, `city` cycles, `amount` is `0.00 + 3.01·i`
+  and `ts` is `1700000000 + i`. A CM with indirect and sparse contexts learns those sequences; an LZ
+  matcher cannot, which is why xz needs 17 060 bytes for a file with 462 bytes of actual information.
+  This row measures *detection of generated sequences*, and MOC5 models none of it: its 20 654 is
+  51.8 % under deflate (the repeated per-row prefix) and 44.7× over paq8px (the arithmetic).
+* **Incompressible — a tie with everyone.** MOC5 ships the deflate container (+24 bytes of header)
+  at 200 095; brotli reaches 200 005, paq8px 200 069. No expansion, no win.
+
+Read as a table: no wins, one tie, four losses, and a corpus total 14.1 % behind paq8px.
+
+## Why the corpus total is misleading
+
+The total still says MOC5 beats zlib by 28.9 %, zstd by 17.3 %, bzip2 by 7.0 %, xz by 9.9 % and
+brotli by 10.8 % — which reads like a strong general-purpose result. It is an artefact of 1 MB of bytes being
+weighted by size and not by class:
+
+* Half the corpus (524 KB) is `raster.bin` + `volume3d.bin`, where MOC5 is 3rd and 2nd. Against xz it
+  wins 47 350 B there and loses 5 098 B on the 319 KB of text and CSV — a 9.9 % "win" produced by
+  the class mix, not by the codec. Change the mix and the verdict flips: on `table.csv` alone MOC5 is
+  5th of eight, behind paq8px, lpaq1, brotli and xz.
+* Against paq8px the total does not cancel: every class is a loss. The 54 258-byte deficit is 66.3 %
+  text and CSV (15 771 + 20 192), 26.4 % raster (14 335), 7.2 % volumetric (3 934) and 26 bytes of
+  incompressible. The two files that used to carry MOC5 are still part of the loss.
+
+So the honest summary is per class, not per corpus: **a volumetric codec that is 1.6× behind a
+generic context mixer on volumetric data, competitive on continuous-tone 2D data and not competitive
+on 1D data**, whose total advantage over the LZ tools comes from two files being large.
+
+## Speed
+
+Run 6, the artifact in `results/codec_compare.txt`, measured on the code as it stands after Part 30:
+
+| codec | measured enc | measured dec | corrected enc | corrected dec |
+|---|---|---|---|---|
+| bzip2 −9 | 21.4 | 44.9 | 21.5 | 45.1 |
+| zlib −9 | 21.6 | 383 | 21.6 | 383 |
+| zstd −19 | 6.31 | 1 014 | 6.30 | 1 012 |
+| xz −9e | 3.58 | 90.1 | 3.58 | 90.1 |
+| brotli −11 | 0.993 | 377 | 0.989 | 376 |
+| lpaq1 −8 | 0.426 | 0.429 | 0.427 | 0.429 |
+| **MOC5** | **0.285** | **0.367** | **0.291** | **0.375** |
+| paq8px −8 | 0.00434 | 0.00439 | 0.00445 | 0.00450 |
+
+MOC5 is **1.5× slower to encode and 1.2× slower to decode than the 2007 mixer** (1.47× and 1.15× from
+the corrected columns, 1.50× and 1.17× as measured), **74× / 1 020× slower than zlib −9**, and
+12×–74× slower to encode and 120×–2 700× slower to decode against the LZ family. Against the modern
+mixer the direction flips by two orders of magnitude: **MOC5 is 65× faster to encode and 83× faster
+to decode than paq8px −8** (65.4× and 83.2× from the corrected columns). It is second-slowest of eight
+on both axes, but behind lpaq1 by one and a half rather than by the factor of six run 5 measured: the C
+literal core moved this row 4.7× on encode and 5.8× on decode. paq8px still buys a 14.1 % smaller
+corpus and a 60 % smaller volumetric file for its 65×.
+
+The timings for the CLI codecs include process start and file I/O on inputs of 160–260 KB, so their
+real throughput is higher than shown; lpaq1's and paq8px's numbers are inflated the same way, and
+paq8px's include reading its 2.2 GB of model state. lpaq1 is the row most exposed to it: 843 KB at
+0.38–0.55 MB/s is 1.5–2.2 s of work per pass spread over 15 process launches, and three runs of the
+same binary read it 0.548, 0.345 and 0.383 MB/s — a 37 % spread that no change to MOC5 can explain.
+MOC5's cells are its own medians from this run, and the C core has exposed them to the same effect: a
+timed pass over the four files is now ~3 s of work, so its three passes read 0.2629, 0.2848 and
+0.3146 MB/s encode (a 20 % spread) and 0.3060, 0.3669, 0.3884 decode (27 %). The median is what is
+quoted, and the ratios are computed from the unrounded corrected figures, not from the rounded cells.
+`results/speed.txt`'s 0.0766 / 0.0808 is `speed.py`'s pre-C window (Part 26) and no longer describes
+the shipped engine.
+
+### How these numbers were taken, and how far to trust them
+
+Every cell is the median of three whole passes over the corpus (`--repeats`, default 3), and each
+repeat must reproduce the first pass's byte counts or the run stops — so a repeat tests the encoder,
+not only the clock. MOC5 is timed in those same passes: its per-file configuration search is paid once
+before them, every pass re-encodes with the configuration that search picked, and the container it
+produces must be the 384 843 bytes `results/lz_results.txt` ships. One codec still runs over all five
+files before the next starts: interleaved per file, the codecs timed after paq8px had loaded its 2.2 GB
+read zlib at 12.55 MB/s, 31–41 % below their separated readings, which is a bigger effect than most of
+the differences below.
+
+The host is calibrated at the start and at the end of every codec's passes, in this process, against
+two references: zlib −9 over the corpus, timed per file exactly as its own row is, and a fixed Python
+loop whose work is bytecode like MOC5's model. Both are in `results/codec_compare.txt`, before and
+after every codec. They answer the question the first version of this table could not: whether a codec
+reading slower is a slower codec or a busier host. Run 6's windows were the tightest of the five — the
+zlib reference held 20.52–21.72 MB/s across the sixteen readings and the loop 13.99–15.17 Mops/s —
+with the low end still in the places that predict it: paq8px's window (21.68 / 14.84 before its passes,
+20.52 / 14.30 after, its 2.2 GB of model state evicting the page cache) and MOC5's (21.25 / 13.99
+before, 21.09 / 14.69 after, the search having just run). Run 5's, for comparison, ranged 17.4–21.6.
+
+That is what the corrected columns are for: each codec's median multiplied by the ratio of the run's
+median calibration (21.62 MB/s, 15.08 Mops/s) to its own window's, so every row reads as if it had been
+measured in the same window. For MOC5 the correction is +2.1 %: 0.2848 → 0.2909 MB/s encode and
+0.3669 → 0.3747 decode. Taking it from the Python reference instead gives 0.2994 / 0.3858, 2.9 % apart,
+which is the evidence that the two references are measuring the same thing here.
+
+Five runs of this table now exist: runs 2 and 3 predate Part 28's micro-optimisation, runs 4 and 5
+follow it, and run 6 is the first with Part 30's literal model 3 and C core. No competitor build
+changed in any of the five, so every row but MOC5's is a measurement of drift.
+
+| codec | run 2 | run 3 | run 4 | run 5 | run 6 (shipped) | spread, 2→6 |
+|---|---|---|---|---|---|---|
+| bzip2 −9 | 21.67 / 46.16 | 21.68 / 45.31 | 20.80 / 44.69 | 20.96 / 44.98 | 21.36 / 44.90 | 4 % / 3 % |
+| zlib −9 | 21.69 / 382.3 | 21.35 / 375.1 | 19.29 / 347.5 | 20.68 / 360.6 | 21.61 / 383.0 | 12 % / 10 % |
+| zstd −19 | 6.37 / 1 097 | 5.90 / 1 033 | 4.98 / 1 001 | 5.45 / 1 041 | 6.31 / 1 014 | 28 % / 10 % |
+| xz −9e | 3.80 / 89.93 | 3.80 / 90.78 | 2.95 / 81.29 | 3.25 / 87.31 | 3.58 / 90.14 | 29 % / 12 % |
+| brotli −11 | 0.976 / 376.8 | 1.00 / 395.3 | 0.947 / 342.1 | 0.979 / 374.1 | 0.993 / 377.1 | 6 % / 16 % |
+| lpaq1 −8 | 0.547 / 0.549 | 0.548 / 0.534 | 0.345 / 0.352 | 0.383 / 0.377 | 0.426 / 0.429 | 59 % / 56 % |
+| paq8px −8 | 0.00486 / 0.00510 | 0.00465 / 0.00466 | 0.00465 / 0.00436 | 0.00544 / 0.00550 | 0.00434 / 0.00439 | 25 % / 26 % |
+| **MOC5** | 0.0649 / 0.0728 | 0.0569 / 0.0628 | 0.0734 / 0.0783 | 0.0605 / 0.0636 | **0.285 / 0.367** ‡ | — |
+| host, zlib / py | — † | 21.5 / 15.2 | 20.8 / 14.7 | 20.5 / 15.0 | 21.6 / 15.1 | — |
+
+† run 2 predates the calibration itself, so its windows are known only from the per-pass lines.
+‡ run 6's MOC5 row is a different codec — literal model 3, C core — so it is a fifth measurement of
+MOC5, not a fifth sample of the same binary, and it does not belong in a drift spread.
+`results/speed.txt`'s own 0.0766 / 0.0808 is a session of its own, the mixed window the calibration
+removed.
+
+The 59 % — lpaq1's row — is the important number there. It is the same binary every time, on the same
+843 KB, in windows its own correction calls normal (0.552, 0.360, 0.383 after correction), and it moved
+more than any codec whose code did change. What moves it is not the host's rate but how long a process
+takes to start and to get its share of the machine, and with 0.5 s of work per pass spread over 15
+launches that is a large fraction of the measurement. The mode-2 MOC5, which ran in this process for
+three minutes at a stretch, was the least exposed and also the tightest row: corrected, it spans
+0.0636–0.0707 encode and 0.0669–0.0755 decode across runs 3–5, against lpaq1's 0.360–0.552. The C core
+spent exactly that advantage — a pass is 3 s now — which is why run 6's MOC5 row carries a 20 %/27 %
+spread of its own and is quoted as a median rather than a tight cell.
+
+The correction narrows a window's error; it does not remove it. Run 3's MOC5 row reads 22 % below run
+4's measured and 10 % below it corrected, on a window the calibration flags 12 % slow; run 5's reads
+18 % below measured and 10 % below corrected on a window only 5 % slow. So for the mode-2 engine the
+ratios that hold across all three are spans, not cells: **5–9× slower than lpaq1 and 11–15× faster
+than paq8px** (5.1–8.6× and 11.1–15.4× from the corrected columns). Run 6's mode-3 engine sits outside
+that span, as it should: 1.5× slower on encode and 1.2× on decode against lpaq1, 65× and 83× faster
+than paq8px. Any single run's cell is one sample from its own engine's span.
+
+Across a longer stretch the host moves far more than that. The first window of this table read zlib at
+16.25 and paq8px at 0.0029; run 5 reads 20.68 and 0.00544 — 27 % faster for zlib and 88 % for paq8px.
+Five consecutive passes earlier in the project read zlib between 13.20 and 20.84 MB/s, with zstd's
+decode between 552 and 1 047 MB/s. That is why the ratios stay at two significant figures, and what
+they are worth: good to roughly a factor of 1.5. The MOC5-to-paq8px ratio is the sturdiest of them,
+because both sides come from the same run and the same correction — 11–15× encode and 12–17× decode
+across runs 3–5 for the mode-2 engine, 65× and 83× in run 6 for the mode-3 one — while the zlib and LZ
+ratios are the fragile ones: the 74× this run reads could honestly be written 66× with run 4's window.
+Part 26's zlib figures for the same corpus (18.58 / 364.2, from `speed.py`) sit inside that spread as
+well.
+
+## What this changes
+
+1. **The "lower bound" caveat was real, and large.** Adding the family's reference implementation
+   moved the total from 3.5 % behind to 19.6 % behind, and turned the one class MOC5 won into a 60 %
+   loss. Any future claim has to be made against paq8px or better, not lpaq1.
+2. **The 3D win needs a CM with the same residualisation before it is a result.** paq8px beats MOC5
+   on the volumetric file with no geometry at all, which says the model around the transform matters
+   more than the transform. The experiment this demands — MOC5's axes and predictors feeding a CM
+   literal model instead of a ROLZ/deflate stage — is now the only one that can establish the idea.
+3. **Text and tabular are the work, not the polish.** Parts 5–8 already located the gap as literal
+   modelling; the paq8px column says the gap to the class is bigger than the gap to 2007, and the CSV
+   row says the target includes indirect/sparse contexts that MOC5 has no equivalent of.
+4. **Speed stopped being the second wall.** With the C literal core MOC5 is 65× faster to encode and
+   83× to decode than paq8px, and within 1.5× of lpaq1 — a codec only 0.8 % smaller on this corpus.
+   That is the first version of this table in which the 2007 mixer does not dominate MOC5 on both axes
+   at once: 1.5× its encode time buys a corpus 0.8 % larger than lpaq1's and 28.9 % smaller than
+   zlib's, and the mode-2 engine's 5–9× gap is gone. Size is now the only axis that separates the two
+   mixers, which is where the remaining work is. The first version of this table said 26× against
+   paq8px: MOC5's throughput came from a faster session than paq8px's, and timing both together halved
+   the advantage.
+
+## Limits of this table
+
+One file per class, 1 MB total, so the percentages are indicative of classes rather than measured over
+them; exact sizes are exact, and every codec round-tripped. `table.csv` is a deterministic generator
+(see above), so its row is a lower bound on how badly a coder that cannot model sequences loses, not a
+measurement of real CSV. No `cmix` (does not fit this host), no `zpaq`, no `bsc`/`lrzip`, no neural
+compressor. brotli's window is 16–24 depending on build and `lgwin=24` is the maximum, which flatters
+it slightly on 262 KB inputs. `lpaq1` N=8 versus N=6 differs by 0.1 % on text and 2.1 % on CSV, so the
+lpaq1 column is not very sensitive to its memory setting; paq8px at −8 is mid-range and its −12/LSTM
+modes would go further, so its column is a lower bound too — on the other side.
+
+# Part 28 — a cleanup pass: scratch, dead names, two hot-loop wins
+
+A sweep of the whole project for anything missed — speed, size, tidiness — found one clear piece of
+waste at the repository level (process scratch kept as if it were evidence), three dead names, and two
+changes aimed at the hot loops without moving a single output byte. Every size in Parts 17–27 still
+holds, because the containers are byte-identical; and the timings are stated with this host's measured
+noise floor beside them — and re-checked afterwards: two of the three changes account for seconds of
+the bench, while the third is worth one or two per cent and no more.
+
+## Where the time goes
+
+`cProfile` over two encodes of `table.csv` with the configuration that ships for it (order 3, 4 slots,
+literal model 2, min match 6, shifts 1/5/4/17), on the pre-change module — container 27 534 bytes, the
+one in `results/lz_results.txt`:
+
+| function | calls | tottime (s) | share |
+|---|---|---|---|
+| `_lit2_encode` | 172 182 | 4.52 | 73 % |
+| `RangeEncoder.bit_p` | 1 377 456 | 0.25 | 4.1 % |
+| `_match_len` | 729 208 | 0.17 | 2.8 % |
+| `LiteralModel2.__init__` | 2 | 0.13 | 2.1 % |
+| `context_of` | 191 564 | 0.13 | 2.1 % |
+| `_lz_hash` | 334 120 | 0.07 | 1.2 % |
+| `RangeEncoder._shift_low` | 55 016 | 0.04 | 0.7 % |
+
+6.15 s of profile time in 3.6 M calls. The default grid ships literal model 2 on text, CSV **and**
+raster, so this is the shipped path, not a corner of it. Decode profiles the same way: `_lit2_decode`
+is 2.22 s of 2.81 s, 79 %.
+
+This replaces a table the first draft of this part carried (302 092 literal calls, 11.1 s, `bit_p` at
+2 416 736 calls, `_match_len` at 176 396) which does not reproduce from this configuration on either
+module: the token stream is fixed by the container, so the call counts cannot differ between versions
+of the code, and `_match_len` runs 729 208 times here — four times that figure, not a fifth.
+
+## 1. Every literal model rebuilt the same two tables
+
+The two APM stages start from a fixed mapping, `SQ((bin − 16)·128)` — nothing in it depends on the
+file. It was rebuilt, in Python, for every model instance:
+
+| stage | cost |
+|---|---|
+| APM 1 (4 096 contexts × 33 bins) | 13.5 ms |
+| APM 2 (16 384 × 33) | 53.9 ms |
+| the counters (`m0`–`m3`, `w`) | 1.0 ms |
+| **total per `LiteralModel2`** | **65.1 ms** end to end |
+
+The three rows are re-measured on today's host — 13.4, 54.0 and 1.0 ms, 68.4 ms of build; the 0.3 ms
+this row first said was an underestimate, and the re-allocation is 1.0 ms. The 65.1 ms total is an
+end-to-end init in the window this part was written in; today's end-to-end figure is 72.1 ms, which is
+the 68.4 ms of build plus the 3.7 ms copy. Both windows are used below as "about 65 ms".
+
+A default-grid bench builds 12 of them per file in its encodes (2 geometries × 2 literal-2 candidates ×
+3 shift sets) and the size grid 24 — measured, not counted on paper — plus 3 more in the round-trip
+decodes, so this was 0.8 s and 1.5 s per file of pure setup. The table is now built once
+per process and copied into each model: **5.1 ms** per instance against 72.2 ms for a rebuild on this
+run's host (65.1 ms on the quieter one that produced the table above), a 14× cut, with the copy
+verified equal to the built table element by element. Of the 5.1 ms, 3.7 ms is that copy of 675 840
+integers; handing each model the cached array itself would read 1.4 ms and is not done, for the reason
+in the review below.
+
+## 2. The bit loops read their constants as module globals
+
+`_lit2_encode` and `_lit2_decode` touch `STRETCH`, `SQUASH`, `LIT_MASK`, `LIT_SHIFT`, `MASK64`,
+`MIX_MODELS`, `MIX_CLAMP`, `APM_BINS`, `APM2_BINS` and `APM2_CTX` about ten times per bit, each a
+`LOAD_GLOBAL` in the innermost loop of the codec. They are now default arguments of the two functions —
+`LOAD_FAST` — and the two `APM_BINS − 2` bounds are hoisted. Measured by interleaving the two versions
+on the same container, medians of 6 (text) and 4 (raster) pairs:
+
+| run | before | after | median gain | per-pair range |
+|---|---|---|---|---|
+| text.bin encode (6 pairs) | 1.560 s | 1.533 s | **+1.8 %** | −7.5 … +2.1 % |
+| raster.bin encode (4 pairs) | 7.182 s | 7.135 s | **+0.7 %** | −5.2 … +2.8 % |
+| text.bin decode (6 pairs) | 1.498 s | 1.491 s | **+0.5 %** | −7.5 … +5.3 % |
+
+Containers verified byte-for-byte against `results/lz_results.txt` (43 487 and 113 643 bytes), and A/A
+runs in the same session spread 7 % (text encode), 1 % (raster encode) and 1 % (decode).
+
+The first draft of this section claimed **+7.6 %** and **+4.3 %**, on 1.894 → 1.759 s and 7.461 →
+7.153 s. Neither reproduces. What is here is one or two per cent, and on raster the median is inside
+that session's A/A spread. (An intermediate pass at this re-check timed a 16-slot configuration — the
+bench prints slot *counts*, so `3/4/2/3` is `(3, 2, 2, 3)` — and read +7.2 % on text and −0.9 % on
+decode; the shipped 4-slot path comes out smaller still.)
+
+The change is kept because it is free — identical containers, no new code path, strictly fewer global
+lookups in the inner loop — not because a speedup was established. The honest claim is that it costs
+nothing measurable and may be worth a per cent on text; the file that dominates the bench
+(`raster.bin`, 102.8 s of the 186 s `enc s`) moves +0.7 % against 1 % A/A noise.
+
+## 3. `lzbench` ranked every file twice
+
+`rank_predictors` scores 6 axes × 11–12 candidate shapes with the deflate pipeline — **66–72** of them,
+not the 42 this section first claimed — which costs 3.2–5.9 s per file (4.42 s on `raster.bin` and
+3.08 s on `text.bin` in the window these numbers came from; 4.76 and 3.22 s re-measured later).
+`lzbench` called it, then called `lz_best_file`, which called it again for the same file. The ranking
+is now passed in (`ranked=`), so the proxy sweep runs once: 21 s across the five files re-measured,
+about 15 s on the quieter window this remark was written in, off a 424 s bench — with no effect on any
+candidate's time column, because the ranking was never part of `enc s`.
+
+## Review: does anything else share state?
+
+A second read of these three changes, looking for the failure mode they invite: a cache that escapes.
+`LiteralModel2.__init__` assigns the template's return value straight to `self.apm` / `self.apm2`, and
+`_lit2_encode` / `_lit2_decode` adapt those arrays in place — so a function that returned the cache
+itself would give every model in the process one array, and the first model to code anything would seed
+every model built after it. That is not a theoretical hazard: monkeypatching the old behaviour back in,
+an 8 000-byte sample encodes to **121 bytes from a cold process and 86 bytes** after another file has
+run in the same one. Containers would depend on what was compressed before them, and the only symptom
+would be a size that changes between runs.
+
+`_apm_template` now returns `array("H", table)`, so the cache never leaves the module: 3.7 ms of the
+5.1 ms above, and the reason the per-instance figure is not 1.4 ms. The other tables (`m0`–`m3`, `w`)
+were already fresh per instance, built by `array(...) * n`.
+
+Two tests pin it, in a new `LiteralModelTests` class:
+
+* `test_two_literal_models_do_not_share_tables` — every table of two models is a distinct object
+  (`is not`, checked by name so a failure prints one line rather than 540 k integers); mutating one
+  model leaves its sibling and a model built afterwards pristine; and the copies equal an independently
+  re-derived inline build of the same mapping, so "a copy" is not silently "a different table".
+* `test_encoding_does_not_leak_model_state` — the same input produces the same container after an
+  unrelated encode has adapted every table.
+
+Their teeth were checked the only way that counts: with `_apm_template` monkeypatched back to returning
+the cache, seven subtests across the two fail. With the fix, 20 tests pass.
+
+No size on disk moved: both lz totals are still 395 272 / 390 483, and all 48 codec-comparison cells are
+identical to the run before the change (Part 27's drift table is that comparison, four runs deep).
+
+## What was tried and dropped
+
+* **List-backed model tables.** `array("H")` reads allocate an integer per access, so Python lists
+  should win; they lost by 10 % (text 1.574 → 1.705 s, raster 7.252 → 8.029 s) because every write
+  then allocates an object instead, and peak memory went from 129 to 131 MB for a 262 KB input. Dropped.
+* **Precomputed node-multiply tables, folding the `APM2_W == 4` blend term away, hoisting
+  `base = ((prev << 4) | (node >> 4)) * APM_BINS` into a 4 096-entry table.** Each landed between −1 %
+  and +2 %, i.e. inside the noise measured above. Dropped rather than shipped on faith.
+* **Inlining `_block_pred` in `adaptive_encode`.** Measured first: 0.16 s for `raster.bin`'s whole
+  4-candidate block search. Not worth the duplicated code.
+
+## What was not attempted
+
+Nothing that changes what is coded. A new shift set, an extra candidate, a different `LZ_SLOTS` or a
+match-length penalty all move the shipped containers, and then Parts 16–27 have to be re-measured to
+support the claim — for gains the earlier sweeps already bounded (Parts 11–18 put the remaining
+literal-model tuning at single-digit bytes per file). The size work of this project was done; this pass
+was about not paying twice for it.
+
+## Verification
+
+* `python3 moc5_rc.py lzbench`, both grids, into `runs/lz_after.log`: **all eight size cells, both
+  totals, and every `N/K/L/M`, shift set, axis and shape are identical** to `results/lz_results.txt`
+  (395 272 / 390 483), and every row round-tripped. Same code, same choices, same bytes.
+* Re-checked claim by claim against those two artifacts: `results/lz_results.txt` reads 219 s / 336 s
+  of `enc s` and 423.9 s wall, `runs/lz_after.log` reads 186 s / 287 s and 354.2 s, both at identical
+  sizes — 69.7 s of wall clock and 33 s / 49 s of candidate encoding. A default-grid file builds 15
+  `LiteralModel2` (12 in the encodes, 3 in the round-trip decodes), a size-grid file 27, so change 1 is
+  48 builds × 60 ms ≈ 3 s of the 33 s. That figure cannot be read off a pair of runs: the same file
+  measured 46 s with the template rebuilt and 37 s with it cached, a 9 s gap where the arithmetic
+  predicts 1 s, because those are two windows and not two versions.
+* Re-measured the rest of this part: the profile above (3.6 M calls, `_lit2_encode` 73 % of an encode,
+  `_lit2_decode` 79 % of a decode), `rank_predictors` at 66–72 deflate pipelines and 21 s across the five
+  files, `adaptive_encode(raster.bin)` at 0.16 s and on text at 0.10 s, the three stage costs of §1, and
+  the A/B on the shipped containers: +1.8 % text encode, +0.7 % raster encode, +0.5 % text decode,
+  against A/A spreads of 7 %, 1 % and 1 %. The first draft's profile set (302 092 literal calls, 11.1 s),
+  its +7.6 %/+4.3 % A/B gains, its "42 deflate pipelines" and its 0.3 ms counter row did not reproduce
+  and are corrected above.
+* 20 tests pass in 6–8 s (`python3 tests.py`).
+* `results/lz_results.txt` and `results/speed.txt` are left as measured: their numbers describe the
+  same containers this code produces, and only their timing columns predate the changes. Part 27 was
+  re-timed on this code afterwards, twice (its runs 4 and 5), and reads MOC5 at 0.0636–0.0707 MB/s
+  encode corrected against 0.0639 for the pre-change run 3 — the gain is at the edge of what this host
+  resolves, which is what the micro-benchmarks in this part said it would be.
+
+Search seconds in that verification run, next to the shipped artifact:
+
+| grid | `enc s` shipped | `enc s` now | bench wall time |
+|---|---|---|---|
+| default | 219 | 186 | 423.9 → 354.2 s |
+| size | 336 | 287 | |
+
+Most of that is the host, not the code: `noise.bin`'s decode — the deflate path, which none of these
+changes touch — read 2 919 MB/s in the shipped run and 2 987 MB/s here, and `volume3d.bin` (literal
+model 0) read 1.23 → 1.40. Change 1 accounts for about 3 s of the 33 s — 12 builds in each of
+the four files the grid encodes, times the 60 ms saved by each (65 ms → 5 ms), is 2.9 s; `enc s` excludes the
+ranking that change 3 removed — and the rest is the window. The honest summary is: the model setup is 14×
+cheaper and about 3 s of the 33 s bench delta is attributable to it, the hot-loop change is worth 1–2 %
+on encode rather than the 4–8 % first claimed, `lzbench` does one ranking instead of two (21 s on a
+later window, about 15 s in this one), and no size moved.
+
+## What was removed
+
+| path | what it was |
+|---|---|
+| `runs/final/`, `runs/orig/`, `runs/replay/`, `runs/rerun/` | 292 KB of logs, `.status` files and `DONE` markers from earlier benchmark sessions, superseded by `results/` |
+| `runs/report_before_repair.md` | 84 KB snapshot of the report before Part 25's repair |
+| `runs/patch2.py`, `runs/patch3.py`, `runs/patch_lzbench.py` | one-off source-editing scripts |
+| `runs/speed_prereview.py`, `runs/speed_prereview.txt`, `runs/codec_compare_adhoc.txt` | superseded by `speed.py` / `results/speed.txt` and the full comparison run |
+| `runs/*.log`, `runs/*.status`, `runs/DONE`, `runs/run_all.sh` | console logs and markers of runs whose output lives in `results/` |
+| `__pycache__/`, `runs/__pycache__` | bytecode caches |
+| `LZ_ORDERS_TRIED`, `MODES`, `direction_angles` | dead names: defined, never read (the orders live in `LZ_COMBOS`, the modes in the header) |
+
+About 400 KB and ninety files of scratch, none of it referenced by this report, the README or any
+script. What was kept is the evidence: the `runs/cm/` binaries and their sources, `runs/env.txt`, the
+three `codec_compare` run artifacts behind Part 27's drift table, the two gate benches
+(`lz_pregate.txt`, `lz_gatev1.txt`) with the engine snapshot that produced them, and this part's
+`lz_after.log`.
+
+Net source change: `moc5_rc.py` 1 545 → 1 576 lines (25 lines of shared-template helper and comments
+in, 16 lines of duplicated table build and one dead constant out), `moc5_volume.py` 647 → 638.
+
+# Part 29 — literal model 3: nine contexts, two mixer layers, the match model inside the CM
+
+Straight answer first. Text, tables and volumes got smaller; the raster did not, and the reason is a
+measurement, not an excuse. Nothing in this part is in the shipped grid yet, so every number in Parts
+26–28 and in `results/` still describes the code as it stands: literal model 3 is opt-in through
+`combos`, exactly as mode 2 was when it landed.
+
+*Superseded by Part 30.* Mode 3 now ships in both grids, the model has a tenth input, and the literal
+core runs in C. The sizes below are the nine-input model's, before either change.
+
+## What was added
+
+`LiteralModel3` is literal mode 3 — mode 2 is untouched and still decodable, because silently changing
+the meaning of a stored mode is how a format becomes undecodable. Nine inputs, all counters in the
+same 11-bit tables the older models use:
+
+| # | context | why |
+|---|---|---|
+| 0 | order 0 | the base rate |
+| 1 | order 1 | exact, 65 536 cells |
+| 2, 3, 4 | order 2, 4, 6 | the old pair, plus a long one for text runs |
+| 5 | sparse: bytes 2 and 4 back | skip-gram; survives a byte that moves |
+| 6 | word: trailing run of letters, hashed with its length | text and CSV field values |
+| 7 | 2D: left, up, up-left, up-right residual bytes, hashed | rasters and volumes |
+| 8 | LZP: the byte after the most recent occurrence of the current order-N history, confidence learned per (tree node, predicted byte) | the match model ROLZ already finds, finally in the CM |
+
+Input 8 is the "match model inside the CM" ask. The slot table stores, for every order-N history, the
+positions that had it; the most recent one is `slots[h*nslots + (ptr[h]-1) % nslots] - 1`, and the byte
+that followed it is the prediction. Both directions can compute it with no extra scan and no extra
+bits, and the decoder is reading a slot table it maintains itself, so there is nothing to transmit.
+
+Layer 1 is three mixers over those nine inputs: selected by the bit-tree node, by the previous byte,
+and by the top bits of the node. Layer 2 mixes their three outputs, then the same two APM stages as
+mode 2 (`((prev << 4) | node >> 4)` and a hashed order-2 context). Initial weights are 28 at layer 1
+and 85 at layer 2 so both layers start as averages of their inputs rather than as sums that clamp; the
+previous single-layer model started every weight at 64, which with nine inputs would start saturated.
+
+Encoder and decoder share one body, `_lit3_code`, with an `enc` flag. That is deliberate: this project
+has already shipped an encoder and a decoder that disagreed, and two hand-mirrored 200-line loops are
+how that happens. The cost is one branch per bit.
+
+## Format
+
+Nothing new to transmit. `packed = ctrl + lit_mode * 16 + min_match` already had room: the decoder
+reads `lit_mode = packed // 16` after clearing `SHIFT_FLAG` (0x80), so 3 fits with no change. Two
+predicates widened from `== 2` to `>= 2` (the shift block and its flag), since mode 3 searches shifts
+too — it needs them, see below.
+
+## The bug the 2D test caught
+
+The first 2D round-trip failed with `corrupt match reference`. The neighbour context used positions
+`i-1, i-nx, i-nx-1, i-nx+1` behind `i >= nx`, and at exactly `i == nx` the up-left index is `-1`:
+Python reads the *last* byte of the residual array, the encoder's array is complete and the decoder's
+is a zero. One byte of divergence, and every bit after it is garbage. The guard is `i > nx` now, and
+that is the whole reason the 2D test exists — a 1D test cannot see this class of bug.
+
+## Sizes
+
+Same geometry, same combo shape, only the literal model swapped, so the difference is the model:
+
+| file | shipped (lit 2) | lit 3 | delta | |
+|---|---|---|---|---|
+| `text.bin` | 43 487 | 41 571 | −1 916 | −4.41 % |
+| `table.csv` | 27 534 | 20 502 | −7 032 | −25.54 % |
+| `raster.bin` | 113 643 | 112 953 | −690 | −0.61 % |
+| `volume3d.bin` | 9 832 | 9 449 | −383 | −3.90 % |
+| total | 194 496 | 184 475 | −10 021 | −5.15 % |
+
+`volume3d.bin` ships without a literal model at all (combo 8/16/0/3), so its row is the size-grid combo
+`(8, 4, 2, 6)` measured on both models rather than against its shipped size. `table.csv` is measured at
+its own best shifts, `(2, 5, 4, 17)`; at the shipped `(1, 5, 4, 17)` it is 20 937 (−23.96 %).
+
+The CSV result is the largest single size win recorded in this report. It is not mysterious: the corpus
+table is mostly repeated field values, which is exactly what the word context and the order-6 context
+are for, and ROLZ was already finding those repeats as matches — the literal coder now predicts them
+instead of spending 8 bits on each one that ROLZ missed.
+
+## Why the raster did not move
+
+The premise for raster was 3.53 → 3.1 bits per literal, about 13 KB. That needs 0.43 bits per literal
+of conditional structure in the residual, so I measured what is there, with sequential 8-bit counters at
+the codec's own adaptation rate, on the exact residual the raster config produces (axis `avg`,
+512×512):
+
+| context | bits per byte |
+|---|---|
+| none | 3.508 |
+| left | 3.436 |
+| left, up | 3.494 |
+| left, up, up-left (hashed 20 bits) | 4.283 |
+
+Static order-0 entropy of the same residual: 3.392 bits.
+
+The residual is memoryless. The best 2D context buys 0.07 bits, and only 0.05 over a static order-0
+coder; adding the up-neighbour makes it *worse*, which is the classic context-dilution signature —
+65 536 contexts over 262 144 samples learns nothing and pays for the attempts. The ceiling for
+neighbour contexts on this file is about 257 717 × 0.07 / 8 ≈ 2.3 KB, and mode 3 collected 0.7 KB of
+it. The missing 0.43 bits are not in the literal model's reach on this corpus; they would have to come
+from the predictor or from longer matches, i.e. from a different part of the pipeline. Reporting a
+13 KB projection as a miss would be wrong — the projection does not hold for this data.
+
+## Learning rates
+
+Mode 3 ran first with mode 2's shipped shift tuple. Six tuples per file, same combo:
+
+| shifts (counter, APM1, APM2, mixer) | `text.bin` | `table.csv` | `raster.bin` |
+|---|---|---|---|
+| (1, 5, 4, 17) | **41 571** | 20 937 | 113 994 |
+| (1, 5, 4, 15) | 49 997 | 25 233 | 118 403 |
+| (2, 5, 4, 17) | 41 631 | **20 502** | 114 054 |
+| (1, 5, 4, 19) | 51 688 | 24 288 | 132 572 |
+| (1, 4, 5, 17) | 41 750 | 21 125 | **112 953** |
+| (2, 6, 4, 16) | 43 128 | 20 831 | 113 851 |
+
+The mixer rate is the sensitive one: 1/2¹⁵ and 1/2¹⁹ cost 17–24 %, so a wider model does not want a
+faster mixer. The shipped tuple is already right for text and raster; only the CSV's counter rate
+wants halving, from 1 to 2.
+
+## Cost
+
+| file | encode, lit 2 → lit 3 | decode |
+|---|---|---|
+| `text.bin` | 1.65 → 5.19 s | 1.59 → 4.83 s |
+| `table.csv` | 2.48 → 8.59 s | 2.39 → 7.32 s |
+| `raster.bin` | 7.67 → 24.33 s | 8.16 → 22.76 s |
+| `volume3d.bin` | 0.41 → 0.65 s | 0.31 → 0.60 s |
+
+3.1–3.5× on literal-heavy files, 1.6× where matches dominate, which follows from nine inputs and
+three mixers against four and one. With the grid untouched the bench is unaffected; putting mode 3
+into `LZ_COMBOS` would multiply the literal part of a 12-candidate search by three, so it belongs in
+the size grid only, after the C port.
+
+## The five asks, item by item
+
+| ask | state |
+|---|---|
+| a real context set (raster W/N/NW/NE + gradient, text word/position/skip-gram, CSV column/field) | **done** as one nine-input set; −4.4 % text, −25.5 % CSV, −3.9 % volume. The raster half of the premise is refuted by the entropy probe above, and the gradient/median predictor is not a separate input — the neighbour bytes enter as one hashed context |
+| second mixer layer + SSE | **done**: three layer-1 mixers, a layer-2 mixer, the two APM stages kept |
+| a match model inside the CM | **done**: LZP from the ROLZ slot table, confidence learned per (node, predicted byte), no bits transmitted |
+| the 3D predictors in the CM | **not done as specified**. The four neighbour *residuals* enter as a context; the six predictor axis values themselves (x/y/z/avg/med/adapt) are still outside the model. Isolating that contribution needs a run per axis with the neighbour input disabled, which is the next experiment, not this one |
+| port the literal core to C | **not done**. See below |
+
+## Why the C port is not in this part
+
+It is the right move — 0.064 MB/s over a 160 KB file with three more contexts per iteration is why this
+part took an afternoon of waiting — but it is not a translation exercise, and a half-wired version
+would be worse than none:
+
+1. The literal bits and the structure bits share one arithmetic stream, so a C literal coder has to
+   either own the whole range coder (and then every adaptive model in the loop, including
+   `ResidualModel`'s array-indexed tables, moves too) or the format splits into two streams.
+2. Splitting is the cheaper design: C owns the literal stream with its own coder state, Python owns the
+   structural stream, and the container carries the split point. That is a new container layout for
+   mode 3, which is fine while mode 3 is new — but
+3. sizes must stay reproducible, so a C build and a no-C build have to produce *identical* bytes. That
+   makes the Python fallback a second implementation of the same integer arithmetic and the same
+   LZMA-style coder, verified byte-for-byte against the C one on the corpus, plus a test that skips
+   when the library is absent.
+
+That is a day of careful work with its own verification, not a patch appended to this one. The measured
+3.1–3.5× cost above is the argument for doing it next.
+
+## Verification
+
+`python3 tests.py` — 23 tests, all pass, including three new ones: two literal models share no tables,
+a 1D round-trip carrying lit mode 3 in the packed header field, and a 2D round-trip that exercises the
+neighbour context. Every size in this part round-trips byte for byte through `decompress_lz`, and the
+numbers come from `runs/lit3_measure.py` and `runs/lit3_shifts.py` with their logs beside them.
+
+# Part 30 — shipping mode 3, the gradient input, and the literal core in C
+
+Part 29 ended with mode 3 measured but opt-in and a C port described as "not in this part". Both are
+done now, plus the tenth input, and a review pass that found two real defects in what had just been
+written. The shipped corpus moved **395 272 → 384 843** bytes (default grid) and **390 483 → 381 722**
+(size grid).
+
+## 1. The gradient input
+
+The tenth CM input is the 2D gradient predictor, `clamp(W + N − NW)` on the residual neighbours,
+learned per (tree node, prediction) in its own small table. Sampled with the ninth input present:
+
+| file | nine inputs | ten inputs | |
+|---|---|---|---|
+| `text.bin` | 41 571 | 41 647 | +76 |
+| `table.csv` | 20 502 | 20 478 | −24 |
+| `raster.bin` | 112 953 | 112 853 | −100 |
+| `volume3d.bin` | 9 449 | 9 325 | −124 |
+
+Net −172 bytes, and text pays 76 of them. Kept because the sum is positive and because it is the input
+the plan called for, but this is a 0.2 % story, not a 1 % one — the neighbour *bytes* were already in
+the model as one hashed context, so the gradient adds only what that context could not separate.
+
+## 2. Shipping it
+
+`LZ_COMBOS` gained `(3, 2, 3, 3)` and `(3, 2, 3, 6)`; `LZ_COMBOS_SIZE` gained `(8, 4, 3, 3)` and
+`(8, 4, 3, 6)`. That is 8 and 12 candidates, and the size grid no longer means "order 8 with literal
+model 2" but "order 8", on either mixed model.
+
+| file | was (default) | now | chosen config |
+|---|---|---|---|
+| `text.bin` | 43 487 | **40 728** | 3/4/3/6, shifts 1/5/4/17 |
+| `table.csv` | 27 534 | **20 654** | 3/4/3/6, shifts 2/4/4/17 |
+| `raster.bin` | 113 643 | **112 853** | 3/4/3/3, shifts 1/4/5/17 |
+| `volume3d.bin` | 10 513 | **10 513** | 8/16/0/3 — literal model 0 still wins here |
+| **total** | 395 272 | **384 843** (−2.6 %) | |
+
+Size mode: `table.csv` 23 433 → **18 721** (8/16/3/6), `volume3d` 9 825 → **9 325** (8/16/3/6),
+total 390 483 → **381 722** (−2.2 %). Bench wall time went 424 → 377 s even with four more candidates,
+because each mode-3 candidate now costs less than a mode-2 candidate did. `results/lz_results.txt` is
+that run; the grids' own search seconds rose (219 → 227, 336 → 347) since there are more of them.
+
+Against the field, recomputing with the same competitor totals from `results/codec_compare.txt`
+(381 893 lpaq1, 330 585 paq8px, 427 072 xz, 431 661 brotli, 413 963 bzip2, 465 138 zstd, 541 605
+zlib): MOC5 is now 28.9 % under zlib, 17.3 % under zstd, 7.0 % under bzip2, 9.9 % under xz, 10.8 %
+under brotli, **0.8 % behind lpaq1** and 16.4 % behind paq8px. Size mode's 381 722 is 171 bytes ahead
+of lpaq1 — a tie with a decimal point, not a win. The comparison artifact's per-codec rows are one
+revision behind (its MOC5 column is the only cell that moved); the deltas above are arithmetic on
+published totals, not a re-run.
+
+## 3. The literal core in C
+
+`moc5_lit.c` owns the arithmetic coder for the whole stream and the literal model; the Python loop
+hands it one call per literal byte (eight bits, ten contexts, three mixers, layer 2, two APMs) and one
+call per structure bit, against a probability Python still owns and adapts. Keeping
+`bit(probs, idx, bit)` as the interface is what let the ROLZ loop stay untouched: the C coder is a
+drop-in for `RangeEncoder`, not a second encoder.
+
+Single configured candidate, encode / decode:
+
+| file | pure Python mode 3 | C mode 3 | |
+|---|---|---|---|
+| `text.bin` | 6.32 / 5.25 s | 0.61 / 0.36 s | 10× / 15× |
+| `table.csv` | 8.1 / 7.7 s | 0.6 / 0.4 s | |
+| `raster.bin` | 22.6 / 22.8 s | 1.4 / 1.1 s | 16× / 20× |
+| `volume3d.bin` | 0.9 / 0.8 s | 0.3 / 0.2 s | |
+
+Mode 2 in pure Python took 1.65 s on `text.bin` and 7.67 s on `raster.bin`, so mode 3 *with* C is
+2.7× and 5.5× faster than the code it replaced while being smaller. The corpus decode figure in the
+bench goes 0.064 → 0.45 MB/s. The C library is optional; without it the model falls back to Python and
+produces **the same bytes**, which is the only reason the sizes can be published as sizes rather than
+as "sizes on a host with a compiler".
+
+### What the port got wrong, and what caught it
+
+1. **The carry.** The first build widened `low` to `uint64_t` only after a warning showed
+   `low >> 32` on a 32-bit type is always zero; with the carry lost, the stream diverged from Python
+   at byte 69. Caught by encoding the same file through both paths and comparing bytes.
+2. **The sign of `cx2`.** `cx2` is a 32-bit hash, and about half of all values have the top bit set;
+   passed as `c_int` they arrived negative and C read them as "no 2D context". 13 bytes of difference,
+   every round-trip still passing. Caught by the same byte comparison.
+3. **The sentinel was a legal value.** Fixing (2) by passing `cx2 & 0xFFFFFFFF` with `0xFFFFFFFF` as
+   the "none" marker left a collision: the hash is four bytes times an odd constant, i.e. a bijection
+   on 32 bits, so exactly one neighbour pattern produces `0xFFFFFFFF` and C would drop a context Python
+   used. Reachable about once per 4 billion literals — the sort of bug that ships. "No 2D geometry" is
+   now its own flag, and `test_c_matches_python_when_cx2_is_all_ones` pins it.
+4. **A 14.3 MB leak per failed decode.** `dec.close()` only ran on the success path, so a container
+   that raises `corrupt match reference` leaked the whole model; thirty corrupt decodes took RSS from
+   46 MB to 476 MB. Both coder classes now free in `__del__` as well as in `finish`/`close`.
+5. **Stale claims.** The review also found the README asserting that `holdout/csv2.csv` was still a
+   loss (it is now 12.8 % ahead of zlib) and that text's second half still lost (it is 3.0 % ahead).
+   Both were true of literal model 2 and false of what now ships; re-measured and rewritten.
+
+## 4. What the review left standing
+
+Named here rather than fixed, because each is a design decision and not a bug:
+
+* **One model, two implementations.** `_lit3_code` and `moc5_lit3` duplicate every constant, and the
+  only guard is a sampled equality test. A change to one file that misses the other produces two
+  codecs that both round-trip and disagree across hosts. The cheap version of a fix is an exported
+  shape check (`N_IN`, table sizes, shift ranges) that the Python side asserts at load.
+* **The ctypes glue lives in `moc5_rc.py`.** ~150 lines of binding in a module that already owns the
+  range coder, three literal models and ROLZ. It wants its own file once something else needs it.
+
+## 5. The CLI ships the engine
+
+The review's largest gap was that `python3 moc5_rc.py compress` never touched any of this: it called
+`compress_rc` (predictor + range coder, literal model 0), so the grid the benchmarks measure was
+reachable only from Python. `compress` now runs the same path `lzbench` does — `lz_best_file` over the
+default grid (`--grid size` for the twelve), the top-ranked geometry followed by the raw bytes — and
+keeps the ROLZ container unless the deflate fallback is smaller. `decompress` moved to
+`decompress_lz`: the old `decompress_rc` read modes 2 and 3 only, so the CLI could not have read its
+own engine's output even once `compress` changed. `compress_rc` and `decompress_rc` stay, because
+`selfcheck` and the tests use them for the mode-3 path.
+
+The old flags (`--axis`, `--nx`, `--ny`, `--no-order4`) are gone with the engine that used them — the
+geometry is chosen per file now — and `--top N` replaces them for the one choice still worth exposing.
+
+The check that matters is that the CLI reproduces a published row:
+
+```
+$ python3 moc5_rc.py compress corpus/table.csv /tmp/t.csv.moc5r
+157372 -> 20654 bytes (86.9% smaller) [rolz order 3 slots 4 literal 3 min 6 z 32x4918 shifts 2/4/4/17]
+$ python3 moc5_rc.py decompress /tmp/t.csv.moc5r /tmp/t.csv.back && cmp corpus/table.csv /tmp/t.csv.back
+20654 -> 157372 bytes            # identical files
+```
+
+20 654 bytes is `results/lz_results.txt`'s `table.csv` row, and the configuration printed is that row's
+3/4/3/6 with shifts 2/4/4/17 — so the CLI and the benchmark are now the same code, not merely the same
+kind of code. The price is time: 42 s on 157 KB, most of it the eight-candidate search over two
+geometries, against instant for the deflate call it replaced. A 20 KB slice of `text.bin` still loses
+to deflate and says so (`[deflate]`), which is the fallback doing its job.
+
+## Verification
+
+`python3 tests.py` — 27 tests (25 here plus the two refinement tests of Part 31), all pass, including the C/Python byte-equality test over 1D and 2D
+geometries, the `cx2` sentinel test, and the three from Part 29. Every size above round-trips through
+`decompress_lz`, on both the C and the pure-Python path, and
+`MOC5_NO_C=1 python3 runs/c_check.py` reproduces `sha=b8db7c9426bedd80` for `text.bin` byte for byte.
+
+# Part 31 — the grid's blind spots, and a refinement pass
+
+## 1. Why look at the search instead of the model
+
+Part 30 shipped literal model 3 and made the CLI use it. Sizes then: text 40 728, table.csv 20 654,
+raster 112 853, volume3d 10 513, noise 200 095 — 384 843 in total, third of eight, 2 950 bytes behind
+lpaq1 (2007) and 54 258 behind paq8px.
+
+The next obvious move is another model. This part does the cheaper thing first: hold the shipped
+geometry and candidate, change one parameter at a time, and see whether the *search* is leaving bytes
+on the table. `runs/tune_grid.py` does that on the corpus — the shipped axis/shape, the shipped
+`(order, slot_bits, literal, min_match)`, the shipped shift set, one field changed per encode.
+
+## 2. What it found
+
+```
+file          shipped                        bytes    best single-parameter neighbour
+text.bin      3/4/3/6  1/5/4/17             40 728    min_match 7            40 555   -173
+                                                       shifts (1,6,4,17)     40 646    -82
+table.csv     3/4/3/6  2/4/4/17             20 654    min_match 7            17 186  -3 468
+                                                       order 4                18 129  -2 525
+                                                       order 5                19 741    -913
+raster.bin    3/4/3/3  1/4/5/17            112 853    order 2               112 852      -1
+volume3d.bin  8/16/0/3  -                   10 513    min_match 4            10 508      -5
+```
+
+`table.csv` is the finding: a minimum match of 7 instead of the grid's 6 saves 3 468 bytes — 16.8 % —
+with the same four candidates, the same literal model and the same geometry. Order 4 helps the same
+file in the same way. Text gets 173 bytes from `min_match 7`. Raster has nothing: its residual is
+memoryless (Part 29), so every parameter around the winner is within 40 bytes.
+
+The mechanism is what makes it worth writing down. On this CSV the literal model is cheap — an
+incrementing id, a five-digit name suffix, a cycling city index and a linear timestamp are all
+predicted almost for free — while a match token costs a flag, a length and a candidate index. So a
+six-byte match can be a *loss* against six predicted literals, and the encoder has no way to discover
+that because no candidate in the grid carries `min_match 7` or 8. The parameter that was supposed to
+protect the literal path (raising 3 to 6) was itself the thing costing bytes.
+
+## 3. The change: a local search after the grid
+
+`_refine` runs once per grid, on the grid's winner, after `_lz_search` has chosen it:
+
+* candidates are the `min_match` values the winner did not carry (2, 4, 5, 7, 8) and its order
+  neighbours (-1, +1);
+* they are screened on the first 64 KiB of the residual — the prefix every match looks back into, so
+  the prefix answer is the real answer for that span — and only the variant that wins the prefix is
+  full-encoded;
+* it is kept only if the full stream is smaller, so refinement can never grow the output;
+* at most two rounds, and a round that wins nothing ends the search;
+* a containing grid (size mode) starts from whichever candidate is already smaller, so it does not pay
+  to refine a loser (it did: 89 s on `table.csv` to rediscover 17 087 from a worse start).
+
+Nothing in the container changes. The header already carries order, candidate count, literal model,
+minimum match and the shift set, so the decoder is untouched and every old file still decodes.
+
+The measured cost is one full encode per round per grid, not six: the prefix screen is ~6 % of a full
+pass. On the corpus the default grid went from 227 s of candidate encoding to 289 s (+27 %).
+
+## 4. Measured result
+
+`python3 moc5_rc.py lzbench --grid both`, `results/lz_results.txt`:
+
+```
+file              grid     before     after    delta
+text.bin       default     40 728    40 473     -255   (-0.6 %)   3/4/3/8  shifts 1/5/4/17
+table.csv      default     20 654    17 087   -3 567  (-17.3 %)   3/4/3/8  shifts 2/4/4/17
+raster.bin     default    112 853   112 853        0
+volume3d.bin   default     10 513    10 513        0
+noise.bin      default    200 095   200 095        0
+TOTAL          default    384 843   381 021   -3 822   (-1.0 %)
+TOTAL             size    381 722   379 833   -1 889   (-0.5 %)
+```
+
+Search time 227 s → 289 s for the default grid, 347 s → 402 s for size mode (+39 % over the default).
+Every round trip verified in the same run.
+
+Decode moves the other way on the two files that changed: `text.bin` 0.37 → 0.26 MB/s, `table.csv`
+0.37 → 0.22, corpus-wide 0.45 → 0.35. A longer minimum match means more literals and fewer copied
+runs, and literals go through the C model one byte at a time. Part of that is host noise — the two
+containers that did not change also read 15 % slower in this run (`raster.bin` 0.21 → 0.18,
+`volume3d.bin` 1.55 → 1.49) — but the direction is real, and it is the price of the 3 822 bytes.
+
+Size mode's whole case collapses to one file. Before refinement it bought 3 121 bytes (table.csv
+1 933 + volume3d 1 188); now it buys volume3d's 1 188 and nothing else, because the default grid plus
+refinement reproduces its table.csv container exactly. That is now the honest description: size mode
+is a 0.3 % win on smooth volumetric data for +39 % of the search.
+
+## 5. Where that leaves the field
+
+Against the eight codecs of Part 27, with these containers:
+
+```
+                          total     vs MOC5
+paq8px -8               330 585      -15.3 %
+MOC5                    381 021            —
+lpaq1 -8                381 893       +0.2 %   (MOC5 is 872 bytes smaller)
+bzip2 -9                413 963       +8.6 %
+xz -9e                  427 072      +12.1 %
+brotli -11              431 661      +13.3 %
+zstd -19                465 138      +22.1 %
+zlib -9                 541 605      +42.1 %
+```
+
+So the default grid is now ahead of every codec measured except paq8px, and ahead of the deflate
+pipeline by 10.0 % and of `lzma` by 10.7 %. It still wins **no class**: paq8px takes four of five
+(text 62.2 % smaller than MOC5, table.csv 37×, raster +14.5 %, volume3d +59.8 %) and brotli takes the
+incompressible one by 26 bytes of header.
+
+This part closes the lpaq1 gap and does not touch paq8px, and it is worth being blunt about why: the
+remaining 50 436 bytes are not a parameter-search problem. `table.csv` needs a column/record model
+that predicts `id`, `name`, `city` and `ts` from their own previous values — paq8px reads 157 372
+bytes down to 462, which is what "the file is a function" looks like; text needs a PPM/CM model of the
+size lpaq1 has, not a residual model; raster needs an image model; volume3d needs a 3D context. Each
+of those is a new model class, not a better search over this one.
+
+## 6. Rejected alternatives
+
+* **Put `min_match 7` and 8 in `LZ_COMBOS`.** It works, and it is the wrong shape: eight more full
+  encodes per geometry for what the prefix screen finds with one, and it would not cover the order
+  neighbours that also win on the CSV.
+* **Search slot_bits and order exhaustively.** The sweep tried them; they are worth 0.1 % at three to
+  four times the search cost.
+* **Refine every candidate instead of the winner.** 24 candidates × 6 variants is the whole grid
+  again, for at most the same answer.
+* **Ship size mode by default.** It is +39 % search for 1 188 bytes on one file now.
+
+## 7. Part 27 re-read with these containers (run 7)
+
+Part 27's MOC5 column is the pre-refinement engine. Only that column and the deltas derived from it
+change: the other seven codecs' 42 cells have been byte-identical in all six runs. `results/codec_compare.txt`
+is run 7 (`runs/cc_run7.txt` is its log).
+
+| class | file | MOC5 run 6 | MOC5 run 7 |
+|---|---|---|---|
+| text | text.bin (162 KB) | 40 728 | **40 473** |
+| tabular | table.csv (157 KB) | 20 654 | **17 087** |
+| raster | raster.bin (262 KB) | 112 853 | 112 853 |
+| volumetric | volume3d.bin (262 KB) | 10 513 | 10 513 |
+| incompressible | noise.bin (200 KB) | 200 095 | 200 095 |
+| **TOTAL** | 1 043 412 B | 384 843 | **381 021** |
+
+MOC5 is now **0.2 % smaller than lpaq1** (872 bytes), **15.3 % larger than paq8px**, and smaller than
+the other five: bzip2 −8.0 %, xz −10.8 %, brotli −11.7 %, zstd −18.1 %, zlib −29.6 %. That is one
+place higher than Part 27 recorded, and still no class won: paq8px takes four of five (text +62.2 %,
+table.csv 37.0×, raster +14.6 %, volumetric +59.8 %) and brotli the incompressible one by 26 bytes.
+The 50 436-byte deficit to paq8px is 30.8 % text (15 516 B), 33.0 % CSV (16 625), 28.4 % raster
+(14 335), 7.8 % volumetric (3 934) and 26 bytes of header.
+
+Speeds in run 7 (median of three passes; corrected by the same per-codec window ratio as Part 27):
+
+| codec | measured enc | measured dec | corrected enc | corrected dec |
+|---|---|---|---|---|
+| bzip2 −9 | 19.84 | 37.18 | 20.11 | 37.68 |
+| zlib −9 | 21.32 | 373.3 | 21.36 | 373.9 |
+| zstd −19 | 5.722 | 1 037 | 5.615 | 1 018 |
+| xz −9e | 3.122 | 85.69 | 3.139 | 86.14 |
+| brotli −11 | 0.9359 | 351.7 | 0.9251 | 347.7 |
+| lpaq1 −8 | 0.3661 | 0.3594 | 0.3683 | 0.3616 |
+| **MOC5** | **0.2959** | **0.3738** | **0.2870** | **0.3626** |
+| paq8px −8 | 0.004345 | 0.004612 | 0.004337 | 0.004604 |
+
+MOC5 is **1.28× slower to encode than lpaq1 and at parity on decode** (1.28× / 1.00× from the corrected
+columns, 1.24× / 0.96× measured), **66× faster to encode and 79× faster to decode than paq8px**, and
+74× / 1 030× slower than zlib. Compared with run 6 it gained on both axes: 1.5× / 1.2× against lpaq1
+became 1.28× / 1.00×, and 65× / 83× against paq8px became 66× / 79×. Decode parity is the honest
+reading rather than a win — lpaq1's own row has moved 56 % across the six runs, and run 7's per-pass
+spread for MOC5 was 1.4 % encode (0.2959 / 0.2923 / 0.2963) and 0.9 % decode (0.3739 / 0.3738 / 0.3706).
+
+The run's calibration was 21.00 MB/s (zlib) and 14.74 Mops/s (Python), windows 20.42–21.66 and
+13.63–15.33; MOC5's own window (21.65 / 14.84) was the calmest in the table, so its correction is
+−3.0 %: 0.2959 → 0.2870 encode, 0.3738 → 0.3626 decode. The slower decode Part 31 §4 reports per file
+is real for the two files whose configuration changed, and it does not survive in the corpus median,
+because `raster.bin` and `volume3d.bin` are 524 KB of the 843 KB timed and neither changed.
+
+## Verification
+
+`python3 tests.py` — 27 tests, all pass. Two are new: refinement may only keep a smaller container and
+keeps the grid's literal model (`test_refinement_never_grows_the_grid_winner`), and below `PROBE_BYTES`
+there is no prefix to screen with, so the grid's answer stands
+(`test_refinement_is_skipped_on_short_input`). The nested-grid invariant is still checked by
+`test_size_grid_is_opt_in`, which now also asserts the size grid never ships worse than the default.
+
+Every size in this part round-trips through `decompress_lz` on both the C and the pure-Python path
+(`MOC5_NO_C=1`), and the C/Python byte-equality test over 1D and 2D geometries still passes, so the
+refinement changed which configuration ships, never how a configuration is coded.

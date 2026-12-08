@@ -4,3 +4,10 @@ corpus/
 *.moc5
 *.moc5r
 .DS_Store
+holdout/
+build/
+*.so
+runs/
+
+# local secrets
+.env

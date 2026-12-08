@@ -16,6 +16,7 @@ import random
 import sys
 import unittest
 import zlib
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
@@ -98,13 +99,207 @@ class CoderTests(unittest.TestCase):
                 blob = R.compress_rc(data, R.AXIS_NONE, 1, 1, fallback=False)
                 self.assertEqual(R.decompress_rc(blob), data)
 
+    def test_size_grid_is_opt_in(self):
+        """Order 8 with literal model 2 is size mode only: the default grid is a
+        prefix of it, and `lz_best` must agree with `compress_lz` on both."""
+        self.assertEqual(R.LZ_COMBOS_SIZE[:len(R.LZ_COMBOS)], R.LZ_COMBOS)
+        self.assertNotIn((8, 4, 2, 6), R.LZ_COMBOS)
+        self.assertIn((8, 4, 2, 6), R.LZ_COMBOS_SIZE)
+        data = TEXT[:20000]
+        for grid in (R.LZ_COMBOS, R.LZ_COMBOS_SIZE):
+            (blob, combo, _sh, _where), = R.lz_best(data, R.AXIS_NONE,
+                                                    grids=(grid,), refine=False)
+            self.assertEqual(R.decompress_lz(blob), data)
+            self.assertEqual(len(blob), len(R.compress_lz(
+                data, R.AXIS_NONE, level=9, fallback=False, combos=grid)))
+            self.assertIn(combo, grid)
+        default, size = R.lz_best(data, R.AXIS_NONE,
+                                  grids=(R.LZ_COMBOS, R.LZ_COMBOS_SIZE))
+        self.assertLessEqual(len(size[0]), len(default[0]))
+
+    def test_refinement_never_grows_the_grid_winner(self):
+        """`_refine` searches min_match values and order neighbours the grid does
+        not carry.  It may only keep a smaller container, and the literal model
+        stays the grid's (the shift block is shared with the winner)."""
+        data = TEXT * 5                     # above PROBE_BYTES, so it runs
+        self.assertGreaterEqual(len(data), R.PROBE_BYTES)
+        (loose,) = R.lz_best(data, R.AXIS_NONE, grids=(R.LZ_COMBOS,), refine=False)
+        (tight,) = R.lz_best(data, R.AXIS_NONE, grids=(R.LZ_COMBOS,))
+        self.assertLessEqual(len(tight[0]), len(loose[0]))
+        self.assertEqual(R.decompress_lz(tight[0]), data)
+        od0, _sb0, lm0, mm0 = loose[1]
+        od, _sb, lm, mm = tight[1]
+        self.assertEqual(lm, lm0)
+        self.assertLessEqual(abs(od - od0), R.REFINE_ROUNDS)
+        self.assertTrue(mm in [g[3] for g in R.LZ_COMBOS] or mm in R.REFINE_MM)
+
+    def test_refinement_is_skipped_on_short_input(self):
+        """Below PROBE_BYTES there is no prefix to screen with, so the grid wins."""
+        data = TEXT[:4000]
+        spend = {}
+        (loose,) = R.lz_best(data, R.AXIS_NONE, grids=(R.LZ_COMBOS,), refine=False)
+        (tight,) = R.lz_best(data, R.AXIS_NONE, grids=(R.LZ_COMBOS,), spend=spend)
+        self.assertEqual(loose[0], tight[0])
+        self.assertEqual(tight[1], loose[1])
+        self.assertFalse([k for k in spend if k == R.REFINE_KEY
+                          or (isinstance(k, tuple) and k[:1] == (R.REFINE_KEY,))])
+
     def test_rolz_container_roundtrip(self):
         for data in (b"", b"q" * 300, TEXT, os.urandom(1000)):
-            for combo in R.LZ_COMBOS:
+            for combo in R.LZ_COMBOS_SIZE:
                 with self.subTest(n=len(data), combo=combo):
                     blob = R.compress_lz(data, R.AXIS_NONE, 1, 1,
                                          fallback=False, combos=(combo,))
                     self.assertEqual(R.decompress_lz(blob), data)
+
+    def test_literal_model_2_needs_its_shift_block(self):
+        """A literal-model-2 blob without the shift block must fail, not decode
+        garbage: the block is flagged in the spare bits of the header's `packed`
+        field, so clearing the flag is exactly an old (pre-shift) container."""
+        data = TEXT[:4000]
+        blob = R.compress_lz(data, R.AXIS_NONE, 1, 1, fallback=False,
+                             combos=((3, 2, 2, 3),))
+        self.assertEqual(R.decompress_lz(blob), data)
+        magic, mode, axis, od, sb, packed, n, gx, gy = R.HEADER.unpack_from(blob, 0)
+        self.assertEqual(packed & 0x7F, 2 * 16 + 3)   # lit mode 2, min match 3
+        self.assertTrue(packed & R.SHIFT_FLAG)
+        stripped = R.HEADER.pack(magic, mode, axis, od, sb, packed & ~R.SHIFT_FLAG,
+                                 n, gx, gy) + blob[R.HEADER.size:]
+        with self.assertRaises(ValueError):
+            R.decompress_lz(stripped)
+
+
+class LiteralModelTests(unittest.TestCase):
+    """The tables literal model 2 starts from are built once per process."""
+
+    TABLES = ("m0", "m1", "m2", "m3", "w", "apm", "apm2")
+
+    def test_two_literal_models_do_not_share_tables(self):
+        """Each model must own its arrays, template or not.
+
+        The APM starts from a table built once per process and copied, so a
+        shared array would let the first model that adapts seed every model
+        built afterwards: sizes would then depend on what had been compressed
+        earlier in the same process, which is the one thing a codec cannot do.
+        """
+        a, b = R.LiteralModel2(), R.LiteralModel2()
+        for name in self.TABLES:
+            with self.subTest(table=name):
+                # assertTrue, not assertIsNot: the latter prints both arrays,
+                # half a million integers, when it fails.
+                self.assertTrue(getattr(a, name) is not getattr(b, name),
+                                f"{name} is shared between two models")
+        start = {n: (getattr(b, n)[0], getattr(b, n)[-1]) for n in self.TABLES}
+        for name in self.TABLES:                 # dirt every table of `a`
+            getattr(a, name)[0] = 7
+            getattr(a, name)[-1] = 7
+        for name in self.TABLES:
+            with self.subTest(table=name, after="sibling"):
+                self.assertEqual((getattr(b, name)[0], getattr(b, name)[-1]),
+                                 start[name])
+        after = R.LiteralModel2()                # built from the cache, post-adaptation
+        for name in self.TABLES:
+            with self.subTest(table=name, after="new model"):
+                self.assertEqual((getattr(after, name)[0], getattr(after, name)[-1]),
+                                 start[name])
+
+    def test_encoding_does_not_leak_model_state(self):
+        """Same input, same container, whatever was encoded before it."""
+        data = TEXT[:8000]
+        kw = dict(level=9, fallback=False, combos=((3, 2, 2, 3),),
+                  shifts=((1, 5, 4, 17),))
+        first = R.compress_lz(data, R.AXIS_NONE, **kw)
+        R.compress_lz(TEXT[4000:12000], R.AXIS_NONE, **kw)   # adapt every table
+        again = R.compress_lz(data, R.AXIS_NONE, **kw)
+        self.assertEqual(first, again)
+        self.assertEqual(R.decompress_lz(again), data)
+
+
+class LiteralModel3Tests(unittest.TestCase):
+    """Literal model 3: nine contexts, two mixer layers, an LZP input."""
+
+    TABLES = ("m0", "m1", "m2", "m3", "m4", "m5", "m6", "m7", "m8",
+              "wa", "wb", "wc", "wf", "apm", "apm2")
+
+    def test_two_literal_models_do_not_share_tables(self):
+        a, b = R.LiteralModel3(), R.LiteralModel3()
+        for name in self.TABLES:
+            with self.subTest(table=name):
+                self.assertTrue(getattr(a, name) is not getattr(b, name),
+                                f"{name} is shared between two models")
+
+    def test_roundtrip_stream(self):
+        """One-dimensional geometry: no neighbour context, but the LZP input is
+        live, and the header must carry lit mode 3 in the packed field."""
+        data = TEXT * 2
+        blob = R.compress_lz(data, R.AXIS_NONE, 1, 1, fallback=False,
+                             combos=((3, 2, 3, 3),))
+        self.assertEqual(R.decompress_lz(blob), data)
+        packed = R.HEADER.unpack_from(blob, 0)[5]
+        self.assertEqual(packed & 0x7F, 3 * 16 + 3)
+        self.assertTrue(packed & R.SHIFT_FLAG)
+
+    def test_c_and_python_produce_the_same_bytes(self):
+        """The C core must be a port, not a variant.
+
+        Sizes have to be reproducible, so a container made through moc5_lit.so
+        has to be the same container the pure-Python model makes.  The 2D case is
+        in here because the first C build got it wrong: cx2 above 2**31 arrived
+        as a negative int, C treated half the 2D contexts as absent, and the
+        stream moved by 13 bytes with every round-trip still passing.
+        """
+        if R._lit_c_lib() is None:
+            self.skipTest("moc5_lit.c is not built on this host")
+        nx, ny = 32, 48
+        cases = ((TEXT[:3000], R.AXIS_NONE, 1, 1),
+                 (bytes((i * 7 + (i // nx) * 13) & 0xFF for i in range(nx * ny)),
+                  3, nx, ny))
+        for data, axis, gx, gy in cases:
+            with self.subTest(axis=axis):
+                c_blob = R.compress_lz(data, axis, gx, gy, fallback=False,
+                                       combos=((3, 2, 3, 3),))
+                self.assertEqual(R.decompress_lz(c_blob), data)
+                saved = R._LITC, R._LITC_TRIED
+                R._LITC, R._LITC_TRIED = None, True    # force the Python path
+                try:
+                    py_blob = R.compress_lz(data, axis, gx, gy, fallback=False,
+                                            combos=((3, 2, 3, 3),))
+                finally:
+                    R._LITC, R._LITC_TRIED = saved
+                self.assertEqual(py_blob, c_blob)
+
+    def test_c_matches_python_when_cx2_is_all_ones(self):
+        """0xFFFFFFFF is a legal 2D context, not a reserved one.
+
+        It is reachable: cx2 is four neighbour bytes times an odd constant, so
+        the hash is a bijection on 32 bits and every value occurs.  While
+        "no 2D geometry" was carried as 0xFFFFFFFF, C dropped the context where
+        Python used it and the two streams disagreed on this one input class.
+        """
+        if R._lit_c_lib() is None:
+            self.skipTest("moc5_lit.c is not built on this host")
+        seq = ((0xFFFFFFFF, 0x5A, 0x41), (0xFFFFFFFF, 0x00, 0xFF),
+               (0x7FFFFFFF, 0x10, 0x80), (0, 0x00, 0x00))
+        lm = R.LiteralModel3()
+        enc = R.RangeEncoder()
+        cenc = R._CLitEncoder(R.DEFAULT_SHIFTS)
+        hist = 0x41424344
+        for _ in range(8):
+            for cx2, mp, byte in seq:
+                R._lit3_code(lm, enc, hist, R.DEFAULT_SHIFTS, mp, cx2, 0, True, byte)
+                cenc.literal(hist, mp, cx2, 0, byte)
+                hist = ((hist << 8) | byte) & R.MASK64
+        self.assertEqual(cenc.finish(), enc.finish())
+
+    def test_roundtrip_2d(self):
+        """A 2D geometry, so the left/up/up-left/up-right context is exercised:
+        those neighbours come from the residual array on the encoder side and
+        the decoded array on the decoder side, and must agree byte for byte."""
+        nx, ny = 32, 48
+        data = bytes((i * 7 + (i // nx) * 13) & 0xFF for i in range(nx * ny))
+        blob = R.compress_lz(data, 3, nx, ny, fallback=False,
+                             combos=((3, 2, 3, 3),))
+        self.assertEqual(R.decompress_lz(blob), data)
 
 
 class BehaviourTests(unittest.TestCase):
@@ -135,6 +330,46 @@ class BehaviourTests(unittest.TestCase):
     def test_bad_magic_raises(self):
         with self.assertRaises(ValueError):
             V.decompress(b"NOTMOC5" + b"\0" * 32)
+
+
+class GateTests(unittest.TestCase):
+    def test_incompressible_input_skips_the_search(self):
+        """If deflate -1 takes nothing out of the buffer, no candidate can beat
+        the fallback, so not one encode is run: the patched `encode_lz` fails the
+        test if the search starts."""
+        data = random.Random(11).randbytes(40000)
+        self.assertTrue(R.incompressible(data))
+        with mock.patch.object(R, "encode_lz",
+                               side_effect=AssertionError("the search ran")):
+            self.assertEqual(R.lz_best_file(data), [None, None])
+            blob = R.compress_lz(data, R.AXIS_NONE)
+        magic, mode = R.HEADER.unpack_from(blob, 0)[:2]
+        self.assertEqual((magic, mode), (R.MAGIC, 2))
+        self.assertEqual(R.decompress_lz(blob), data)
+        self.assertEqual(len(blob), len(zlib.compress(data, 9)) + R.HEADER.size)
+
+    def test_compressible_input_is_not_skipped(self):
+        self.assertFalse(R.incompressible(TEXT))
+        self.assertFalse(R.incompressible(b"a" * 40000))
+        self.assertEqual(R.decompress_lz(R.compress_lz(TEXT, R.AXIS_NONE)), TEXT)
+
+    def test_single_grid_never_probes(self):
+        """The prefix probe decides whether a second grid's extra candidates are
+        worth running; with one grid there is nothing to decide, so it must not
+        even be asked."""
+        data = TEXT * 5
+        self.assertGreaterEqual(len(data), R.PROBE_BYTES)
+        spend = {}
+        with mock.patch.object(R, "_probe_extra", return_value=False) as probe:
+            (alone,) = R.lz_best_file(data, grids=(R.LZ_COMBOS,), spend=spend)
+            probe.assert_not_called()
+            self.assertNotIn(R.PROBE_KEY, spend)
+            default, size = R.lz_best_file(data,
+                                           grids=(R.LZ_COMBOS, R.LZ_COMBOS_SIZE))
+            probe.assert_called_once()
+        self.assertEqual(len(alone[0]), len(default[0]))
+        self.assertEqual(size[0], default[0],
+                         "a skipped size grid ships the default grid's container")
 
 
 if __name__ == "__main__":

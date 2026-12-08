@@ -13,4 +13,4 @@ TOTAL           1043412  541605  426544       423303  475096   424022           
 
 reference: lzma (xz container) total 426544 bytes; rc+predict total 424022 bytes (+0.6% vs lzma)
 
-total bench time 51.6s
+total bench time 39.2s

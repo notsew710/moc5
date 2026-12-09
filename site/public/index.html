@@ -710,8 +710,11 @@ async function engineRun(file) {
   $("results").innerHTML = rows.map(rowHtml).join("");
   $("saved").textContent =
     ((1 - meta.packed / meta.bytes) * 100).toFixed(1) + " %";
-  $("speed").textContent =
-    (meta.bytes / 1e6 / Math.max(meta.enc_s, 0.001)).toFixed(1) + " MB/s";
+  // The search is slow enough that MB/s rounds to 0.0 on these files.
+  const mbs = meta.bytes / 1e6 / Math.max(meta.enc_s, 0.001);
+  $("speed").textContent = mbs >= 0.1
+    ? mbs.toFixed(1) + " MB/s"
+    : (meta.bytes / 1024 / Math.max(meta.enc_s, 0.001)).toFixed(1) + " KB/s";
   $("verify").textContent = meta.ok ? "PASS" : "FAIL";
   savedBlob = new Blob([reply.blob], { type: "application/octet-stream" });
   savedName = file.name + ".moc5";

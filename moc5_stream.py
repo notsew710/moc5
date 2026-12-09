@@ -35,6 +35,8 @@ import sys
 import time
 import zlib
 
+from moc5_volume import MAX_DECLARED, inflate_bounded
+
 MAGIC = b"MOC5S1\n"
 HDR = struct.Struct("<7sII")
 REC = struct.Struct("<BI")
@@ -95,8 +97,23 @@ def decompress_stream(src, dst, progress=None) -> dict:
     """Rebuild `src` into `dst`, checking every block and the trailer hash."""
     import moc5_rc as R
     digest = hashlib.sha256()
-    total = 0
     t0 = time.perf_counter()
+    tmp = f"{dst}.partial"
+    try:
+        _decode_into(src, tmp, digest, R, progress)
+        total = os.path.getsize(tmp)
+        os.replace(tmp, dst)             # the output appears only once it verified
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    return {"bytes": total, "secs": time.perf_counter() - t0}
+
+
+def _decode_into(src, dst, digest, R, progress) -> None:
+    total = 0
     with open(src, "rb") as fi, open(dst, "wb") as fo:
         head = fi.read(HDR.size)
         if len(head) != HDR.size:
@@ -104,6 +121,8 @@ def decompress_stream(src, dst, progress=None) -> dict:
         magic, block, _flags = HDR.unpack(head)
         if magic != MAGIC:
             raise ValueError("not a MOC5 stream")
+        if not 1024 <= block <= MAX_DECLARED:
+            raise ValueError(f"implausible block size {block} in the stream header")
         while True:
             rec = fi.read(REC.size)
             if len(rec) != REC.size:
@@ -127,12 +146,12 @@ def decompress_stream(src, dst, progress=None) -> dict:
                 if tag == TAG_STORED:
                     chunk = body
                 elif tag == TAG_DEFLATE:
-                    chunk = zlib.decompress(body)
+                    chunk = inflate_bounded(body, block)
                 elif tag == TAG_MOC5:
                     chunk = R.decompress_lz(body)
                 else:
                     raise ValueError(f"unknown record tag {tag}")
-            except (zlib.error, ValueError) as exc:
+            except (zlib.error, ValueError, MemoryError) as exc:
                 raise ValueError(
                     f"block at {total} bytes does not decode: {exc}") from exc
             if len(chunk) > block:
@@ -143,7 +162,6 @@ def decompress_stream(src, dst, progress=None) -> dict:
             fo.write(chunk)
             if progress:
                 progress(total)
-    return {"bytes": total, "secs": time.perf_counter() - t0}
 
 
 def peak_mb() -> float:

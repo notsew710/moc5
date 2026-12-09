@@ -121,6 +121,13 @@ class Handler(BaseHTTPRequestHandler):
         if os.environ.get("BOARD_VERBOSE"):
             super().log_message(fmt, *args)
 
+    def _length(self) -> int:
+        """Content-Length as an int; -1 when missing-as-garbage (callers answer 400)."""
+        try:
+            return int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            return -1
+
     def _send(self, code: int, body: bytes, ctype: str) -> None:
         self.send_response(code)
         self.send_header("Content-Type", ctype)
@@ -171,7 +178,7 @@ class Handler(BaseHTTPRequestHandler):
                 return
             data, label = path.read_bytes(), os.path.basename(sample)
         else:
-            length = int(self.headers.get("Content-Length") or 0)
+            length = self._length()
             if length <= 0:
                 self._json({"error": "empty body"}, 400)
                 return

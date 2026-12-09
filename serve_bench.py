@@ -318,6 +318,13 @@ class Handler(BaseHTTPRequestHandler):
     server_version = "moc5-bench"
     timeout = READ_TIMEOUT
 
+    def _length(self) -> int:
+        """Content-Length as an int; -1 when it is not a number (callers answer 400)."""
+        try:
+            return int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            return -1
+
     def _send(self, code: int, body: bytes, ctype: str = "text/html; charset=utf-8",
               extra: dict | None = None):
         self.send_response(code)
@@ -370,7 +377,7 @@ class Handler(BaseHTTPRequestHandler):
         sid = sid_of(q)
         if sid is None:
             return self._send(400, b"bad sid: expected 32 hex characters", "text/plain")
-        length = int(self.headers.get("Content-Length") or 0)
+        length = self._length()
         if length <= 0:
             return self._send(400, b"empty upload slice", "text/plain")
         if length > CHUNK_MAX:
@@ -495,7 +502,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._stream(q)
         if u.path != "/api/run":
             return self._send(404, b"not found", "text/plain")
-        length = int(self.headers.get("Content-Length") or 0)
+        length = self._length()
         if length <= 0:
             return self._send(400, b"empty upload: nothing to compress", "text/plain")
         if length > MAX_BYTES:

@@ -952,8 +952,8 @@ $("enginenote").textContent =
   "deflate, one block at a time. Above " + fmt(STREAM_MIN) + " in Chrome or " +
   "Edge it first asks where to save, then writes the container straight to " +
   "that file and reads it back to check it, so the tab holds one block and " +
-  "the file can be as large as your disk " +
-  (window.showSaveFilePicker ? "" : "(this browser cannot do that, so the tab " +
+  "the file can be as large as your disk" +
+  (window.showSaveFilePicker ? "" : " (this browser cannot do that, so the tab " +
    "holds the result and stops at " + fmt(SOFT_MAX) + ")") + ".";
 probeEngine();
 draw(0);

@@ -172,6 +172,17 @@ PUBLISHED PAGE  (Part 45: Omni's Core, Cloudflare Worker + static page, codec in
     under that name; without the picker the browser fired a download with the
     same name (preview and production)
 
+ENGINE IN THE TAB  (Part 46: Pyodide 0.26.4, same moc5_rc.py and moc5_volume.py)
+-----------------------------------------------------------------------------
+  Chromium, 16 KB of table.csv
+    browser  1 960 B, 21.8 s, sha256 af85c4fa57f9417a28cd7484eb22e84ba9411e26400f9758024ffc1bd143bdae
+    CPython  1 960 B,  2.6 s, same sha256  -> byte-identical container
+  Chromium, 24 KB text chip: 86 B, 1.4 s, PASS
+  Chromium, 40 KB of table.csv: block stream, 12.19 KB, PASS
+  157 KB of table.csv did not finish in 400 s in the tab (32 s in CPython)
+  cap: 32 KB (about 45 s worst case); above that the block stream runs
+  first load: Pyodide + brotli + lzma, about 10 MB, cached after that
+
 LIMITS
 ------
   - the site has no Python: the MOC 5.0 search (Brotli, volume container) runs only on a

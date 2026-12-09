@@ -4059,6 +4059,48 @@ another run.
   (the chips were used), and the visitor's own download to disk — the tab fetched the `blob:` link
   instead of saving it.
 
+## Part 46. The real codec in the browser: Pyodide
+
+The site ran the browser's deflate, so its MOC row was deflate plus framing and read as "the same or
+bigger". This part runs the engine itself in the tab.
+
+### 1. What runs
+
+- Pyodide 0.26.4 (CPython 3.12) in a Web Worker, from the jsDelivr CDN.
+- The same `moc5_rc.py` and `moc5_volume.py`, copied into the site by `site/sync_py.py`, plus
+  `site/public/py/engine.py`, which makes the calls `serve_bench.run` makes: `lz_best_file` on the default
+  grid, then `pick_container` with deflate and Brotli.
+- The C literal core is left out on purpose: it only changes speed. With and without it,
+  `corpus/text.bin` gives the same 36 992 bytes and `cmp` says identical.
+- Packages: `brotli` and `lzma`. Pyodide unvendors `lzma`, and `moc5_rc` imports it, so without it the
+  engine fails to import.
+
+### 2. The cap, and why it is 32 KB
+
+Measured in Chromium on the preview: 16 KB of `table.csv` took 21.8 s against 2.6 s in CPython here
+(8.4×), and 157 KB did not finish in 400 s. So the page runs the engine up to 32 KB (about 45 s) and the
+block stream above that. The page prints the estimate before the search starts and counts the seconds
+while it runs.
+
+### 3. The numbers match
+
+| input | browser | engine (CPython) |
+| :--- | :--- | :--- |
+| 16 KB of `table.csv` | 1 960 B, sha256 `af85c4fa…` | 1 960 B, sha256 `af85c4fa…` |
+| 24 KB text chip | 86 B, PASS | 86 B |
+| 40 KB of `table.csv` | block stream, 12.19 KB | not the engine path |
+
+The 16 KB container is byte-identical, not just the same size.
+
+### Verification
+
+- Chromium on the preview: the 16 KB file's container hash equals the Python engine's; the 24 KB chip
+  and the 40 KB file both PASS; the 40 KB file took the block stream, as designed.
+- `python3 site/sync_py.py --check` — the site copies are current.
+- Production URL, same 16 KB file: 1 960 B, 22.9 s, same sha256.
+- Not checked: Firefox or Safari, a file at the 32 KB cap (the worst case), and the first load on a slow
+  connection.
+
 ## Verification
 
 `python3 tests.py` — 40 tests, OK (18 s here). `MOC5_NO_C=1 python3 tests.py` — 38 run, 2 skipped, OK.

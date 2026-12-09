@@ -426,7 +426,11 @@ const $ = id => document.getElementById(id);
 // page stops well before the browser runs out of room.
 const SOFT_MAX = 512 * 1024 * 1024;
 const COMPARE_LIMIT = 64 * 1024 * 1024;
-const SEARCH_LIMIT = 4 * 1024 * 1024;
+// Up to this size the page runs the real codec in Pyodide; above it the search
+// is too slow and the block stream takes over.  Measured: 16 KB of table.csv
+// takes 22 s in the tab against 2.6 s in CPython, so 32 KB is about 45 s.
+const ENGINE_LIMIT = 32 * 1024;
+const ENGINE_SECONDS_PER_KB = 1.4;
 
 let currentFile = null;
 let savedBlob = null;
@@ -566,6 +570,16 @@ $("drop").addEventListener("drop", event => {
 // still run the page.
 function makeChips() {
   const box = $("chips");
+  const smallChip = document.createElement("button");
+  smallChip.className = "chip";
+  smallChip.type = "button";
+  smallChip.textContent = "text, 24 KB";
+  smallChip.addEventListener("click", () => {
+    const line = "Omni's Core keeps one block in memory at a time. ";
+    let text = "";
+    while (text.length < 24 * 1024) text += line;
+    selectFile(new File([text], "sample-24k.txt", { type: "text/plain" }));
+  });
   const textChip = document.createElement("button");
   textChip.className = "chip";
   textChip.type = "button";
@@ -589,7 +603,7 @@ function makeChips() {
     }
     selectFile(new File([bytes], "sample.bin"));
   });
-  box.append(textChip, randomChip);
+  box.append(smallChip, textChip, randomChip);
 }
 makeChips();
 
@@ -609,6 +623,108 @@ $("run").addEventListener("click", async () => {
   $("run").disabled = true;
   $("resultbox").style.display = "none";
   try {
+    if (file.size <= ENGINE_LIMIT) {
+      await engineRun(file);
+    } else {
+      await blockRun(file);
+    }
+  } catch (error) {
+    setStatus("Error: " + error.message, 0);
+  }
+  $("run").disabled = false;
+});
+
+// The engine: Pyodide in a worker runs the same Python modules as the lab
+// server, so the sizes match it.  The first run downloads the runtime once.
+let engineWorker = null;
+let engineSeq = 0;
+const enginePending = new Map();
+
+function engine() {
+  if (!engineWorker) {
+    engineWorker = new Worker("engine-worker.js");
+    engineWorker.onmessage = event => {
+      const job = enginePending.get(event.data.id);
+      if (!job) return;
+      enginePending.delete(event.data.id);
+      if (event.data.error) job.reject(new Error(event.data.error));
+      else job.resolve(event.data);
+    };
+    engineWorker.onerror = event => {
+      const error = new Error(event.message || "the engine worker failed");
+      for (const job of enginePending.values()) job.reject(error);
+      enginePending.clear();
+    };
+  }
+  return engineWorker;
+}
+
+function runEngine(bytes) {
+  return new Promise((resolve, reject) => {
+    const id = ++engineSeq;
+    enginePending.set(id, { resolve, reject });
+    engine().postMessage({ id, bytes });
+  });
+}
+
+async function engineRun(file) {
+  const input = new Uint8Array(await file.arrayBuffer());
+  const started = performance.now();
+  const estimate = Math.max(
+    2, Math.round(input.length / 1024 * ENGINE_SECONDS_PER_KB));
+  setStatus(
+    "MOC 5.0: about " + estimate + " s of search for " + fmt(input.length) +
+    ". The first run also loads the engine, about 10 MB, once.", 3);
+  const ticker = setInterval(() => {
+    const secs = Math.round((performance.now() - started) / 1000);
+    setStatus(
+      "MOC 5.0 is searching — " + secs + " s so far, about " + estimate +
+      " s expected", Math.min(60, 5 + 55 * secs / estimate));
+  }, 1000);
+  let reply;
+  try {
+    reply = await runEngine(input);
+  } finally {
+    clearInterval(ticker);
+  }
+  const meta = reply.meta;
+  const rows = [{
+    name: "MOC 5.0 (engine, " + meta.tag + ")",
+    size: meta.packed,
+    ms: meta.enc_s * 1000,
+    verify: meta.ok
+  }];
+  for (const format of ["gzip", "deflate"]) {
+    setStatus("Compressing with " + format.toUpperCase(), 85);
+    const start = performance.now();
+    const packed = await streamCompress(input, format);
+    const elapsed = performance.now() - start;
+    const back = await streamDecompress(packed, format);
+    rows.push({
+      name: format.toUpperCase(),
+      size: packed.length,
+      ms: elapsed,
+      verify: equalBytes(input, back)
+    });
+  }
+  $("results").innerHTML = rows.map(rowHtml).join("");
+  $("saved").textContent =
+    ((1 - meta.packed / meta.bytes) * 100).toFixed(1) + " %";
+  $("speed").textContent =
+    (meta.bytes / 1e6 / Math.max(meta.enc_s, 0.001)).toFixed(1) + " MB/s";
+  $("verify").textContent = meta.ok ? "PASS" : "FAIL";
+  savedBlob = new Blob([reply.blob], { type: "application/octet-stream" });
+  savedName = file.name + ".moc5";
+  $("save").textContent = "Save " + savedName + " (" + fmt(meta.packed) + ")";
+  $("save").disabled = false;
+  $("resultbox").style.display = "block";
+  setStatus(
+    "Done: " + fmt(meta.bytes) + " → " + fmt(meta.packed) + " in " +
+    meta.enc_s.toFixed(1) + " s (" + meta.tag + "), round trip checked.", 100);
+}
+
+// Above ENGINE_LIMIT: the MOC5S1 block stream with the browser's deflate.
+async function blockRun(file) {
     setStatus("Compressing " + fmt(file.size) + " in 1 MiB blocks.", 0);
     const out = await compressBlob(file, {
       onProgress: (done, total) => setStatus(
@@ -662,11 +778,7 @@ $("run").addEventListener("click", async () => {
       "Done: " + fmt(out.bytes) + " → " + fmt(out.packed) + " in " +
       (out.ms / 1000).toFixed(1) + " s. The sha256 of the rebuilt bytes " +
       "matches the input.", 100);
-  } catch (error) {
-    setStatus("Error: " + error.message, 0);
-  }
-  $("run").disabled = false;
-});
+}
 
 // Save: the file picker writes the container straight to the folder the user
 // chooses.  Where that is not available (Firefox, Safari, a sandboxed frame),
@@ -730,12 +842,13 @@ $("reset").addEventListener("click", () => {
 });
 
 $("enginenote").textContent =
-  "This page writes the MOC5S1 block stream with the browser's deflate: " +
-  fmt(BLOCK) + " blocks, one in memory at a time, and a sha256 trailer over " +
-  "the whole input. The Python engine adds the search for files up to " +
-  fmt(SEARCH_LIMIT) + " (Brotli or the volume container); that part runs on a " +
-  "local host, not in this public page. To check the container offline, run " +
-  "`python3 moc5_stream.py decompress file.moc5s out.bin`.";
+  "Up to " + fmt(ENGINE_LIMIT) + " this page runs the MOC 5.0 engine itself: " +
+  "the same Python modules as the lab server, in WebAssembly through " +
+  "Pyodide, so the sizes match it byte for byte. The search is about " +
+  "" + ENGINE_SECONDS_PER_KB + " s per KB here, and the first run loads the " +
+  "engine, about 10 MB. Above " + fmt(ENGINE_LIMIT) + " the search is too " +
+  "slow, and the page writes the MOC5S1 block stream with the browser's " +
+  "deflate, one " + fmt(BLOCK) + " block at a time.";
 probeEngine();
 draw(0);
 

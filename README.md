@@ -283,8 +283,11 @@ input's hash. The GZIP and Deflate rows use `CompressionStream` on the same byte
 says that the search and the Brotli/volume containers are not part of it, and the page stops at 512 MiB
 because the tab holds the file, the container and the download. `node site/check_stream.mjs` checks the
 writer against `node:crypto`, and `python3 moc5_stream.py decompress` rebuilds its containers byte for
-byte. A Save button writes the container through the browser's save dialog, or falls back to a plain
-download where the dialog is not available. Report Part 45.
+byte. Up to 32 KB the page runs the engine itself: Pyodide (CPython in WebAssembly) loads the same
+`moc5_rc.py` and `moc5_volume.py` in a worker, so the container is byte-identical to the engine's. The
+search is about 1.4 s per KB in the tab, so above 32 KB the block stream takes over. A Save button writes
+the container through the browser's save dialog, or falls back to a plain download where the dialog is
+not available. Report Parts 45 and 46.
 
 ## The 3D lab
 

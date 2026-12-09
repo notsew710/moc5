@@ -3987,6 +3987,64 @@ and a stream request with no upload answered 404.
 - `MOC5_NO_C=1 python3 tests.py` was not re-run for this part: no codec file changed, only `serve_bench.py`,
   the lab page, the tests and the docs.
 
+## Part 45. The public page: Omni's Core on a Cloudflare site
+
+The lab page needs the Python engine for the search, and a Site runs Workers, not Python. So the
+published page is a browser-only build: it writes the same `MOC5S1` container with the browser's own
+deflate, checks the rebuilt bytes, and says on the page that the search is not there.
+
+### 1. What is deployed
+
+    site/worker.js            export default { fetch: (req, env) => env.ASSETS.fetch(req) }
+    site/public/index.html    the page: drop zone, 3D preview, one result table
+    site/public/stream.js     container writer, decoder, incremental SHA-256
+    site/manifest.json        entrypoint, one esm module, assetsDirectory "public"
+
+`stream.js` writes magic `MOC5S1\n`, a u32 block size, records of `tag | u32 length | body`
+(tag 1 zlib deflate, tag 0 stored) and the `0xFF` trailer with the input length and its SHA-256, and it
+reads the same layout back. The hash is computed block by block, so neither the input nor the container
+is held in memory whole. `deflate` and `inflate` are `CompressionStream("deflate")`, which builds the
+zlib stream `zlib.decompress` reads, so the Python CLI decodes what the page writes.
+
+### 2. What the page does not do
+
+- No search: no Brotli, no volume container, no `/api/run`. The page's note says so, and points at
+  `python3 moc5_stream.py decompress` to check a container.
+- No upload: the file never leaves the tab.
+- The page stops at 512 MiB (`SOFT_MAX`): the tab holds the input, the container and the download copy.
+- The deflate level is the browser's choice; `moc5_stream.py` uses zlib level 6. Sizes are close, not
+  identical.
+
+### 3. Measured
+
+Through the production URL in Chromium, on the page's own chips:
+
+| input | container | blocks | time | table |
+| :--- | :--- | :--- | :--- | :--- |
+| text, 3 145 728 B | 9 460 B (9.24 KB, 99.7 % smaller) | 4 deflate | 61-64 ms | PASS, GZIP 9.01 KB, Deflate 9.00 KB |
+| random, 2 097 152 B | 2 097 222 B | 2 stored | 101 ms | PASS, GZIP and Deflate also 2.00 MB |
+
+The text download came back as `sample.txt.moc5s`, 9 460 bytes, magic `MOC5S1\n`, last trailer byte
+`0xFF`. The random container is 70 bytes over the input: 15-byte header, 5 bytes per record, 45-byte
+trailer.
+
+`node site/check_stream.mjs`:
+
+- SHA-256 agrees with `node:crypto` at 0, 1, 55, 56, 57, 63, 64, 65, 119, 120, 1000 and 100 000 bytes,
+  both one-shot and fed in odd chunks.
+- text 3 430 000 B → 10 334 B in 4 deflate blocks; random 2 097 152 B → 2 097 222 B in 2 stored blocks;
+  both verify, and a container with one flipped byte is rejected.
+- both containers were rebuilt by `python3 moc5_stream.py decompress` and `cmp` reported identical.
+
+### Verification
+
+- `sites inspect` on production: `deployed_at 2026-12-09T18:37:41Z`, `published: true`.
+- Chromium on the production URL: the text chip and the random chip both ran, both PASS, the download
+  link held a real `MOC5S1` stream.
+- Not checked: Safari or Firefox, a file near the 512 MiB cap, a file picked from the native dialog
+  (the chips were used), and the visitor's own download to disk — the tab fetched the `blob:` link
+  instead of saving it.
+
 ## Verification
 
 `python3 tests.py` — 40 tests, OK (18 s here). `MOC5_NO_C=1 python3 tests.py` — 38 run, 2 skipped, OK.

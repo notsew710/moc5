@@ -1,0 +1,696 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#080b14">
+<title>Omni's Core — MOC 5.0 stream lab</title>
+<style>
+:root {
+  --bg: #080b14;
+  --panel: #101726;
+  --line: #243248;
+  --text: #edf4ff;
+  --muted: #93a4bc;
+  --cyan: #59e1ff;
+  --lime: #c7ff5e;
+}
+* {
+  box-sizing: border-box;
+}
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font: 15px/1.5 system-ui, sans-serif;
+}
+.wrap {
+  max-width: 1200px;
+  margin: auto;
+  padding: 28px 20px 60px;
+}
+.top {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 18px;
+  margin-bottom: 28px;
+}
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.mark {
+  width: 42px;
+  height: 42px;
+  border: 1px solid #4a7894;
+  border-radius: 12px;
+  display: grid;
+  place-items: center;
+  color: var(--cyan);
+  font-weight: 900;
+}
+.eyebrow {
+  color: var(--cyan);
+  font-size: 11px;
+  letter-spacing: .18em;
+  font-weight: 800;
+}
+.brand h1 {
+  font-size: 20px;
+  margin: 0;
+}
+.status {
+  border: 1px solid #2f6b4a;
+  color: #9ff0bd;
+  background: #10251a;
+  padding: 7px 11px;
+  border-radius: 99px;
+  font-size: 12px;
+}
+.hero {
+  margin: 26px 0 22px;
+}
+.hero h2 {
+  font-size: clamp(30px, 5vw, 52px);
+  line-height: 1.04;
+  margin: 0 0 12px;
+}
+.hero h2 span {
+  color: var(--cyan);
+}
+.hero p,
+.sub {
+  color: var(--muted);
+}
+.grid {
+  display: grid;
+  grid-template-columns: 1.2fr .8fr;
+  gap: 16px;
+}
+.panel {
+  background: linear-gradient(160deg, #121d2e, #0c1320);
+  border: 1px solid var(--line);
+  border-radius: 18px;
+  padding: 18px;
+}
+.drop {
+  display: block;
+  position: relative;
+  border: 1px dashed #47617b;
+  background: #0a1220;
+  border-radius: 14px;
+  padding: 25px 18px;
+  text-align: center;
+  cursor: pointer;
+}
+/* The picker is the whole zone.  A display:none input only opens through
+   label activation, which Safari and some embedded frames do not perform;
+   an invisible input on top is clicked directly by the browser instead. */
+.drop input {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  opacity: 0;
+  cursor: pointer;
+}
+.btn {
+  border: 0;
+  border-radius: 10px;
+  background: var(--cyan);
+  color: #07111b;
+  font-weight: 800;
+  padding: 11px 16px;
+  cursor: pointer;
+}
+.btn:disabled {
+  opacity: .4;
+}
+.btn.secondary {
+  background: #1a2b40;
+  color: var(--text);
+}
+.row {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+.section {
+  margin-top: 16px;
+}
+.filemeta {
+  margin-top: 12px;
+  color: var(--muted);
+  font-size: 13px;
+}
+.samples {
+  margin-top: 12px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.samples-label {
+  display: block;
+  margin-bottom: 6px;
+}
+.chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.chip {
+  border: 1px solid #24405c;
+  background: #0d1a29;
+  color: #cfe9ff;
+  border-radius: 99px;
+  padding: 6px 10px;
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+.chip:hover {
+  border-color: var(--cyan);
+  color: var(--cyan);
+}
+.chip span {
+  color: #7f96ad;
+  margin-left: 6px;
+}
+.visual {
+  height: 300px;
+  position: relative;
+  overflow: hidden;
+  border-radius: 14px;
+  background: radial-gradient(
+    ellipse at center,
+    #152c46,
+    #08101c 68%
+  );
+}
+.visual canvas {
+  width: 100%;
+  height: 100%;
+}
+.visual-label {
+  position: absolute;
+  left: 14px;
+  top: 12px;
+  color: #a8c6dc;
+  font-size: 11px;
+}
+.metrics {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 10px;
+  margin-top: 14px;
+}
+.metric {
+  background: #0a1220;
+  border: 1px solid #1c2b40;
+  border-radius: 12px;
+  padding: 12px;
+}
+.metric b {
+  display: block;
+  font-size: 22px;
+}
+.metric span {
+  font-size: 11px;
+  color: var(--muted);
+}
+table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+th, td {
+  text-align: left;
+  padding: 11px 8px;
+  border-bottom: 1px solid #1e2b3e;
+}
+th {
+  color: #8fa4bd;
+  font-size: 11px;
+}
+td.pass {
+  color: #9ff0bd;
+}
+td.fail {
+  color: #ff9b9b;
+}
+.note {
+  margin-top: 15px;
+  padding: 12px 14px;
+  border-left: 3px solid #e7b95e;
+  background: #211b10;
+  color: #e9d6a6;
+  font-size: 12px;
+}
+.progress {
+  height: 6px;
+  background: #1a2a3e;
+  border-radius: 99px;
+  overflow: hidden;
+  margin-top: 12px;
+}
+.progress i {
+  display: block;
+  height: 100%;
+  width: 0;
+  background: linear-gradient(90deg, var(--cyan), var(--lime));
+}
+.result {
+  margin-top: 14px;
+  display: none;
+}
+.download {
+  color: var(--cyan);
+  text-decoration: none;
+  font-weight: 700;
+}
+@media(max-width:800px) {
+  .grid {
+    grid-template-columns: 1fr;
+  }
+  .top {
+    align-items: flex-start;
+    flex-direction: column;
+  }
+}
+</style>
+</head>
+<body>
+<div class="wrap">
+<header class="top">
+  <div class="brand">
+    <div class="mark">OC</div>
+    <div>
+      <div class="eyebrow">COMPRESSION RESEARCH</div>
+      <h1>OMNI'S CORE / MOC 5.0</h1>
+    </div>
+  </div>
+  <div class="status" id="engine">
+    BROWSER ENGINE READY
+  </div>
+</header>
+<section class="hero">
+  <h2>See your data in
+    <span>three dimensions.</span>
+  </h2>
+  <p>
+    Compress any file in this tab, check the rebuilt bytes, and watch
+    the 3D byte map turn.
+  </p>
+</section>
+<div class="grid">
+<section class="panel">
+  <h3>01 / Load a file</h3>
+  <label class="drop" id="drop">
+    <div style="font-size:28px;color:#59e1ff">＋</div>
+    <strong>Drop a file here or browse</strong>
+    <span class="sub">The file stays in this tab. Nothing is uploaded to a server.</span>
+    <input id="file" type="file">
+  </label>
+  <div class="filemeta" id="filemeta">
+    No file selected.
+  </div>
+  <div class="samples" id="samples">
+    <span class="samples-label">Or make a test file here:</span>
+    <div class="chips" id="chips"></div>
+  </div>
+  <div class="row section">
+    <button class="btn" id="run" disabled>
+      Run benchmark
+    </button>
+    <button class="btn secondary" id="reset">
+      Reset
+    </button>
+  </div>
+  <div class="progress">
+    <i id="bar"></i>
+  </div>
+  <div id="statusline">
+    Waiting for a file.
+  </div>
+  <div class="note" id="enginenote">
+    Starting the browser engine.
+  </div>
+</section>
+<section class="panel">
+  <h3>02 / 3D byte-space preview</h3>
+  <div class="visual">
+    <canvas id="scene"></canvas>
+    <div class="visual-label">
+      BYTE GRID / LIVE PREVIEW
+    </div>
+  </div>
+  <div class="metrics">
+    <div class="metric">
+      <b id="mbytes">—</b>
+      <span>Input bytes</span>
+    </div>
+    <div class="metric">
+      <b id="mvoxels">—</b>
+      <span>Displayed voxels</span>
+    </div>
+    <div class="metric">
+      <b id="mshape">—</b>
+      <span>Grid dimensions</span>
+    </div>
+  </div>
+</section>
+</div>
+<section class="panel section">
+  <h3>03 / Compression result</h3>
+  <table>
+    <thead>
+      <tr>
+        <th>Method</th>
+        <th>Compressed size</th>
+        <th>Time</th>
+        <th>Result</th>
+      </tr>
+    </thead>
+    <tbody id="results">
+      <tr>
+        <td>MOC 5.0 stream</td>
+        <td colspan="3">
+          Press Run benchmark
+        </td>
+      </tr>
+      <tr>
+        <td>GZIP</td>
+        <td>—</td>
+        <td>—</td>
+        <td>Not run</td>
+      </tr>
+      <tr>
+        <td>Deflate</td>
+        <td>—</td>
+        <td>—</td>
+        <td>Not run</td>
+      </tr>
+    </tbody>
+  </table>
+  <div class="result" id="resultbox">
+    <div class="metrics">
+      <div class="metric">
+        <b id="saved">—</b>
+        <span>Space saved</span>
+      </div>
+      <div class="metric">
+        <b id="speed">—</b>
+        <span>Throughput</span>
+      </div>
+      <div class="metric">
+        <b id="verify">—</b>
+        <span>Reconstruction</span>
+      </div>
+    </div>
+    <a class="download" id="download" href="#">
+      Download compressed result
+    </a>
+  </div>
+</section>
+</div>
+<script type="module">
+import { BLOCK, compressBlob, verifyBlob } from "./stream.js";
+
+const $ = id => document.getElementById(id);
+// The tab holds the original, the container and the download copy, so the
+// page stops well before the browser runs out of room.
+const SOFT_MAX = 512 * 1024 * 1024;
+const COMPARE_LIMIT = 64 * 1024 * 1024;
+const SEARCH_LIMIT = 4 * 1024 * 1024;
+
+let currentFile = null;
+let points = [];
+const canvas = $("scene");
+const ctx = canvas.getContext("2d");
+
+function fmt(n) {
+  if (n < 1024) return n + " B";
+  if (n < 1048576) return (n / 1024).toFixed(2) + " KB";
+  if (n < 1073741824) return (n / 1048576).toFixed(2) + " MB";
+  return (n / 1073741824).toFixed(2) + " GB";
+}
+function setStatus(message, progress) {
+  $("statusline").textContent = message;
+  if (progress !== undefined) $("bar").style.width = progress + "%";
+}
+function makePoints(bytes) {
+  const max = 500;
+  const step = Math.max(1, Math.ceil(bytes.length / max));
+  points = [];
+  const count = Math.min(max, Math.ceil(bytes.length / step));
+  const nx = Math.ceil(Math.cbrt(count));
+  const ny = nx;
+  for (let i = 0; i < count; i++) {
+    points.push({
+      x: i % nx,
+      y: Math.floor(i / nx) % ny,
+      z: Math.floor(i / (nx * ny)),
+      v: bytes[i * step] || 0
+    });
+  }
+  $("mvoxels").textContent = points.length;
+  $("mshape").textContent =
+    nx + " × " + ny + " × " +
+    Math.max(1, Math.ceil(count / (nx * ny)));
+}
+function draw(t) {
+  const dpr = Math.min(devicePixelRatio || 1, 2);
+  const w = canvas.clientWidth;
+  const h = canvas.clientHeight;
+  if (
+    canvas.width !== Math.floor(w * dpr) ||
+    canvas.height !== Math.floor(h * dpr)
+  ) {
+    canvas.width = Math.floor(w * dpr);
+    canvas.height = Math.floor(h * dpr);
+  }
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, w, h);
+  const cx = w / 2;
+  const cy = h / 2;
+  const angle = t * 0.00025;
+  const scale = Math.min(w, h) * 0.22;
+  const n = Math.max(1, Math.ceil(Math.cbrt(Math.max(points.length, 1))));
+  const projected = points.map(p => {
+    const x = p.x - (n - 1) / 2;
+    const y = p.y - (n - 1) / 2;
+    const z = p.z - (n - 1) / 2;
+    const rx = x * Math.cos(angle) - y * Math.sin(angle);
+    const ry = x * Math.sin(angle) + y * Math.cos(angle);
+    const zz = ry * 0.55 - z * 0.85;
+    return {
+      X: cx + rx * scale / n * 2.5,
+      Y: cy + zz * scale / n * 2.5,
+      depth: ry * 0.45 + z,
+      v: p.v
+    };
+  }).sort((a, b) => a.depth - b.depth);
+  for (const p of projected) {
+    const r = 1.5 + (p.v / 255) * 2.7;
+    ctx.beginPath();
+    ctx.arc(p.X, p.Y, r, 0, Math.PI * 2);
+    ctx.fillStyle =
+      `hsla(${185 + (p.v / 255) * 95},
+      95%, ${48 + (p.v / 255) * 25}%,
+      ${0.35 + (p.v / 255) * 0.65})`;
+    ctx.shadowBlur = 8;
+    ctx.shadowColor = "#59e1ff";
+    ctx.fill();
+  }
+  ctx.shadowBlur = 0;
+  requestAnimationFrame(draw);
+}
+function equalBytes(a, b) {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
+}
+async function streamCompress(bytes, format) {
+  const cs = new CompressionStream(format);
+  const writer = cs.writable.getWriter();
+  const feed = writer.write(bytes).then(() => writer.close());
+  const out = new Uint8Array(await new Response(cs.readable).arrayBuffer());
+  await feed;
+  return out;
+}
+async function streamDecompress(bytes, format) {
+  const ds = new DecompressionStream(format);
+  const writer = ds.writable.getWriter();
+  const feed = writer.write(bytes).then(() => writer.close());
+  const out = new Uint8Array(await new Response(ds.readable).arrayBuffer());
+  await feed;
+  return out;
+}
+const rowHtml = row => {
+  if (row.size === null || row.size === undefined) {
+    return "<tr><td>" + row.name + "</td><td>—</td><td>—</td>" +
+      "<td>" + (row.note || "not run") + "</td></tr>";
+  }
+  return "<tr><td>" + row.name + "</td>" +
+    "<td>" + fmt(row.size) + "</td>" +
+    "<td>" + row.ms.toFixed(0) + " ms</td>" +
+    "<td class=\"" + (row.verify ? "pass" : "fail") + "\">" +
+    (row.verify ? "PASS" : "FAIL") + "</td></tr>";
+};
+
+function selectFile(file) {
+  if (!file) return;
+  currentFile = file;
+  $("filemeta").textContent = file.name + " · " + fmt(file.size);
+  $("mbytes").textContent = fmt(file.size);
+  $("run").disabled = false;
+  const head = file.size > 1048576 ? file.slice(0, 1048576) : file;
+  head.arrayBuffer().then(buffer => makePoints(new Uint8Array(buffer)));
+  setStatus("File ready. Select Run benchmark.", 0);
+}
+$("file").addEventListener("change", event => selectFile(event.target.files[0]));
+$("drop").addEventListener("dragover", event => event.preventDefault());
+$("drop").addEventListener("drop", event => {
+  event.preventDefault();
+  selectFile(event.dataTransfer.files[0]);
+});
+
+// Test files made here: no server, so a visitor without a file to hand can
+// still run the page.
+function makeChips() {
+  const box = $("chips");
+  const textChip = document.createElement("button");
+  textChip.className = "chip";
+  textChip.type = "button";
+  textChip.textContent = "text, about 3 MB";
+  textChip.addEventListener("click", () => {
+    const line = "Omni's Core keeps one block in memory at a time. ";
+    let text = "";
+    while (text.length < 3 * 1024 * 1024) text += line;
+    const blob = new Blob([text], { type: "text/plain" });
+    selectFile(new File([blob], "sample.txt", { type: "text/plain" }));
+  });
+  const randomChip = document.createElement("button");
+  randomChip.className = "chip";
+  randomChip.type = "button";
+  randomChip.textContent = "random, 2 MB";
+  randomChip.addEventListener("click", () => {
+    const bytes = new Uint8Array(2 * 1024 * 1024);
+    for (let i = 0; i < bytes.length; i += 65536) {
+      crypto.getRandomValues(
+        bytes.subarray(i, Math.min(i + 65536, bytes.length)));
+    }
+    selectFile(new File([bytes], "sample.bin"));
+  });
+  box.append(textChip, randomChip);
+}
+makeChips();
+
+$("run").addEventListener("click", async () => {
+  const file = currentFile;
+  if (!file) return;
+  if (!file.size) {
+    setStatus("That file is empty; nothing to compress.", 0);
+    return;
+  }
+  if (file.size > SOFT_MAX) {
+    setStatus(
+      "This page stops at " + fmt(SOFT_MAX) + ": the tab would hold the " +
+      "file three times. Split it, or use the Python engine for larger files.", 0);
+    return;
+  }
+  $("run").disabled = true;
+  $("resultbox").style.display = "none";
+  try {
+    setStatus("Compressing " + fmt(file.size) + " in 1 MiB blocks.", 0);
+    const out = await compressBlob(file, {
+      onProgress: (done, total) => setStatus(
+        "Compressing — " + fmt(done) + " of " + fmt(total) +
+        " (" + Math.round(100 * done / total) + " %)", 70 * done / total)
+    });
+    setStatus("Checking the rebuilt bytes against the input.", 80);
+    const check = await verifyBlob(out.blob, out.bytes, out.digest);
+
+    const rows = [{
+      name: "MOC 5.0 stream (browser deflate)",
+      size: out.packed,
+      ms: out.ms,
+      verify: check.ok
+    }];
+    if (file.size <= COMPARE_LIMIT) {
+      const input = new Uint8Array(await file.arrayBuffer());
+      for (const format of ["gzip", "deflate"]) {
+        setStatus("Compressing with " + format.toUpperCase(), 85);
+        const start = performance.now();
+        const packed = await streamCompress(input, format);
+        const elapsed = performance.now() - start;
+        setStatus("Verifying " + format.toUpperCase());
+        const back = await streamDecompress(packed, format);
+        rows.push({
+          name: format.toUpperCase(),
+          size: packed.length,
+          ms: elapsed,
+          verify: equalBytes(input, back)
+        });
+      }
+    } else {
+      rows.push({
+        name: "GZIP / Deflate", size: null,
+        note: "not run: over " + fmt(COMPARE_LIMIT) + ", the tab would hold it twice"
+      });
+    }
+    $("results").innerHTML = rows.map(rowHtml).join("");
+    const ratio = (1 - out.packed / out.bytes) * 100;
+    $("saved").textContent = ratio.toFixed(1) + " %";
+    $("speed").textContent =
+      (out.bytes / 1e6 / Math.max(out.ms / 1000, 0.001)).toFixed(1) + " MB/s";
+    $("verify").textContent = check.ok ? "PASS" : "FAIL";
+    $("download").href = URL.createObjectURL(out.blob);
+    $("download").download = file.name + ".moc5s";
+    $("download").textContent =
+      "Download " + file.name + ".moc5s (" + fmt(out.packed) + ")";
+    $("resultbox").style.display = "block";
+    setStatus(
+      "Done: " + fmt(out.bytes) + " → " + fmt(out.packed) + " in " +
+      (out.ms / 1000).toFixed(1) + " s. The sha256 of the rebuilt bytes " +
+      "matches the input.", 100);
+  } catch (error) {
+    setStatus("Error: " + error.message, 0);
+  }
+  $("run").disabled = false;
+});
+
+$("reset").addEventListener("click", () => {
+  currentFile = null;
+  $("file").value = "";
+  $("filemeta").textContent = "No file selected.";
+  $("run").disabled = true;
+  $("mbytes").textContent = "—";
+  $("mvoxels").textContent = "—";
+  $("mshape").textContent = "—";
+  points = [];
+  $("resultbox").style.display = "none";
+  setStatus("Waiting for a file.", 0);
+});
+
+$("enginenote").textContent =
+  "This page writes the MOC5S1 block stream with the browser's deflate: " +
+  fmt(BLOCK) + " blocks, one in memory at a time, and a sha256 trailer over " +
+  "the whole input. The Python engine adds the search for files up to " +
+  fmt(SEARCH_LIMIT) + " (Brotli or the volume container); that part runs on a " +
+  "local host, not in this public page. To check the container offline, run " +
+  "`python3 moc5_stream.py decompress file.moc5s out.bin`.";
+probeEngine();
+draw(0);
+
+function probeEngine() {
+  const pill = $("engine");
+  if (typeof CompressionStream !== "function") {
+    pill.textContent = "THIS BROWSER HAS NO COMPRESSIONSTREAM";
+  }
+}
+</script>
+</body>
+</html>

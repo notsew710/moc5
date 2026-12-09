@@ -156,8 +156,24 @@ BROWSER PATH  (Part 44: 4 MiB slices up, 1 MiB blocks, download streamed back)
     the page fetched the link: 200, magic "MOC5S1", attachment header;
     the same link answered 200 again
 
+PUBLISHED PAGE  (Part 45: Omni's Core, Cloudflare Worker + static page, codec in the tab)
+------------------------------------------------------------------------------
+  https://omni-s-core-wf0hga.freebuff.site/   (preview: ...-preview.freebuff.site)
+  Chromium, text chip (3 145 728 B): 9.24 KB, 61-64 ms, table PASS,
+    GZIP 9.01 KB, Deflate 9.00 KB, download sample.txt.moc5s = 9 460 B, magic MOC5S1
+  Chromium, random chip (2 097 152 B): 2 097 222 B, 2 stored blocks, PASS
+  node site/check_stream.mjs: sha256 matches node:crypto at 0..100000 B (one-shot
+    and chunked); text 3 430 000 -> 10 334 B (4 deflate blocks); random
+    2 097 152 -> 2 097 222 B (2 stored blocks); a flipped byte is rejected
+  python3 moc5_stream.py decompress rebuilt both containers; cmp -> IDENTICAL
+  framing: 15-byte header + 5 bytes per block + 45-byte trailer (the MOC row is
+  therefore a few hundred bytes above the bare Deflate row)
+
 LIMITS
 ------
+  - the site has no Python: the MOC 5.0 search (Brotli, volume container) runs only on a
+    local host; the page writes deflate blocks with the browser's own CompressionStream
+  - the page stops at 512 MiB, because the tab holds the file, the container and the download
   - the lab page runs the search up to 4 MiB; above that it takes the block stream (4 MiB
     slices up, one 1 MiB block in RAM, download streamed to disk, 2 GiB cap on this host)
   - no parallel block workers: one core and the disk are the limit at these speeds

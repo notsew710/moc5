@@ -235,6 +235,7 @@ codec_compare.py   sizes and speeds against the field, MOC5 timed in, host-calib
 board/             results browser: leaderboard page + live codec test (stdlib only)
 moc5_lab.html      3D lab: load a file, see the volume, sweep it, measure deflate sizes
 lab/index.html     the served lab page: drop a file, run MOC 5.0 against gzip/deflate, download
+site/              the public build: Cloudflare Worker + the browser-only page (Omni's Core)
 docs/moc5_report.md  full write-up: design, measurements, bugs found, next steps
 results/*.txt      raw output of the benchmarks (deflate, ROLZ, speed, codec comparison)
 ```
@@ -271,6 +272,18 @@ link works twice (Part 44).
 Checked in a browser on this chat's preview: 60 000 B of
 `table.csv` → 8 017 B in 7 987 ms, byte-identical, against 17.6 KB for gzip (report Part 36) — 2.2×
 smaller and three orders of magnitude slower.
+
+## The published page
+
+`https://omni-s-core-wf0hga.freebuff.site/` ("Omni's Core") is the same lab idea as a Cloudflare site:
+one Worker (`site/worker.js`) returns the static files in `site/public/`. Sites cannot run Python, so
+this page has no `/api/*`. It writes the `MOC5S1` container itself with the browser's deflate, one 1 MiB
+block at a time (`site/public/stream.js`), decodes it again and compares the sha256 trailer with the
+input's hash. The GZIP and Deflate rows use `CompressionStream` on the same bytes. The note on the page
+says that the search and the Brotli/volume containers are not part of it, and the page stops at 512 MiB
+because the tab holds the file, the container and the download. `node site/check_stream.mjs` checks the
+writer against `node:crypto`, and `python3 moc5_stream.py decompress` rebuilds its containers byte for
+byte. Report Part 45.
 
 ## The 3D lab
 

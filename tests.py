@@ -758,6 +758,30 @@ class HostileInputTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             R.decompress_lz(blob)
 
+    def test_brotli_bomb_is_bounded(self):
+        if V._brotli is None:
+            self.skipTest("brotli module not installed")
+        import brotli
+        bomb = brotli.compress(bytes(50_000_000), quality=11)   # ~50 KB -> 50 MB
+        blob = self.header(5, n=1000, gx=0, gy=0) + bomb
+        with self.assertRaises(ValueError):
+            V.decompress(blob)
+
+    def test_filtered_bomb_is_bounded(self):
+        data = bytes(4_000_000)
+        for backend in (V.BACKEND_LZMA, V.BACKEND_BROTLI):
+            if backend == V.BACKEND_BROTLI and V._brotli is None:
+                continue
+            with self.subTest(backend=backend):
+                blob = V.filtered_blob(data, V.FILTER_DELTA, backend)
+                self.assertIsNotNone(blob)
+                payload = blob[V.HEADER.size:]
+                forged = self.header(7, n=1000) + payload     # declares 1 KB
+                with self.assertRaises(ValueError):
+                    V.decompress(forged)
+                # The honest container still decodes.
+                self.assertEqual(V.decompress(blob), data)
+
     def test_stream_bomb_block_is_bounded(self):
         import hashlib
         import struct

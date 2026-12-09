@@ -555,12 +555,18 @@ def _looks_columns(data: bytes) -> bool:
 def filtered_decode(blob: bytes) -> bytes:
     magic, _mode, filter_id, backend, _dz, _a, n, gx, gy = HEADER.unpack_from(blob, 0)
     payload = blob[HEADER.size:]
+    if filter_id not in FILTER_NAMES:
+        raise ValueError(f"unknown filter {filter_id}")
+    if backend not in BACKEND_NAMES:
+        raise ValueError(f"unknown backend {backend}")
+    # The filtered stream is the input plus one length byte per field (and one
+    # field count per row) for the columns filter, so it can pass n but not
+    # twice it.  A forged body stops at that bound, as the deflate path does.
+    limit = n if filter_id != FILTER_COLUMNS else 2 * n + 1024
     if backend == BACKEND_LZMA:
-        stream = lzma.decompress(payload)
+        stream = lzma_bounded(payload, limit)
     else:
-        if _brotli is None:
-            raise ValueError("brotli container: install the brotli module to decode it")
-        stream = _brotli.decompress(payload)
+        stream = brotli_bounded(payload, limit)
     if filter_id == FILTER_DELTA:
         out = delta1_decode(stream)
     elif filter_id == FILTER_COLUMNS:
@@ -600,11 +606,50 @@ def pick_container(data: bytes, search: bytes | None = None,
     return best, tag
 
 
-def brotli_decode(payload: bytes, n: int) -> bytes:
-    """The mode 5 payload, checked against the declared length."""
+DECODE_CHUNK = 1024      # the brotli binding has no max-length argument
+
+
+def brotli_bounded(payload: bytes, limit: int) -> bytes:
+    """Brotli-decode `payload`, refusing to produce more than `limit` bytes.
+
+    `brotli.decompress` takes no max-length argument, so the body goes in
+    through a streaming decoder in small chunks and the output is checked after
+    each one.  A forged bomb therefore stops within one chunk of the declared
+    length instead of filling memory, which is what `inflate_bounded` gives the
+    deflate path.
+    """
     if _brotli is None:
         raise ValueError("brotli container: install the brotli module to decode it")
-    out = _brotli.decompress(payload)
+    dec = _brotli.Decompressor()
+    out = bytearray()
+    try:
+        for i in range(0, len(payload), DECODE_CHUNK):
+            out += dec.process(payload[i:i + DECODE_CHUNK])
+            if len(out) > limit:
+                raise ValueError(
+                    f"brotli payload expands past the declared {limit} bytes")
+    except _brotli.error as exc:
+        raise ValueError(f"damaged brotli payload: {exc}") from exc
+    if not dec.is_finished:
+        raise ValueError("truncated brotli payload")
+    return bytes(out)
+
+
+def lzma_bounded(payload: bytes, limit: int) -> bytes:
+    """LZMA-decode `payload`, refusing to produce more than `limit` bytes."""
+    dec = lzma.LZMADecompressor()
+    try:
+        out = dec.decompress(payload, limit + 1)
+    except lzma.LZMAError as exc:
+        raise ValueError(f"damaged lzma payload: {exc}") from exc
+    if len(out) > limit or not dec.eof:
+        raise ValueError(f"lzma payload expands past the declared {limit} bytes")
+    return out
+
+
+def brotli_decode(payload: bytes, n: int) -> bytes:
+    """The mode 5 payload, checked against the declared length."""
+    out = brotli_bounded(payload, n)
     if len(out) != n:
         raise ValueError(f"decoded {len(out)} bytes, expected {n}")
     return out

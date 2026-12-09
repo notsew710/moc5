@@ -4207,6 +4207,24 @@ The comparison is heavier: one Brotli pass per mode (up to 1 MiB), then LZMA on 
 - Not checked: mode 7 on files above 4 MiB (the block stream handles those), and the browsers other than
   Chromium.
 
+## Part 49 — the Brotli and filtered decoders are bounded too
+
+The hardening branch bounded the deflate path and left the other two decoders reading their whole payload
+before they compared it with the header. Two functions close that: `lzma_bounded` passes `max_length` to
+`LZMADecompressor` and fails when the stream is not finished at that point, and `brotli_bounded` feeds the
+payload through `brotli.Decompressor` in 1 KiB chunks and checks the output after each one, because the
+binding has no max-length argument. `brotli_decode` (mode 5) and `filtered_decode` (mode 7) both call them,
+with the declared length as the limit; the columns filter gets `2n + 1024`, because its stream carries a
+length byte per field and a count per row and so can pass `n`. A forged header that declares 1 KB and
+carries a 50 MB bomb now raises `ValueError` in both modes instead of allocating.
+
+### Verification
+
+- `python3 tests.py` — 56 tests, OK. Two are new in `HostileInputTests`: a Brotli bomb behind a mode 5
+  header that declares 1 KB, and a mode 7 bomb for each backend, with the honest container decoding on the
+  same run.
+- `python3 site/sync_py.py` — the site copies of `moc5_volume.py` carry the bound as well.
+
 ## Verification
 
 `python3 tests.py` — 48 tests, OK (34 s here, after Part 48). `MOC5_NO_C=1 python3 tests.py` — 38 run, 2 skipped, OK.

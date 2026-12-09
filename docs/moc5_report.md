@@ -3880,9 +3880,47 @@ data, ahead on geometric data", not "first everywhere".
 - `/api/run?fast=1` with a 60 000-byte text sample: 14 692 B, mode 5, `X-MOC-Ok: 1`.
 - The 3D rows in section 3: `results/threed_results.txt`.
 
+## Part 43. One container chooser for both CLIs
+
+Problem: after Part 42, `moc5_rc.py compress` shipped the smallest of search, deflate and Brotli, while
+`moc5_volume.py compress` still shipped the smallest of its volumetric blob and deflate. On the same file
+the two commands could write different containers, and the older one never chose Brotli.
+
+Change: the choice now lives in one function, `moc5_volume.pick_container(data, search, level)`. It
+returns `(blob, tag)` with `tag` in `"search" | "deflate" | "brotli"`, and the smallest of those three
+candidates wins; Brotli is a candidate only when its module is installed. Both CLIs call it, and so does
+`serve_bench.run`, so the lab page makes the same choice. The Brotli builder and decoder moved to
+`moc5_volume.py` with it; `moc5_rc` imports them, so there is one builder and one decoder, not two.
+
+Measured, same session, both commands on the same file:
+
+| file | bytes | `moc5_volume.py compress` | `moc5_rc.py compress` | mode |
+| --- | --- | --- | --- | --- |
+| corpus/text.bin | 161 752 | 36 992 | 36 992 | 5 (Brotli) |
+| corpus/table.csv | 157 372 | 14 623 | 14 623 | 5 (Brotli) |
+| corpus/volume3d.bin | 262 144 | 29 296 | 10 513 | 1 / 4 |
+
+The two containers are byte-identical where both lose to Brotli (text, CSV). Where a volumetric or ROLZ
+container is smaller, the two commands still differ, because their searches are different: that was always
+true and is not a container choice. Every blob in the table round-trips.
+
+Side effects, all intended:
+
+- `moc5_volume.decompress` now reads mode 5, and hands modes 3 and 4 to `moc5_rc.decompress_lz`, so either
+  CLI can decode what the other writes. Before this, `moc5_volume.py decompress` failed on a ROLZ file
+  with a zlib error.
+- Fast mode on the lab page also pays for Brotli now: a 20 000-byte text sample returns the same 5 598
+  bytes with `?fast=1` and without it, mode 5, round-tripped.
+- `moc5_volume.py compress` prints the container it chose: `[brotli]`, `[deflate]` or `[volumetric]`.
+
+Tests: 40 (2 new). `test_both_cli_paths_call_the_shared_chooser` asserts that `compress` in both modules
+go through `pick_container` and that the result round-trips. Cross-decode was measured too: the five corpus
+files, packed by each CLI and unpacked by each CLI, are 20 of 20 byte-identical round-trips. `test_chooser_ships_the_smallest_of_three_
+candidates` asserts the rule directly, with or without Brotli installed.
+
 ## Verification
 
-`python3 tests.py` — 38 tests, OK (19 s here). `MOC5_NO_C=1 python3 tests.py` — 38 run, 2 skipped, OK.
+`python3 tests.py` — 40 tests, OK (18 s here). `MOC5_NO_C=1 python3 tests.py` — 38 run, 2 skipped, OK.
 `test_size_grid_is_opt_in` now asserts that every default candidate is in the size grid (a subset test;
 the grids are no longer a prefix of one another, because the dropped candidates sit in the middle of
 the old tuple) and that no shipped candidate carries literal model 2. Its behavioural checks are

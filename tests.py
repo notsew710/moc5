@@ -467,14 +467,15 @@ class BrotliTests(unittest.TestCase):
     """Mode 5: Brotli is one more candidate, so the container can never grow."""
 
     def test_brotli_container_round_trips(self):
-        if R._brotli is None:
+        if V._brotli is None:
             self.skipTest("brotli module not installed")
-        blob = R.brotli_blob(TEXT)
-        self.assertEqual(R.HEADER.unpack_from(blob, 0)[1], R.BROTLI_MODE)
+        blob = V.brotli_blob(TEXT)
+        self.assertEqual(V.HEADER.unpack_from(blob, 0)[1], V.BROTLI_MODE)
         self.assertEqual(R.decompress_lz(blob), TEXT)
+        self.assertEqual(V.decompress(blob), TEXT)
 
     def test_container_keeps_the_smallest_candidate(self):
-        if R._brotli is None:
+        if V._brotli is None:
             self.skipTest("brotli module not installed")
         import brotli
         data = TEXT * 2
@@ -482,7 +483,34 @@ class BrotliTests(unittest.TestCase):
         self.assertEqual(R.decompress_lz(blob), data)
         self.assertLessEqual(
             len(blob),
-            len(brotli.compress(data, quality=R.BROTLI_QUALITY)) + R.HEADER.size)
+            len(brotli.compress(data, quality=V.BROTLI_QUALITY)) + R.HEADER.size)
+
+
+class ChooserTests(unittest.TestCase):
+    """One chooser, shared by both CLI paths (Part 43)."""
+
+    def test_both_cli_paths_call_the_shared_chooser(self):
+        data = TEXT[:2000]
+        real = V.pick_container
+        with mock.patch.object(V, "pick_container", wraps=real) as vol:
+            blob = V.compress(data, "delta")
+        self.assertTrue(vol.called)
+        self.assertEqual(V.decompress(blob), data)
+        with mock.patch.object(R, "pick_container", wraps=real) as rc:
+            blob = R.compress_lz(data)
+        self.assertTrue(rc.called)
+        self.assertEqual(R.decompress_lz(blob), data)
+
+    def test_chooser_ships_the_smallest_of_three_candidates(self):
+        if V._brotli is None:
+            self.skipTest("brotli module not installed")
+        data = TEXT[:2000]
+        plain = V.deflate_blob(data)
+        br = V.brotli_blob(data)
+        small = min((plain, "deflate"), (br, "brotli"), key=lambda kv: len(kv[0]))
+        self.assertEqual(V.pick_container(data, None, 9)[0], small[0])
+        bigger = V.deflate_blob(data) + b"\0" * 8   # a search blob that lost
+        self.assertEqual(V.pick_container(data, bigger, 9)[0], small[0])
 
 
 class StreamTests(unittest.TestCase):

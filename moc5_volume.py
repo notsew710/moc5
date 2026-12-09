@@ -17,7 +17,9 @@ Modes
             adapt       every 1 KiB block picks its own axis (pattern fusion)
 
 compress() always compares its result against a plain deflate fallback (mode
-2), so the container can never be larger than zlib on the same bytes.
+2) and, when the brotli module is installed, against Brotli quality 11 (mode
+5), so the container can never be larger than either one.  pick_container()
+is that one choice, and every CLI path uses it.
 
 Container (24 bytes, little endian):
     magic "MOC5"  4 | mode 1 | axis 1 | dx,dy,dz int16 6 | n uint32 4
@@ -48,6 +50,16 @@ BLOCK = 1024
 ADAPT_RAW = 3
 DIR_SCALE = 1024
 NOISE_SEED = 2026
+
+# Container modes that carry no transform of their own.  Mode 2 is deflate on
+# the raw bytes, mode 5 is a bare Brotli payload (Part 42).  Brotli is optional.
+BROTLI_MODE = 5
+BROTLI_QUALITY = 11
+
+try:                      # optional: one more candidate for the container
+    import brotli as _brotli
+except Exception:         # pragma: no cover - the module is optional
+    _brotli = None
 
 
 # --------------------------------------------------------------------------
@@ -351,8 +363,51 @@ def compress(
     blob = head + extra + zlib.compress(transformed, level)
     if not fallback:
         return blob
-    plain = HEADER.pack(MAGIC, 2, 0, 0, 0, 0, n, 0, 0) + zlib.compress(data, level)
-    return blob if len(blob) <= len(plain) else plain
+    return pick_container(data, blob, level)[0]
+
+
+def deflate_blob(data: bytes, level: int = 9) -> bytes:
+    """Container mode 2: deflate on the raw bytes, no transform."""
+    return HEADER.pack(MAGIC, 2, 0, 0, 0, 0, len(data), 0, 0) + zlib.compress(data, level)
+
+
+def brotli_blob(data: bytes, quality: int = BROTLI_QUALITY) -> bytes | None:
+    """Container mode 5: a bare Brotli payload, or None when brotli is absent."""
+    if _brotli is None:
+        return None
+    return (HEADER.pack(MAGIC, BROTLI_MODE, 0, 0, 0, 0, len(data), 0, 0)
+            + _brotli.compress(data, quality=quality))
+
+
+PICK_SEARCH, PICK_DEFLATE, PICK_BROTLI = "search", "deflate", "brotli"
+
+
+def pick_container(data: bytes, search: bytes | None = None,
+                  level: int = 9) -> tuple[bytes, str]:
+    """The one container choice: every CLI path calls this (Part 43).
+
+    The candidates are the search's own container, a plain deflate container
+    and, when the brotli module is installed, Brotli at quality 11.  The
+    smallest ships, so the container is never larger than deflate or Brotli
+    alone.  Returns (blob, tag) with tag in ("search", "deflate", "brotli").
+    """
+    best, tag = deflate_blob(data, level), PICK_DEFLATE
+    if search is not None and len(search) < len(best):
+        best, tag = search, PICK_SEARCH
+    br = brotli_blob(data)
+    if br is not None and len(br) < len(best):
+        best, tag = br, PICK_BROTLI
+    return best, tag
+
+
+def brotli_decode(payload: bytes, n: int) -> bytes:
+    """The mode 5 payload, checked against the declared length."""
+    if _brotli is None:
+        raise ValueError("brotli container: install the brotli module to decode it")
+    out = _brotli.decompress(payload)
+    if len(out) != n:
+        raise ValueError(f"decoded {len(out)} bytes, expected {n}")
+    return out
 
 
 def decompress(blob: bytes) -> bytes:
@@ -361,6 +416,11 @@ def decompress(blob: bytes) -> bytes:
     magic, mode, axis, dx, dy, dz, n, gx, gy = HEADER.unpack_from(blob, 0)
     if magic != MAGIC:
         raise ValueError("not a MOC5 container")
+    if mode == BROTLI_MODE:
+        return brotli_decode(blob[HEADER.size:], n)
+    if mode in (3, 4):                 # the ROLZ container lives in moc5_rc
+        from moc5_rc import decompress_lz
+        return decompress_lz(blob)
     skip = -(-n // BLOCK) if (mode == 1 and axis == 5) else 0
     choices = blob[HEADER.size : HEADER.size + skip]
     payload = zlib.decompress(blob[HEADER.size + skip :])
@@ -624,8 +684,10 @@ def main(argv: list[str]) -> int:
         blob = compress(data, args.mode, args.axis, args.az, args.el,
                         args.nx, args.ny, args.level)
         open(args.dst, "wb").write(blob)
+        tag = {BROTLI_MODE: "brotli", 2: "deflate"}.get(
+            HEADER.unpack_from(blob, 0)[1], "volumetric")
         print(f"{len(data)} -> {len(blob)} bytes "
-              f"({100 * (1 - len(blob) / max(1, len(data))):.1f}% smaller)")
+              f"({100 * (1 - len(blob) / max(1, len(data))):.1f}% smaller) [{tag}]")
     elif args.cmd == "decompress":
         blob = open(args.src, "rb").read()
         out = decompress(blob)

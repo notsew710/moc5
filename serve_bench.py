@@ -53,24 +53,21 @@ def run(data: bytes, grid: str = "default", top: int = 1, jobs: int = 1,
         fast: bool = False) -> dict:
     n = len(data)
     zblob = zlib.compress(data, 9)
-    plain = M.HEADER.pack(M.MAGIC, 2, 0, 0, 0, 0, n, 0, 0) + zblob
     spend: dict = {}
     t0 = time.perf_counter()
     entry = M.lz_best_file(data, top, M.GRIDS[grid], level=9, spend=spend,
                            jobs=max(1, min(jobs, 8)), fast=fast)[0]
     enc = time.perf_counter() - t0
     skipped = entry is None
-    if entry is None or len(entry[0]) > len(plain):
-        blob, chosen = plain, "deflate fallback"
-        axis = shape = shifts = None
-    else:
-        blob, (od, sb, lit, mm), shifts, (ax, gx, gy) = entry
+    blob, tag = M.pick_container(data, None if entry is None else entry[0], 9)
+    if tag == M.PICK_SEARCH:
+        _b, (od, sb, lit, mm), shifts, (ax, gx, gy) = entry
         chosen = f"ROLZ order {od}, {1 << sb} slots, literal model {lit}, min match {mm}"
         axis = "raw" if ax == M.AXIS_NONE else M.AXES[ax]
         shape = f"{gx}x{gy}" if gx else "-"
-    br = M.brotli_blob(data)
-    if br is not None and len(br) < len(blob):
-        blob, chosen = br, f"brotli q{M.BROTLI_QUALITY}"
+    else:
+        chosen = (f"brotli q{M.BROTLI_QUALITY}" if tag == M.PICK_BROTLI
+                  else "deflate fallback")
         axis = shape = shifts = None
     t1 = time.perf_counter()
     out = M.decompress_lz(blob)

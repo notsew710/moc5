@@ -265,10 +265,10 @@ td.fail {
   margin-top: 14px;
   display: none;
 }
-.download {
-  color: var(--cyan);
-  text-decoration: none;
-  font-weight: 700;
+.savehint {
+  margin-top: 10px;
+  color: var(--muted);
+  font-size: 12px;
 }
 @media(max-width:800px) {
   .grid {
@@ -409,9 +409,12 @@ td.fail {
         <span>Reconstruction</span>
       </div>
     </div>
-    <a class="download" id="download" href="#">
-      Download compressed result
-    </a>
+    <button class="btn" id="save" type="button" disabled>
+      Save result
+    </button>
+    <div class="savehint" id="savehint">
+      The save dialog writes the compressed file where you choose.
+    </div>
   </div>
 </section>
 </div>
@@ -426,6 +429,8 @@ const COMPARE_LIMIT = 64 * 1024 * 1024;
 const SEARCH_LIMIT = 4 * 1024 * 1024;
 
 let currentFile = null;
+let savedBlob = null;
+let savedName = "result.moc5s";
 let points = [];
 const canvas = $("scene");
 const ctx = canvas.getContext("2d");
@@ -647,10 +652,11 @@ $("run").addEventListener("click", async () => {
     $("speed").textContent =
       (out.bytes / 1e6 / Math.max(out.ms / 1000, 0.001)).toFixed(1) + " MB/s";
     $("verify").textContent = check.ok ? "PASS" : "FAIL";
-    $("download").href = URL.createObjectURL(out.blob);
-    $("download").download = file.name + ".moc5s";
-    $("download").textContent =
-      "Download " + file.name + ".moc5s (" + fmt(out.packed) + ")";
+    savedBlob = out.blob;
+    savedName = file.name + ".moc5s";
+    $("save").textContent =
+      "Save " + savedName + " (" + fmt(out.packed) + ")";
+    $("save").disabled = false;
     $("resultbox").style.display = "block";
     setStatus(
       "Done: " + fmt(out.bytes) + " → " + fmt(out.packed) + " in " +
@@ -662,8 +668,54 @@ $("run").addEventListener("click", async () => {
   $("run").disabled = false;
 });
 
+// Save: the file picker writes the container straight to the folder the user
+// chooses.  Where that is not available (Firefox, Safari, a sandboxed frame),
+// fall back to an ordinary download.
+async function saveResult() {
+  if (!savedBlob) return;
+  const size = fmt(savedBlob.size);
+  if (window.showSaveFilePicker) {
+    let handle = null;
+    try {
+      handle = await window.showSaveFilePicker({ suggestedName: savedName });
+    } catch (error) {
+      if (error.name === "AbortError") {
+        setStatus("Save cancelled. The result is still here; press Save again.", 100);
+        return;
+      }
+      handle = null;          // blocked here: use the download path below
+    }
+    if (handle) {
+      try {
+        const writable = await handle.createWritable();
+        await writable.write(savedBlob);
+        await writable.close();
+        setStatus("Saved " + savedName + " (" + size + ") to the folder you chose.", 100);
+      } catch (error) {
+        setStatus("Could not write the file: " + error.message, 100);
+      }
+      return;
+    }
+  }
+  const url = URL.createObjectURL(savedBlob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = savedName;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 60000);
+  setStatus(
+    "Asked the browser to save " + savedName + " (" + size + "). Look in " +
+    "your downloads. If nothing arrives, press Save again.", 100);
+}
+$("save").addEventListener("click", saveResult);
+
 $("reset").addEventListener("click", () => {
   currentFile = null;
+  savedBlob = null;
+  $("save").disabled = true;
+  $("save").textContent = "Save result";
   $("file").value = "";
   $("filemeta").textContent = "No file selected.";
   $("run").disabled = true;
@@ -672,6 +724,8 @@ $("reset").addEventListener("click", () => {
   $("mshape").textContent = "—";
   points = [];
   $("resultbox").style.display = "none";
+  $("savehint").textContent =
+    "The save dialog writes the compressed file where you choose.";
   setStatus("Waiting for a file.", 0);
 });
 

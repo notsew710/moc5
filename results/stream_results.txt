@@ -168,6 +168,9 @@ PUBLISHED PAGE  (Part 45: Omni's Core, Cloudflare Worker + static page, codec in
   python3 moc5_stream.py decompress rebuilt both containers; cmp -> IDENTICAL
   framing: 15-byte header + 5 bytes per block + 45-byte trailer (the MOC row is
   therefore a few hundred bytes above the bare Deflate row)
+  save button: "Save sample.txt.moc5s (9.24 KB)"; stubbed picker got 9 460 B
+    under that name; without the picker the browser fired a download with the
+    same name (preview and production)
 
 LIMITS
 ------

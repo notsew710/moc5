@@ -283,7 +283,8 @@ input's hash. The GZIP and Deflate rows use `CompressionStream` on the same byte
 says that the search and the Brotli/volume containers are not part of it, and the page stops at 512 MiB
 because the tab holds the file, the container and the download. `node site/check_stream.mjs` checks the
 writer against `node:crypto`, and `python3 moc5_stream.py decompress` rebuilds its containers byte for
-byte. Report Part 45.
+byte. A Save button writes the container through the browser's save dialog, or falls back to a plain
+download where the dialog is not available. Report Part 45.
 
 ## The 3D lab
 

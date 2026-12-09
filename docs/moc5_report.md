@@ -4036,9 +4036,23 @@ trailer.
   both verify, and a container with one flipped byte is rejected.
 - both containers were rebuilt by `python3 moc5_stream.py decompress` and `cmp` reported identical.
 
+### 4. Saving the result
+
+The first build had only a download link. The page now has a Save button that names the file
+(`<input>.moc5s`) and its size. It calls `showSaveFilePicker` where the browser has it, so the user picks
+the folder and the page writes the blob through `createWritable`; a cancel leaves the result in place.
+Where the picker is missing or blocked (Firefox, Safari, a sandboxed frame), it falls back to an
+`<a download>` click and says to look in the downloads folder. The blob stays in the tab until Reset or
+another run.
+
 ### Verification
 
-- `sites inspect` on production: `deployed_at 2026-12-09T18:37:41Z`, `published: true`.
+- Chromium on the preview and on production: the button read `Save sample.txt.moc5s (9.24 KB)`; with a
+  stubbed picker the write received the name `sample.txt.moc5s` and 9 460 bytes; with the picker removed
+  the browser fired a download with the same name.
+- Not checked: a real save dialog (the picker was stubbed in the test), Firefox or Safari, and a save of
+  a large container.
+- `sites inspect` on production: `deployed_at 2026-12-09T18:44:24Z`, `published: true`.
 - Chromium on the production URL: the text chip and the random chip both ran, both PASS, the download
   link held a real `MOC5S1` stream.
 - Not checked: Safari or Firefox, a file near the 512 MiB cap, a file picked from the native dialog

@@ -11,11 +11,16 @@ past the header" must always hold.
 
 from __future__ import annotations
 
+import http.client
+import json
 import os
 import random
 import sys
+import tempfile
+import threading
 import unittest
 import zlib
+from pathlib import Path
 from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -572,6 +577,83 @@ class StreamTests(unittest.TestCase):
         open(mid, "wb").write(bytes(bad))
         with self.assertRaises(ValueError):
             S.decompress_stream(mid, out)
+
+
+class UploadStreamApiTests(unittest.TestCase):
+    """The lab page's large-file path over real HTTP (Part 44): 4 MiB upload
+    slices, the block stream, and a download that streams the container back."""
+
+    def setUp(self):
+        import http.server
+        import serve_bench
+        self.api = serve_bench
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.addCleanup(setattr, serve_bench, "UPLOAD_DIR", serve_bench.UPLOAD_DIR)
+        serve_bench.UPLOAD_DIR = Path(self.tmp.name)
+        self.srv = http.server.ThreadingHTTPServer(
+            ("127.0.0.1", 0), serve_bench.Handler)
+        self.srv.daemon_threads = True
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+        self.addCleanup(self.srv.server_close)
+        self.addCleanup(self.srv.shutdown)
+        self.port = self.srv.server_address[1]
+
+    def request(self, method, path, body=None):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=180)
+        try:
+            conn.request(method, path, body=body)
+            res = conn.getresponse()
+            return res.status, res.headers, res.read()
+        finally:
+            conn.close()
+
+    def test_chunked_upload_streams_back_a_working_container(self):
+        data = (TEXT * 250)[:3 << 20]
+        self.assertGreater(len(data), 2 << 20)
+        sid = "ab" * 16
+        half = len(data) // 2
+        for piece, last in ((data[:half], False), (data[half:], True)):
+            status, _h, body = self.request(
+                "POST", f"/api/upload?sid={sid}&last={'1' if last else '0'}", piece)
+            self.assertEqual(status, 200)
+            self.assertEqual(json.loads(body)["bytes"],
+                             len(data) if last else half)
+        status, _h, body = self.request(
+            "POST", f"/api/stream?sid={sid}&name=big.bin")
+        self.assertEqual(status, 200, body[:200])
+        res = json.loads(body)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["bytes"], len(data))
+        self.assertEqual(res["block"], self.api.STREAM_BLOCK)
+        status, headers, blob = self.request("GET", res["download"])
+        self.assertEqual(status, 200)
+        self.assertEqual(int(headers["Content-Length"]), len(blob))
+        self.assertEqual(len(blob), res["packed"])
+        mid = os.path.join(self.tmp.name, "d.moc5s")
+        out = os.path.join(self.tmp.name, "d.bin")
+        open(mid, "wb").write(blob)
+        S.decompress_stream(mid, out)
+        self.assertEqual(open(out, "rb").read(), data)
+        # the link stays usable for a second download
+        again = self.request("GET", res["download"])
+        self.assertEqual(again[0], 200)
+        self.assertEqual(again[2], blob)
+
+    def test_a_sid_can_never_be_a_path(self):
+        for bad in ("../etc", "A" * 32, "0" * 31, "0" * 33):
+            with self.subTest(sid=bad):
+                status, _h, _b = self.request(
+                    "POST", f"/api/upload?sid={bad}&last=1", b"x")
+                self.assertEqual(status, 400)
+                status, _h, _b = self.request(
+                    "POST", f"/api/stream?sid={bad}&name=a.bin")
+                self.assertEqual(status, 400)
+
+    def test_stream_needs_an_upload(self):
+        status, _h, _b = self.request(
+            "POST", f"/api/stream?sid={'cd' * 16}&name=a.bin")
+        self.assertEqual(status, 404)
 
 
 if __name__ == "__main__":

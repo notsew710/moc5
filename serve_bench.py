@@ -17,28 +17,77 @@ headers, so a page that wants the compressed file does not pay for the search
 twice.
 
 Search time grows with the file: about 30 s per 150 KB on the default grid on a
-laptop-class core, so the upload cap is deliberately small.  A truncated upload
-is refused rather than timed, because "byte-identical" on half a file is a lie.
+laptop-class core, so `/api/run` keeps a 4 MiB cap.  A truncated upload is
+refused rather than timed, because "byte-identical" on half a file is a lie.
+
+Bigger files take a second path, the one the lab page uses above 4 MiB:
+
+    POST /api/upload?sid=<32 hex>&last=0|1  body: one slice, append to <sid>.part
+    POST /api/stream?sid=<32 hex>&name=...  compress that upload, reply JSON
+    GET  /api/download?sid=<32 hex>&name=...  stream the container to the client
+
+The stream endpoint runs `moc5_stream.compress_stream` (1 MiB blocks, deflate
+per block), decodes the result to check the trailer hash, and answers with the
+measurements and a download link.  The download sends the file in 256 KiB
+writes, so neither the server nor the browser holds the whole file in memory.
+Finished containers and abandoned uploads are deleted after an hour.
 """
 from __future__ import annotations
 
 import argparse
 import json
 import platform
+import re
 import time
 import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, unquote, urlparse
+from urllib.parse import parse_qs, quote, unquote, urlparse
 
 import moc5_rc as M
+import moc5_stream as S
 
 MAX_BYTES = 4 << 20            # ~13 minutes of search at the top end: a demo cap
 READ_TIMEOUT = 120             # a client that stalls mid-body must not hold a thread
+STREAM_BLOCK = 1 << 20         # the block stream keeps one block in RAM (Part 44)
+CHUNK_MAX = 8 << 20            # one upload request; the lab page sends 4 MiB slices
+STREAM_MAX = 2 << 30           # this host has about 7 GB of scratch disk
+UPLOAD_DIR = Path(__file__).resolve().parent / "runs" / "uploads"
+UPLOAD_KEEP = 3600             # seconds an abandoned upload may stay on disk
+SID_RE = re.compile(r"[0-9a-f]{32}")
 LAB = Path(__file__).resolve().parent / "lab" / "index.html"
 ROOT = Path(__file__).resolve().parent
 SAMPLE_DIRS = ("corpus", "holdout")     # only these two, never a path from a client
 SAMPLE_LIMIT = 60_000         # prefix served by default: seconds, not minutes, to compress
+
+
+def sid_of(q: dict) -> str | None:
+    """The upload id, or None.  A fixed hex shape means no path can be built
+    from it, so a client cannot aim the upload or download at another file."""
+    sid = q.get("sid", [""])[0]
+    return sid if SID_RE.fullmatch(sid) else None
+
+
+def safe_name(name: str, default: str = "file.moc5s") -> str:
+    """A download name that is safe in a header and on a disk."""
+    clean = re.sub(r"[^A-Za-z0-9._-]", "_", name)[:80].strip("._")
+    return clean or default
+
+
+def clean_uploads(now: float | None = None, keep: float = UPLOAD_KEEP) -> int:
+    """Delete abandoned uploads and finished containers.  Returns the count."""
+    if not UPLOAD_DIR.is_dir():
+        return 0
+    now = time.time() if now is None else now
+    gone = 0
+    for p in UPLOAD_DIR.iterdir():
+        try:
+            if p.is_file() and now - p.stat().st_mtime > keep:
+                p.unlink()
+                gone += 1
+        except OSError:
+            pass                              # a client may be writing it now
+    return gone
 
 
 def search_seconds(spend: dict) -> float:
@@ -126,6 +175,8 @@ def engine_info() -> dict:
                   for name, grids in M.GRIDS.items()},
         "c_core": bool(M._lit_c_lib()),
         "max_bytes": MAX_BYTES,
+        "stream_block": STREAM_BLOCK,
+        "stream_max": STREAM_MAX,
     }
 
 
@@ -285,6 +336,113 @@ class Handler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError):
             pass                     # the client left; nothing to report to it
 
+    def _send_file(self, path: Path, name: str) -> None:
+        """Stream a finished container to the client, then delete it.
+
+        Content-Length is known before the first byte, so the browser shows
+        its own progress bar and writes straight to disk; this process reads
+        256 KiB at a time.
+        """
+        size = path.stat().st_size
+        self.send_response(200)
+        self.send_header("Content-Type", "application/octet-stream")
+        self.send_header("Content-Length", str(size))
+        self.send_header("Content-Disposition", f'attachment; filename="{name}"')
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Expose-Headers", "Content-Disposition")
+        self.end_headers()
+        try:
+            with open(path, "rb") as fi:
+                while True:
+                    chunk = fi.read(1 << 18)
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+        except (BrokenPipeError, ConnectionResetError):
+            pass                              # the download was cancelled
+        # The container stays for UPLOAD_KEEP seconds, so a blocked or
+        # cancelled download can be started again from the same link.
+
+    def _upload(self, q: dict) -> None:
+        """Append one slice of a large upload to its temp file."""
+        clean_uploads()                       # bounded disk, no timer needed
+        sid = sid_of(q)
+        if sid is None:
+            return self._send(400, b"bad sid: expected 32 hex characters", "text/plain")
+        length = int(self.headers.get("Content-Length") or 0)
+        if length <= 0:
+            return self._send(400, b"empty upload slice", "text/plain")
+        if length > CHUNK_MAX:
+            self.close_connection = True
+            return self._send(413, f"slice larger than {CHUNK_MAX} bytes".encode(),
+                              "text/plain")
+        part = UPLOAD_DIR / f"{sid}.part"
+        have = part.stat().st_size if part.is_file() else 0
+        if have + length > STREAM_MAX:
+            self.close_connection = True
+            return self._send(413, f"upload larger than {STREAM_MAX} bytes".encode(),
+                              "text/plain")
+        data = self.rfile.read(length)
+        if len(data) != length:
+            return self._send(400, f"short slice: got {len(data)} of {length} bytes",
+                              "text/plain")
+        UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+        with open(part, "ab") as fo:
+            fo.write(data)
+        self._send(200, json.dumps({"bytes": have + len(data)}).encode(),
+                   "application/json")
+
+    def _stream(self, q: dict) -> None:
+        """Compress a finished upload block by block, check it, offer it."""
+        clean_uploads()
+        sid = sid_of(q)
+        if sid is None:
+            return self._send(400, b"bad sid: expected 32 hex characters", "text/plain")
+        src = UPLOAD_DIR / f"{sid}.part"
+        if not src.is_file():
+            return self._send(404, b"no upload for that id", "text/plain")
+        name = safe_name(q.get("name", ["upload.bin"])[0], "upload.bin")
+        dst = UPLOAD_DIR / f"{sid}.moc5s"
+        back = UPLOAD_DIR / f"{sid}.back"
+        try:
+            t0 = time.perf_counter()
+            res = S.compress_stream(src, dst, block=STREAM_BLOCK, level=6)
+            enc = time.perf_counter() - t0
+            t1 = time.perf_counter()
+            S.decompress_stream(dst, back)    # the trailer hash covers the input
+            dec = time.perf_counter() - t1
+            total = res["bytes"]
+            packed = dst.stat().st_size
+            out = {
+                "bytes": total,
+                "packed": packed,
+                "ratio": 100.0 * (1 - packed / total) if total else 0.0,
+                "enc_s": enc,
+                "dec_s": dec,
+                "enc_mbs": total / enc / 1e6 if enc > 0 else 0.0,
+                "dec_mbs": total / dec / 1e6 if dec > 0 else 0.0,
+                "block": STREAM_BLOCK,
+                "blocks": {str(k): v for k, v in res["blocks"].items()},
+                "config": f"block stream, deflate level 6, {STREAM_BLOCK} byte blocks",
+                "ok": True,
+                "name": name + ".moc5s",
+                "download": "/api/download?" + f"sid={sid}&name={quote(name + '.moc5s')}",
+            }
+        except Exception as exc:              # report, do not 500 blindly
+            for p in (dst, back, src):
+                try:
+                    p.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            return self._send(500, f"stream error: {exc}".encode(), "text/plain")
+        try:
+            src.unlink()                      # the input is no longer needed
+            back.unlink()
+        except OSError:
+            pass
+        self._send(200, json.dumps(out).encode(), "application/json")
+
     def do_OPTIONS(self):
         self.send_response(204)
         self.send_header("Access-Control-Allow-Origin", "*")
@@ -307,6 +465,14 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200, json.dumps(engine_info()).encode(), "application/json")
         elif path == "/api/samples":
             self._send(200, json.dumps({"files": samples()}).encode(), "application/json")
+        elif path == "/api/download":
+            q = parse_qs(urlparse(self.path).query)
+            sid = sid_of(q)
+            p = UPLOAD_DIR / f"{sid}.moc5s" if sid else None
+            if p is None or not p.is_file():
+                return self._send(404, b"no container for that id", "text/plain")
+            name = safe_name(q.get("name", ["file.moc5s"])[0])
+            self._send_file(p, name)
         elif path.startswith("/api/samples/"):
             p = sample_path(path[len("/api/samples/"):])
             if p is None:
@@ -322,14 +488,20 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         u = urlparse(self.path)
+        q = parse_qs(u.query)
+        if u.path == "/api/upload":
+            return self._upload(q)
+        if u.path == "/api/stream":
+            return self._stream(q)
         if u.path != "/api/run":
             return self._send(404, b"not found", "text/plain")
-        q = parse_qs(u.query)
         length = int(self.headers.get("Content-Length") or 0)
         if length <= 0:
             return self._send(400, b"empty upload: nothing to compress", "text/plain")
         if length > MAX_BYTES:
-            return self._send(413, b"file larger than 4 MiB", "text/plain")
+            self.close_connection = True
+            return self._send(413, b"file larger than 4 MiB: use /api/upload "
+                              b"and /api/stream for bigger files", "text/plain")
         data = self.rfile.read(length)
         if len(data) != length:      # aborted upload: never certify half a file
             return self._send(400, f"short upload: got {len(data)} of {length} bytes",
@@ -379,6 +551,7 @@ def main(argv=None) -> int:
     ap.add_argument("--port", type=int, default=8000)
     ap.add_argument("--host", default="0.0.0.0")
     args = ap.parse_args(argv)
+    clean_uploads()                           # leftovers from an earlier run
     srv = ThreadingHTTPServer((args.host, args.port), Handler)
     srv.daemon_threads = True
     print(f"moc5 bench on http://{args.host}:{args.port}", flush=True)

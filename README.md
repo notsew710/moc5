@@ -263,6 +263,11 @@ bytes, and one table with MOC 5.0 next to GZIP and Deflate on the same file. The
 container with its measurements in `X-MOC-*` headers so the search is paid for once. The browser's own
 codecs run locally through `CompressionStream`. If the frame blocks the file dialog, the page lists the
 engine's corpus and loads one of those files with `fetch`, so a file can still be chosen (Part 38).
+Files above 4 MiB skip the search — it needs the whole file in RAM and minutes per 150 KB — and take
+the block stream instead: the page sends 4 MiB slices to `POST /api/upload`, gets the measurements back
+from `POST /api/stream`, and the download link `GET /api/download` streams the container to disk, so
+neither the tab nor the server holds the whole file; the container stays on disk for an hour, so the
+link works twice (Part 44).
 Checked in a browser on this chat's preview: 60 000 B of
 `table.csv` → 8 017 B in 7 987 ms, byte-identical, against 17.6 KB for gzip (report Part 36) — 2.2×
 smaller and three orders of magnitude slower.

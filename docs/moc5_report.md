@@ -3748,8 +3748,8 @@ file would need 500 GB of disk and no disk here has it, so 1 GiB is the largest 
 
 ### 4. What is not here yet
 
-- The lab page still caps at 4 MiB. A browser path for big files needs a chunked upload and a streaming
-download, because the page reads the file into an `ArrayBuffer` before it posts it.
+- ~~The lab page still caps at 4 MiB.~~ Done in Part 44: above 4 MiB the page now sends 4 MiB slices to
+  `/api/upload`, compresses the upload block by block, and streams the container back from `/api/download`.
 - No parallel block workers. On two vCPUs with deflate at 32 MB/s the disk and one core are the limit, so
   a pool would need measuring before it ships.
 - Sizes past 4 GiB are handled by construction (u64 counters, sequential reads) but not measured.
@@ -3917,6 +3917,75 @@ Tests: 40 (2 new). `test_both_cli_paths_call_the_shared_chooser` asserts that `c
 go through `pick_container` and that the result round-trips. Cross-decode was measured too: the five corpus
 files, packed by each CLI and unpacked by each CLI, are 20 of 20 byte-identical round-trips. `test_chooser_ships_the_smallest_of_three_
 candidates` asserts the rule directly, with or without Brotli installed.
+
+## Part 44. Large files in the browser: chunked upload, block stream, streamed download
+
+Part 41 gave the engine a block stream, but the lab page still read the whole file into an
+`ArrayBuffer` and posted it to `/api/run`, which refuses anything over 4 MiB. So big files worked only
+from the command line. This part adds the browser path.
+
+### 1. Three endpoints
+
+    POST /api/upload?sid=<32 hex>&last=0|1   body: one slice, appended to <sid>.part
+    POST /api/stream?sid=<32 hex>&name=...   compress that upload, reply JSON
+    GET  /api/download?sid=<32 hex>&name=... stream the container to the client
+
+The page sends 4 MiB slices and shows the uploaded count. `/api/stream` runs
+`moc5_stream.compress_stream` with 1 MiB blocks and deflate level 6 per block, decodes the result with
+`moc5_stream.decompress_stream` — whose trailer hash covers the input — and answers with the sizes, the
+encode and verify seconds, the block counts and a download link. The download sends the file in 256 KiB
+writes with `Content-Length` and `Content-Disposition`, so the browser shows its own progress and writes
+straight to disk.
+
+The 4 MiB search path is unchanged and the page keeps it for small files, where the search wins on size.
+Above 4 MiB the page switches to the block stream, reads only the first MiB for the 3D preview, and
+skips the browser GZIP/Deflate rows, because a tab would hold the file twice.
+
+### 2. Limits, stated on the page
+
+- 2 GiB per upload: this host has about 7 GB of scratch disk, so a higher cap would fail on the disk, not
+  in the codec. The page prints the cap from `/api/engine`.
+- One 8 MiB slice per request at most (`CHUNK_MAX`), one 1 MiB block in RAM.
+- The upload id must be 32 lowercase hex characters and the download name is reduced to `[A-Za-z0-9._-]`,
+  so a client cannot name a file outside `runs/uploads/`.
+- Finished containers and abandoned uploads are deleted after an hour; `clean_uploads()` runs at startup
+  and at the start of each upload and stream request.
+- The download link stays usable for that hour, so a blocked or cancelled download can be started again.
+
+### 3. Measured
+
+64 MiB of `corpus/text.bin` repeated (`67 108 864 B`), 16 slices of 4 MiB, through the running server:
+
+| step | result |
+| :--- | :--- |
+| chunked upload | 67 108 864 B in 16 slices, 0.1 s (loopback) |
+| block stream | 18 044 002 B (73.1 % smaller), 64 blocks, all deflate, 3.8 s encode (17.7 MB/s) |
+| verify | `decompress_stream` 0.5 s, trailer hash ok |
+| download | HTTP 200, `Content-Length` 18 044 002, all bytes received |
+| round trip | decoded file equal to the input, byte for byte |
+
+The same path in Chromium through the preview proxy, with a 6 291 456-byte file selected in the file
+input and Run clicked:
+
+- status line: `Done: 6.00 MB → 1.61 MB in 0.2 s, round trip checked`
+- table: `MOC 5.0 block stream` 1.61 MB, 213 ms, PASS; GZIP/Deflate marked not run, as designed
+- the page fetched the download link: HTTP 200, 1 691 446 bytes, magic `MOC5S1\n`,
+  `attachment; filename="big6.bin.moc5s"`; a second fetch of the same link also 200 with the same size
+- the automatic download fired in the browser with the file name `big6.bin.moc5s`
+
+The 4 MiB path still works through the same page and server: a 60 000-byte text sample returned 14 692 B,
+`brotli q11`, `X-MOC-Ok: 1`.
+
+### Verification
+
+- `python3 tests.py` — 43 tests, OK (31 s here), three of them new in `UploadStreamApiTests`, which start
+the real handler on port 0 and speak HTTP: a 3 MiB upload in two slices, the block stream, the download,
+a decode of the downloaded bytes back to the input, a second download of the same link, bad ids refused,
+and a stream request with no upload answered 404.
+- The table above is one run each of the live server and the browser; sizes depend on the file, so they
+  are recorded, not asserted.
+- `MOC5_NO_C=1 python3 tests.py` was not re-run for this part: no codec file changed, only `serve_bench.py`,
+  the lab page, the tests and the docs.
 
 ## Verification
 

@@ -144,8 +144,21 @@ PART 42: BROTLI AS A CANDIDATE (mode 5), AND THE 3D SET
     raw-axis literal sweep               best arm 42122 B, worse than the
                                          shipped 40473 B
 
+BROWSER PATH  (Part 44: 4 MiB slices up, 1 MiB blocks, download streamed back)
+----------------------------------------------------------------------------
+  64 MiB of text (67108864 B), 16 slices, through the live server on :3000
+    upload    67108864 B in 0.1 s (loopback)
+    packed    18044002 B (73.1% smaller), 64 blocks, all deflate, 3.8 s
+    verify    decompress_stream 0.5 s, trailer hash ok
+    download  HTTP 200, Content-Length 18044002, decoded file byte-identical
+  Chromium through the preview proxy, 6291456 B file picked on the page
+    1.61 MB (73.1%), 213 ms, table PASS, downloaded big6.bin.moc5s
+    the page fetched the link: 200, magic "MOC5S1", attachment header;
+    the same link answered 200 again
+
 LIMITS
 ------
-  - the lab page still caps an upload at 4 MiB (it reads the file into an ArrayBuffer)
+  - the lab page runs the search up to 4 MiB; above that it takes the block stream (4 MiB
+    slices up, one 1 MiB block in RAM, download streamed to disk, 2 GiB cap on this host)
   - no parallel block workers: one core and the disk are the limit at these speeds
   - past 4 GiB is handled by construction (u64 counters, sequential reads), not measured

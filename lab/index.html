@@ -323,7 +323,8 @@ td.fail {
   <label class="drop" id="drop">
     <div style="font-size:28px;color:#59e1ff">＋</div>
     <strong>Drop a file here or browse</strong>
-    <span class="sub">The bytes are sent to the engine on this host, nothing else.</span>
+    <span class="sub">The bytes are sent to the engine on this host, nothing else.
+      Files over 4 MiB go up in 4 MiB slices and are compressed block by block.</span>
     <input id="file" type="file">
   </label>
   <div class="filemeta" id="filemeta">
@@ -568,6 +569,9 @@ async function streamDecompress(bytes, format) {
   await close;
   return new Uint8Array(output);
 }
+// Files over this size take the block-stream path: the search needs the whole
+// file in RAM and minutes per 150 KB, so it stops here.
+const SEARCH_LIMIT = 4 * 1048576;
 // The Python engine, reached over HTTP on the host serving this page.
 async function probeEngine() {
   const pill = $("engine");
@@ -590,7 +594,10 @@ async function probeEngine() {
       " candidate grid, " + engine.grids.size +
       " for the size grid). GZIP and Deflate run here in " +
       "the browser, so the table compares the engine with " +
-      "the browser's own codecs on the same bytes.";
+      "the browser's own codecs on the same bytes. Files over " +
+      fmt(SEARCH_LIMIT) + " use a chunked upload and a " +
+      fmt(engine.stream_block || 1048576) + " block stream (up to " +
+      fmt(engine.stream_max || 0) + " on this host).";
   } catch (error) {
     engine = null;
     pill.textContent = "ENGINE OFFLINE";
@@ -696,7 +703,10 @@ function selectFile(file) {
     file.name + " · " + fmt(file.size);
   $("mbytes").textContent = fmt(file.size);
   $("run").disabled = false;
-  file.arrayBuffer().then(buffer => {
+  // The preview samples at most 500 voxels, so a large file only needs its
+  // first MiB read here.
+  const head = file.size > 1048576 ? file.slice(0, 1048576) : file;
+  head.arrayBuffer().then(buffer => {
     makePoints(new Uint8Array(buffer));
   });
   setStatus("File ready. Select Run benchmark.", 0);
@@ -723,6 +733,93 @@ const rowHtml = row => {
     "<td class=\"" + (row.verify ? "pass" : "fail") + "\">" +
     (row.verify ? "PASS" : "FAIL") + "</td></tr>";
 };
+// A 32 hex character id: the engine builds temp file names from it, so it
+// cannot carry a path.
+function newSid() {
+  const hex = "0123456789abcdef";
+  let out = "";
+  for (const b of crypto.getRandomValues(new Uint8Array(16))) {
+    out += hex[b >> 4] + hex[b & 15];
+  }
+  return out;
+}
+// Large files: 4 MiB slices up, then the engine compresses the upload block by
+// block.  The reply carries the measurements and a download link that the
+// browser streams straight to disk.
+async function blockRun() {
+  const file = currentFile;
+  const sid = newSid();
+  const started = performance.now();
+  let sent = 0;
+  while (sent < file.size) {
+    const end = Math.min(sent + SEARCH_LIMIT, file.size);
+    const query = new URLSearchParams({
+      sid, last: end >= file.size ? "1" : "0"
+    });
+    const response = await fetch("/api/upload?" + query, {
+      method: "POST", body: file.slice(sent, end)
+    });
+    if (!response.ok) {
+      throw new Error(
+        (await response.text()).slice(0, 200) || response.statusText
+      );
+    }
+    sent = (await response.json()).bytes;
+    setStatus(
+      "Uploading — " + fmt(sent) + " of " + fmt(file.size) +
+      " (" + Math.round(100 * sent / file.size) + " %)",
+      70 * sent / file.size
+    );
+  }
+  setStatus("Uploaded " + fmt(file.size) + ". Compressing block by block.", 72);
+  const ticker = setInterval(() => {
+    const secs = Math.round((performance.now() - started) / 1000);
+    setStatus("Compressing block by block — " + secs + " s so far", 78);
+  }, 1000);
+  let result;
+  try {
+    const query = new URLSearchParams({ sid, name: file.name });
+    const response = await fetch("/api/stream?" + query, { method: "POST" });
+    if (!response.ok) {
+      throw new Error(
+        (await response.text()).slice(0, 200) || response.statusText
+      );
+    }
+    result = await response.json();
+  } finally {
+    clearInterval(ticker);
+  }
+  const ratio = result.bytes
+    ? (1 - result.packed / result.bytes) * 100 : 0;
+  $("results").innerHTML =
+    "<tr><td>MOC 5.0 block stream</td><td>" + fmt(result.packed) +
+    "</td><td>" + (result.enc_s * 1000).toFixed(0) + " ms</td>" +
+    "<td class=\"" + (result.ok ? "pass" : "fail") + "\">" +
+    (result.ok ? "PASS" : "FAIL") + "</td></tr>" +
+    "<tr><td>GZIP / Deflate</td><td>—</td><td>—</td>" +
+    "<td>not run: the file is over " + fmt(SEARCH_LIMIT) +
+    " and the browser tab would hold it twice</td></tr>";
+  $("saved").textContent = ratio.toFixed(1) + " %";
+  $("speed").textContent =
+    (result.bytes / 1e6 / Math.max(result.enc_s, 0.001)).toFixed(1) +
+    " MB/s";
+  $("verify").textContent = result.ok ? "PASS" : "FAIL";
+  if (lastBlob) {
+    URL.revokeObjectURL(lastBlob);
+    lastBlob = null;
+  }
+  $("download").href = result.download;
+  $("download").download = result.name;
+  $("download").textContent =
+    "Download " + result.name + " (" + fmt(result.packed) + ")";
+  $("resultbox").style.display = "block";
+  $("download").click();          // start the streaming download
+  setStatus(
+    "Done: " + fmt(result.bytes) + " → " + fmt(result.packed) + " in " +
+    result.enc_s.toFixed(1) + " s, round trip checked. If no download " +
+    "started, use the button above; the browser streams it to disk.", 100
+  );
+}
 // Run compression tests.
 $("run").addEventListener("click", async () => {
   if (!currentFile) return;
@@ -732,6 +829,15 @@ $("run").addEventListener("click", async () => {
   }
   $("run").disabled = true;
   $("resultbox").style.display = "none";
+  if (currentFile.size > SEARCH_LIMIT) {
+    try {
+      await blockRun();
+    } catch (error) {
+      setStatus("Block stream error: " + error.message, 0);
+    }
+    $("run").disabled = false;
+    return;
+  }
   try {
     const input = new Uint8Array(
       await currentFile.arrayBuffer()

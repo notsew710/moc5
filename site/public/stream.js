@@ -10,6 +10,8 @@
 
 export const MAGIC = new Uint8Array([0x4d, 0x4f, 0x43, 0x35, 0x53, 0x31, 0x0a]);
 export const BLOCK = 1 << 20;
+export const BIG_BLOCK = 4 << 20;   // fewer calls per block on a very large file
+export const BLOCK_MAX = 64 << 20;  // verifyBlob refuses a larger declared block
 export const TAG_STORED = 0;
 export const TAG_DEFLATE = 1;
 export const TAG_END = 0xff;
@@ -141,20 +143,26 @@ async function inflate(bytes) {
   return out;
 }
 
-// Compress a Blob (or File) into a MOC5S1 container.  One block is in memory at
-// a time, so the input can be larger than the tab's heap.
-export async function compressBlob(blob, { onProgress, block = BLOCK } = {}) {
+// Bigger blocks for bigger files: one MiB is fine up to a point, then the
+// per-block call cost adds up over hundreds of thousands of blocks.
+export function blockFor(size) {
+  return size > (256 << 20) ? BIG_BLOCK : BLOCK;
+}
+
+// Compress a Blob (or File) into a MOC5S1 container, writing each block to a
+// sink as it is made.  `sink.write(bytes)` may return a promise, so the sink
+// can be a file on disk: then nothing bigger than one block is ever held.
+export async function compressToSink(blob, sink, { onProgress, block = blockFor(blob.size) } = {}) {
   if (block < 1024) throw new Error("block size must be at least 1024 bytes");
+  if (block > BLOCK_MAX) throw new Error("block size must be at most " + fmtBytes(BLOCK_MAX));
   const total = blob.size;
-  const parts = [];
-  let written = 0;
   const head = new Uint8Array(15);
   head.set(MAGIC, 0);
   const hv = new DataView(head.buffer);
   hv.setUint32(7, block, true);
   hv.setUint32(11, 0, true);
-  parts.push(head);
-  written += head.length;
+  await sink.write(head);
+  let written = head.length;
   const digest = new Sha256();
   const counts = { stored: 0, deflate: 0 };
   const t0 = performance.now();
@@ -174,10 +182,11 @@ export async function compressBlob(blob, { onProgress, block = BLOCK } = {}) {
     const rec = new Uint8Array(5);
     rec[0] = tag;
     new DataView(rec.buffer).setUint32(1, body.length, true);
-    parts.push(rec, body);
+    await sink.write(rec);
+    await sink.write(body);
     written += rec.length + body.length;
     done = end;
-    if (onProgress) onProgress(done, total);
+    if (onProgress) onProgress(done, total, t0);
   }
   const sum = digest.digest();
   const trailer = new Uint8Array(45);
@@ -186,10 +195,9 @@ export async function compressBlob(blob, { onProgress, block = BLOCK } = {}) {
   tv.setUint32(1, 0, true);
   tv.setBigUint64(5, BigInt(total), true);
   trailer.set(sum, 13);
-  parts.push(trailer);
+  await sink.write(trailer);
   written += trailer.length;
   return {
-    blob: new Blob(parts, { type: "application/octet-stream" }),
     bytes: total,
     packed: written,
     ms: performance.now() - t0,
@@ -198,8 +206,39 @@ export async function compressBlob(blob, { onProgress, block = BLOCK } = {}) {
   };
 }
 
+function fmtBytes(n) {
+  if (n < 1048576) return n + " B";
+  if (n < 1073741824) return (n / 1048576).toFixed(0) + " MiB";
+  return (n / 1073741824).toFixed(1) + " GiB";
+}
+
+// The same stream, kept in memory.  Only for files whose container fits.
+export async function compressBlob(blob, { onProgress, block = blockFor(blob.size) } = {}) {
+  const parts = [];
+  const out = await compressToSink(blob, {
+    write(bytes) { parts.push(bytes); }
+  }, { onProgress, block });
+  return { ...out, blob: new Blob(parts, { type: "application/octet-stream" }) };
+}
+
+// The same stream, written straight to a file the user chose: 200 GB needs as
+// much disk as the container takes, and one block of memory.
+export async function compressToHandle(blob, handle, opts = {}) {
+  const writable = await handle.createWritable();
+  try {
+    const out = await compressToSink(blob, {
+      write: bytes => writable.write(bytes)
+    }, opts);
+    await writable.close();
+    return out;
+  } catch (error) {
+    try { await writable.abort(); } catch (ignored) { /* already closed */ }
+    throw error;
+  }
+}
+
 // Decode a container and check it against the input it claims to hold.
-export async function verifyBlob(container, expectBytes, expectDigest) {
+export async function verifyBlob(container, expectBytes, expectDigest, { onProgress } = {}) {
   const t0 = performance.now();
   const head = new Uint8Array(await container.slice(0, 15).arrayBuffer());
   if (head.length !== 15) throw new Error("container header is short");
@@ -247,5 +286,6 @@ export async function verifyBlob(container, expectBytes, expectDigest) {
     digest.update(raw);
     total += raw.length;
     blocks++;
+    if (onProgress) onProgress(total, expectBytes);
   }
 }

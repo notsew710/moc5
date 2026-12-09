@@ -4225,9 +4225,53 @@ carries a 50 MB bomb now raises `ValueError` in both modes instead of allocating
   same run.
 - `python3 site/sync_py.py` — the site copies of `moc5_volume.py` carry the bound as well.
 
+## Part 50 — 200 GB: one container refuses, the block stream carries it
+
+A 200 GB file cannot be one container. The header holds the length in 32 bits, and the decoder already
+refused anything over `MAX_DECLARED` (1 GiB), but the writer did not say so: it reached `struct.error` or
+allocated until the host gave up. `moc5_volume.check_input_size` now refuses such an input with a
+`ValueError` that names the way out, and `pick_container` calls it, so every CLI path hits it.
+
+The block stream is the answer, and it was already 64-bit clean: `u32` per block, `u64` total in the
+trailer, one block in RAM. What was missing for a run measured in hours was a sign of life, so
+`moc5_stream.py` prints a progress line to stderr every 10 s (bytes, MB/s, time left); stdout stays one
+summary line. A block larger than the 1 GiB decoder bound is refused.
+
+Measured here with a sparse 5 GiB file (5 368 709 120 B), 1 280 blocks of 4 MiB:
+
+| step | size | time | rate | peak RSS |
+|---|---|---|---|---|
+| compress | 5 368 709 120 -> 5 236 540 B | 23.3 s | 230 MB/s | 29 MiB |
+| decompress | 5 236 540 -> 5 368 709 120 B | 18.7 s | 287 MB/s | 33 MiB |
+| compare | `cmp` equal, trailer sha256 ok | — | — | — |
+
+That is past the 4 GiB mark where a 32-bit length would break, at 33 MiB of memory. A 200 GB file is
+about 14 minutes of compress and 19 minutes of decode at that rate by arithmetic; it is an estimate, not
+a measurement. Nothing in the format stops it: 200 GB is 200 000 blocks of 1 MiB and 1 MB of framing.
+
+The page had the real limit. It stopped at 512 MiB because it kept the input, the container and the
+download copy in the tab. Above 16 MiB the page now asks where to write, then streams the container to
+that file block by block (1 MiB up to 256 MiB, 4 MiB above), and verifies by reading the written file back
+and hashing it. The tab holds one block and one hash state, so the input size stops at the disk, not the
+heap: 200 GB needs 200 GB free and about two hours. Browsers without the file-save API (Firefox, Safari)
+keep the old path and the 512 MiB stop.
+
+### Verification
+
+- `python3 tests.py` — 60 tests, OK. Four are new in `LargeInputTests`: the 1 GiB and 200 GB inputs are
+  refused with the stream named, the 1 GiB limit itself is accepted, the trailer holds 200 GB, an
+  oversized block is refused, and `declared_total` reads a real trailer.
+- `python3 moc5_stream.py compress /tmp/big5g.bin` — the 5 GiB round trip above, both ways under 24 s.
+- Browser (Chromium, this site's page, a stub for the save dialog): a 20 MB text file wrote 2 706 463 B
+  in 44 chunks with the magic and block size in place, decoded it back from the written file, PASS, 87.1 %
+  saved. A 20 MB file of zeros wrote 20 940 B; the same input through the same `stream.js` under Node gave
+  the same 20 940 B, and Python decoded that container and `cmp` matched the zeros.
+- Not tested: 200 GB itself. This host has 7 GB of disk and 3.9 GB of RAM, so the 5 GiB run and the
+  arithmetic are what back the claim.
+
 ## Verification
 
-`python3 tests.py` — 48 tests, OK (34 s here, after Part 48). `MOC5_NO_C=1 python3 tests.py` — 38 run, 2 skipped, OK.
+`python3 tests.py` — 56 tests, OK (34 s here, after Part 49). `MOC5_NO_C=1 python3 tests.py` — 38 run, 2 skipped, OK.
 `test_size_grid_is_opt_in` now asserts that every default candidate is in the size grid (a subset test;
 the grids are no longer a prefix of one another, because the dropped candidates sit in the middle of
 the old tuple) and that no shipped candidate carries literal model 2. Its behavioural checks are

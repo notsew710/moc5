@@ -212,10 +212,32 @@ LIMITS
 ------
   - the site has no Python: the MOC 5.0 search (Brotli, volume container) runs only on a
     local host; the page writes deflate blocks with the browser's own CompressionStream
-  - the page stops at 512 MiB, because the tab holds the file, the container and the download
+  - the page writes to a file the user picks above 16 MiB in Chrome/Edge; Firefox and Safari
+    keep the in-tab path and its 512 MiB stop
   - the lab page runs the search up to 4 MiB; above that it takes the block stream (4 MiB
     slices up, one 1 MiB block in RAM, download streamed to disk, 2 GiB cap on this host)
   - the engine path costs about 1.3 s per KB in the tab: 32 KB takes 42 s; bigger files
     need the block stream, or a C/WASM port of the search
   - no parallel block workers: one core and the disk are the limit at these speeds
-  - past 4 GiB is handled by construction (u64 counters, sequential reads), not measured
+  - 200 GB is refused by one container (32-bit header length, 1 GiB decoder bound) and carried
+    by the block stream; the largest run measured here is 5 GiB
+
+
+PART 50: 200 GB, AND WHERE THE LIMIT REALLY WAS
+-----------------------------------------------
+  - one container refuses over 1 GiB: check_input_size raises ValueError naming moc5_stream.py,
+    and pick_container calls it, so moc5_rc.py compress cannot reach struct.error any more
+  - block stream: block <= the 1 GiB decoder bound, u32 per record, u64 total in the trailer,
+    progress line on stderr every 10 s ("2.21 of 5.37 GB, 220.6 MB/s, about 0 min left")
+  - measured, sparse 5 GiB input, --block 4194304 (1 280 blocks), this host:
+        5 368 709 120 -> 5 236 540 B in 23.3 s  (230 MB/s, peak RSS 29 MiB)
+        5 236 540 -> 5 368 709 120 B in 18.7 s  (287 MB/s, peak RSS 33 MiB)
+        cmp equal; trailer sha256 ok
+  - 200 GB by arithmetic at 230 MB/s: about 14 min compress, 19 min decompress, 33 MiB RAM.
+    Not measured: this host has 7 GB of disk and 3.9 GB of RAM
+  - page: above 16 MiB and with showSaveFilePicker, the container is written to the chosen
+    file block by block (1 MiB up to 256 MiB, 4 MiB above), then read back and hashed
+  - browser run, 20 MB text: 2 706 463 B written in 44 chunks, verified PASS, 87.1 % saved
+  - browser run, 20 MB zeros: 20 940 B; the same input through stream.js under Node gave the
+    same 20 940 B, and moc5_stream.py decoded it and cmp matched
+  - tests: 60, OK (4 new in LargeInputTests)

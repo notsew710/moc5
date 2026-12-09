@@ -725,6 +725,36 @@ class UploadStreamApiTests(unittest.TestCase):
         self.assertEqual(status, 404)
 
 
+class LargeInputTests(unittest.TestCase):
+    """Sizes one container cannot hold: refuse them, and let the stream carry them."""
+
+    def test_one_container_refuses_over_the_declared_limit(self):
+        for n in (V.MAX_DECLARED + 1, 200 * 10**9):
+            with self.subTest(n=n):
+                with self.assertRaises(ValueError) as caught:
+                    V.check_input_size(n)
+                self.assertIn("moc5_stream", str(caught.exception))
+        V.check_input_size(V.MAX_DECLARED)        # the limit itself is accepted
+
+    def test_stream_trailer_carries_200_gb(self):
+        total = 200 * 10**9
+        packed = S.TRAILER.pack(S.TAG_END, 0, total, bytes(32))
+        self.assertEqual(S.TRAILER.unpack(packed)[2], total)
+
+    def test_stream_block_over_the_record_limit_is_refused(self):
+        with self.assertRaises(ValueError):
+            S.compress_stream(__file__, os.devnull, block=V.MAX_DECLARED + 1)
+
+    def test_declared_total_reads_the_trailer(self):
+        import tempfile
+        data = bytes(range(256)) * 300
+        with tempfile.TemporaryDirectory() as tmp:
+            src, mid = os.path.join(tmp, "a"), os.path.join(tmp, "a.moc5s")
+            _write(src, data)
+            S.compress_stream(src, mid, block=4096)
+            self.assertEqual(S.declared_total(mid), len(data))
+
+
 class HostileInputTests(unittest.TestCase):
     """Forged containers fail with ValueError, quickly, without huge allocations."""
 

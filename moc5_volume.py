@@ -580,15 +580,33 @@ def filtered_decode(blob: bytes) -> bytes:
     return out
 
 
+def check_input_size(n: int) -> None:
+    """Refuse a file too large for one container, and name the way out.
+
+    The header holds the length in 32 bits, and the decoder refuses anything
+    over `MAX_DECLARED`, so a 200 GB file cannot be one container however much
+    memory the host has.  `moc5_stream.py` (and the page's block stream) keep
+    one block in memory and carry a 64-bit total, so that is what to use.
+    """
+    if n > MAX_DECLARED:
+        raise ValueError(
+            f"{n} bytes is over the {MAX_DECLARED} byte limit of one container; "
+            "use moc5_stream.py, which compresses the file in blocks")
+
+
 def pick_container(data: bytes, search: bytes | None = None,
                   level: int = 9) -> tuple[bytes, str]:
     """The one container choice: every CLI path calls this (Part 43).
+
+    Raises ValueError for a file a single container cannot describe; the
+    caller then has the block stream to fall back on.
 
     The candidates are the search's own container, a plain deflate container
     and, when the brotli module is installed, Brotli at quality 11.  The
     smallest ships, so the container is never larger than deflate or Brotli
     alone.  Returns (blob, tag) with tag in ("search", "deflate", "brotli").
     """
+    check_input_size(len(data))
     best, tag = deflate_blob(data, level), PICK_DEFLATE
     if search is not None and len(search) < len(best):
         best, tag = search, PICK_SEARCH

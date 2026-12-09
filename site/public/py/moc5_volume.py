@@ -610,12 +610,33 @@ def brotli_decode(payload: bytes, n: int) -> bytes:
     return out
 
 
+MAX_DECLARED = 1 << 30      # largest length a container header may declare (1 GiB)
+
+
+def inflate_bounded(payload: bytes, limit: int) -> bytes:
+    """zlib-decode `payload`, refusing to produce more than `limit` bytes.
+
+    A tiny deflate body can expand a thousandfold; the declared length in the
+    header is the bound, so a forged body fails here instead of filling memory.
+    """
+    d = zlib.decompressobj()
+    try:
+        out = d.decompress(payload, limit + 1)
+    except zlib.error as exc:
+        raise ValueError(f"damaged deflate payload: {exc}") from exc
+    if len(out) > limit or d.unconsumed_tail:
+        raise ValueError(f"deflate payload expands past the declared {limit} bytes")
+    return out
+
+
 def decompress(blob: bytes) -> bytes:
     if len(blob) < HEADER.size:
         raise ValueError("truncated container")
     magic, mode, axis, dx, dy, dz, n, gx, gy = HEADER.unpack_from(blob, 0)
     if magic != MAGIC:
         raise ValueError("not a MOC5 container")
+    if n > MAX_DECLARED:
+        raise ValueError(f"container declares {n} bytes, over the {MAX_DECLARED} limit")
     if mode == BROTLI_MODE:
         return brotli_decode(blob[HEADER.size:], n)
     if mode == FILTER_MODE:
@@ -625,7 +646,7 @@ def decompress(blob: bytes) -> bytes:
         return decompress_lz(blob)
     skip = -(-n // BLOCK) if (mode == 1 and axis == 5) else 0
     choices = blob[HEADER.size : HEADER.size + skip]
-    payload = zlib.decompress(blob[HEADER.size + skip :])
+    payload = inflate_bounded(blob[HEADER.size + skip :], n)
     if n == 0:
         return b""
     if len(payload) != n:

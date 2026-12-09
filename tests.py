@@ -577,6 +577,16 @@ class FilterTests(unittest.TestCase):
         self.assertIn("+", tag)
 
 
+def _write(path, data):
+    with open(path, "wb") as fh:
+        fh.write(data)
+
+
+def _read(path):
+    with open(path, "rb") as fh:
+        return fh.read()
+
+
 class StreamTests(unittest.TestCase):
     """The block stream: any size, constant memory, and loud failures."""
 
@@ -591,10 +601,10 @@ class StreamTests(unittest.TestCase):
 
     def round_trip(self, data, **kw):
         src, mid, out = self.path("a.bin"), self.path("a.moc5s"), self.path("b.bin")
-        open(src, "wb").write(data)
+        _write(src, data)
         res = S.compress_stream(src, mid, **kw)
         S.decompress_stream(mid, out)
-        self.assertEqual(open(out, "rb").read(), data)
+        self.assertEqual(_read(out), data)
         self.assertEqual(res["bytes"], len(data))
         return res, mid
 
@@ -604,7 +614,7 @@ class StreamTests(unittest.TestCase):
             with self.subTest(n=n):
                 data = (TEXT * 4)[:n] if n else b""
                 res, mid = self.round_trip(data, block=block)
-                head = open(mid, "rb").read(S.HDR.size)
+                head = _read(mid)[:S.HDR.size]
                 magic, bsz, flags = S.HDR.unpack(head)
                 self.assertEqual((magic, bsz, flags), (S.MAGIC, block, 0))
                 counted = sum(res["blocks"].values())
@@ -624,16 +634,16 @@ class StreamTests(unittest.TestCase):
     def test_stream_rejects_a_damaged_or_short_file(self):
         data = TEXT * 3
         src, mid = self.path("a.bin"), self.path("a.moc5s")
-        open(src, "wb").write(data)
+        _write(src, data)
         S.compress_stream(src, mid, block=4096)
-        good = open(mid, "rb").read()
+        good = _read(mid)
         out = self.path("b.bin")
-        open(mid, "wb").write(good[:-9])          # lost the end of the trailer
+        _write(mid, good[:-9])          # lost the end of the trailer
         with self.assertRaises(ValueError):
             S.decompress_stream(mid, out)
         bad = bytearray(good)
         bad[S.HDR.size + S.REC.size + 10] ^= 0xFF  # one byte inside a record
-        open(mid, "wb").write(bytes(bad))
+        _write(mid, bytes(bad))
         with self.assertRaises(ValueError):
             S.decompress_stream(mid, out)
 
@@ -691,9 +701,9 @@ class UploadStreamApiTests(unittest.TestCase):
         self.assertEqual(len(blob), res["packed"])
         mid = os.path.join(self.tmp.name, "d.moc5s")
         out = os.path.join(self.tmp.name, "d.bin")
-        open(mid, "wb").write(blob)
+        _write(mid, blob)
         S.decompress_stream(mid, out)
-        self.assertEqual(open(out, "rb").read(), data)
+        self.assertEqual(_read(out), data)
         # the link stays usable for a second download
         again = self.request("GET", res["download"])
         self.assertEqual(again[0], 200)
@@ -713,6 +723,71 @@ class UploadStreamApiTests(unittest.TestCase):
         status, _h, _b = self.request(
             "POST", f"/api/stream?sid={'cd' * 16}&name=a.bin")
         self.assertEqual(status, 404)
+
+
+class HostileInputTests(unittest.TestCase):
+    """Forged containers fail with ValueError, quickly, without huge allocations."""
+
+    def setUp(self):
+        import tempfile
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+
+    def header(self, mode, axis=0, order=4, slot_bits=2, packed=4, n=100, gx=10, gy=10):
+        return R.HEADER.pack(R.MAGIC, mode, axis, order, slot_bits, packed, n, gx, gy)
+
+    def test_oversized_declared_length_is_refused(self):
+        for mode in (2, 3, 4):
+            with self.subTest(mode=mode):
+                with self.assertRaises(ValueError):
+                    R.decompress_lz(self.header(mode, n=4_000_000_000) + b"\0" * 16)
+
+    def test_bad_header_fields_are_refused(self):
+        bad = [dict(mode=4, slot_bits=30), dict(mode=4, order=200),
+               dict(mode=4, packed=16 * 5 + 3), dict(mode=4, axis=77),
+               dict(mode=4, gx=0), dict(mode=3, gy=0)]
+        for kw in bad:
+            with self.subTest(**kw):
+                with self.assertRaises(ValueError):
+                    R.decompress_lz(self.header(**kw) + b"\0" * 16)
+
+    def test_deflate_bomb_is_bounded(self):
+        import zlib
+        bomb = zlib.compress(bytes(50_000_000), 9)          # ~50 KB -> 50 MB
+        blob = self.header(2, n=1000) + bomb
+        with self.assertRaises(ValueError):
+            R.decompress_lz(blob)
+
+    def test_stream_bomb_block_is_bounded(self):
+        import hashlib
+        import struct
+        import zlib
+        body = zlib.compress(bytes(20_000_000), 9)
+        raw = (S.HDR.pack(S.MAGIC, 4096, 0) + S.REC.pack(S.TAG_DEFLATE, len(body)) + body
+               + S.TRAILER.pack(S.TAG_END, 0, 0, hashlib.sha256().digest()))
+        src, out = (os.path.join(self.tmp.name, n) for n in ("bomb.moc5s", "out.bin"))
+        _write(src, raw)
+        with self.assertRaises(ValueError):
+            S.decompress_stream(src, out)
+
+    def test_failed_stream_decode_leaves_no_output(self):
+        data = bytes(range(256)) * 64
+        src, mid, out = (os.path.join(self.tmp.name, n) for n in ("a", "a.moc5s", "a.out"))
+        _write(src, data)
+        S.compress_stream(src, mid, block=4096)
+        blob = bytearray(_read(mid))
+        blob[-40] ^= 0xFF                                   # break the trailer hash
+        _write(mid, bytes(blob))
+        with self.assertRaises(ValueError):
+            S.decompress_stream(mid, out)
+        self.assertFalse(os.path.exists(out))
+        self.assertFalse(os.path.exists(out + ".partial"))
+
+    def test_good_container_still_round_trips(self):
+        data = bytes(range(200)) * 50
+        for blob in (R.compress_rc(data), R.HEADER.pack(R.MAGIC, 2, 0, 0, 0, 0, len(data), 0, 0)
+                     + __import__("zlib").compress(data)):
+            self.assertEqual(R.decompress_lz(blob), data)
 
 
 if __name__ == "__main__":

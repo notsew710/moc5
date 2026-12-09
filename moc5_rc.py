@@ -93,6 +93,8 @@ from moc5_volume import (
     delta_decode,
     delta_encode,
     grid_shape,
+    inflate_bounded,
+    MAX_DECLARED,
     med_decode,
     med_encode,
     pick_container,
@@ -1959,12 +1961,27 @@ def decompress_lz(blob: bytes) -> bytes:
     min_match = packed % 16
     if magic != MAGIC:
         raise ValueError("not a MOC5 container")
+    if n > MAX_DECLARED:
+        raise ValueError(f"container declares {n} bytes, over the {MAX_DECLARED} limit")
     if mode == 2:
-        return zlib.decompress(blob[HEADER.size:])
+        out = inflate_bounded(blob[HEADER.size:], n)
+        if len(out) != n:
+            raise ValueError(f"decoded {len(out)} bytes, expected {n}")
+        return out
     if mode == BROTLI_MODE:
         return brotli_decode(blob[HEADER.size:], n)
     if n == 0:
         return b""
+    if mode in (3, 4):
+        # the header sizes the tables the decoder allocates, so check it first
+        if axis not in (0, 1, 2, 3, 4, 5, AXIS_NONE):
+            raise ValueError(f"bad axis {axis} in container header")
+        if order > 8:
+            raise ValueError(f"bad context order {order} in container header")
+        if mode == 4 and (slot_bits > 8 or lit_mode > 3):
+            raise ValueError("bad match or literal parameters in container header")
+        if gx < 1 or gy < 1:
+            raise ValueError("bad geometry in container header")
     skip = -(-n // BLOCK) if axis == 5 else 0
     choices = blob[HEADER.size:HEADER.size + skip]
     body = blob[HEADER.size + skip:]

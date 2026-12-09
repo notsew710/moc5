@@ -180,6 +180,10 @@ ENGINE IN THE TAB  (Part 46: Pyodide 0.26.4, same moc5_rc.py and moc5_volume.py)
   Chromium, 24 KB text chip: 86 B, 1.4 s, PASS
   Chromium, 40 KB of table.csv: block stream, 12.19 KB, PASS
   157 KB of table.csv did not finish in 400 s in the tab (32 s in CPython)
+  Chromium, exactly 32 KB of table.csv (the cap, so the engine path):
+    browser  3 409 B, 42.0 s, sha256 f56df9f7e53b941caf52d25fd62b01f50fb3cd919ce2c0e8729f7428f6bc77f8
+    CPython  3 409 B,  4.7 s, same sha256  -> byte-identical at the limit
+    rows: gzip 9.69 KB, deflate 9.68 KB, 89.6 % saved
   cap: 32 KB (about 45 s worst case); above that the block stream runs
   first load: Pyodide + brotli + lzma, about 10 MB, cached after that
 
@@ -190,5 +194,7 @@ LIMITS
   - the page stops at 512 MiB, because the tab holds the file, the container and the download
   - the lab page runs the search up to 4 MiB; above that it takes the block stream (4 MiB
     slices up, one 1 MiB block in RAM, download streamed to disk, 2 GiB cap on this host)
+  - the engine path costs about 1.3 s per KB in the tab: 32 KB takes 42 s; bigger files
+    need the block stream, or a C/WASM port of the search
   - no parallel block workers: one core and the disk are the limit at these speeds
   - past 4 GiB is handled by construction (u64 counters, sequential reads), not measured

@@ -4098,8 +4098,29 @@ The 16 KB container is byte-identical, not just the same size.
   and the 40 KB file both PASS; the 40 KB file took the block stream, as designed.
 - `python3 site/sync_py.py --check` — the site copies are current.
 - Production URL, same 16 KB file: 1 960 B, 22.9 s, same sha256.
-- Not checked: Firefox or Safari, a file at the 32 KB cap (the worst case), and the first load on a slow
-  connection.
+- Not checked: Firefox or Safari, and the first load on a slow connection.
+
+## Part 47 — the engine path at its 32 KB cap
+
+The cap is the worst case for the tab: the full search, the most bytes it will take. A file of exactly
+32 768 B (the first 32 KB of `corpus/table.csv`) takes the engine path, because the page tests
+`file.size <= ENGINE_LIMIT`.
+
+| Path | Result | Time |
+| :--- | :--- | :--- |
+| Chromium, published site | 3 409 B, sha256 `f56df9f7…` | 42.0 s engine, 44 s wall |
+| CPython engine | 3 409 B, sha256 `f56df9f7…` | 4.7 s |
+
+The container is byte-identical, so the search holds at its limit. The row read 3.33 KB, PASS, 89.6 %
+saved, 0.8 KB/s; gzip took 9.69 KB and deflate 9.68 KB. The Save button wrote 3 409 B with the same
+sha256. The estimate said 45 s and the run took 42.0 s, so the 1.4 s per KB estimate is close.
+
+### Verification
+
+- Production URL, Chrome, file set with the input element: `MOC 5.0 (engine, brotli) 3.33 KB 41995 ms`
+  and PASS; the stubbed save picker got 3 409 B, sha256 equal to the CPython container.
+- Screenshot: `runs/site_cap32k.png` (gitignored).
+- Not checked: the same file in Firefox or Safari.
 
 ## Verification
 

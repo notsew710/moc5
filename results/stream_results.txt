@@ -187,6 +187,27 @@ ENGINE IN THE TAB  (Part 46: Pyodide 0.26.4, same moc5_rc.py and moc5_volume.py)
   cap: 32 KB (about 45 s worst case); above that the block stream runs
   first load: Pyodide + brotli + lzma, about 10 MB, cached after that
 
+PART 48: FILTERS IN FRONT OF THE BACKEND (mode 7)
+-----------------------------------------------
+  Brotli 11 bare vs the container, pick_container alone (no search blob):
+    file            bytes   brotli     MOC5           tag
+    volume3d.bin   262144    31747     5048    delta+lzma    -84.1%
+    table.csv      157372    14599     7608  columns+lzma    -47.9%
+    raster.bin     262144   148342   111555  delta+brotli    -24.8%
+    voxels.bin     262144    16575    14082  delta+brotli    -15.0%
+    slices.bin     884736   349507   302188      raw+lzma    -13.5%
+    text.bin       161752    36968    36979        brotli    +11 B
+    cloud.ply      252119   227276   227300        brotli    +24 B
+    points.las     249227   139805   139829        brotli    +24 B
+    mesh.obj       192363    18911    18935        brotli    +24 B
+    make3d.py        5166     1768     1792        brotli    +24 B
+    noise.bin      200000   200005   200029        brotli    +24 B
+    total         2539089  1185503  1065345                    -10.1%
+  The six losses are Brotli's payload plus the 24 B header, nothing else.
+  Browser, published site, 16 KB of table.csv: "MOC 5.0 (engine, columns+lzma)
+    1.50 KB 21715 ms PASS", saved 1 532 B, sha256 de6b7834... = CPython.
+  Full table and the alternatives that lost: results/brotli_chase.txt
+
 LIMITS
 ------
   - the site has no Python: the MOC 5.0 search (Brotli, volume container) runs only on a

@@ -127,6 +127,14 @@ Brotli wins, the container is Brotli plus its 24-byte header, and nothing more. 
 `brotli` module; without it the rest of the codec is unchanged. The price is time: every encode that
 reaches the comparison pays about 0.7 MB/s for Brotli quality 11.
 
+Since Part 48 the container also tries a reversible filter in front of Brotli or LZMA (mode 7): a byte
+delta, or a grouping by column for tables. A table repeats down a column and Brotli on the raw bytes
+cannot see that, so the filter is what wins there. Measured against bare Brotli quality 11 on the same
+files: table.csv 7 608 B against 14 599 B, raster.bin 111 555 against 148 342, volume3d.bin 5 048 against
+31 747, voxels.bin 14 082 against 16 575, slices.bin 302 188 against 349 507. On the six files where a
+filter does not win, the container is Brotli's own payload plus the 24-byte header. Text is one of them:
+36 979 B against 36 968 B. `results/brotli_chase.txt` has the table and the alternatives that lost.
+
 That choice is one function, `moc5_volume.pick_container`, and every path calls it: `moc5_volume.py
 compress`, `moc5_rc.py compress` and the lab page. So the two CLI commands never disagree about the
 container for the same bytes (Part 43). `moc5_volume.py decompress` also reads ROLZ and Brotli files now,

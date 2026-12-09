@@ -2366,16 +2366,16 @@ def main(argv: list[str]) -> int:
                              fast=getattr(args, "fast", False))[0]
         blob, tag = pick_container(data, None if entry is None else entry[0],
                                    args.level)
-        if tag == PICK_BROTLI:
-            chosen = f"brotli q{BROTLI_QUALITY}"
-        elif tag != PICK_SEARCH:
-            chosen = "deflate"
-        else:
+        if tag == PICK_SEARCH:
             (od, sb, lit, mm), sh, (ax, gx, gy) = entry[1:4]
             chosen = (f"rolz order {od} slots {1 << sb} literal {lit} min {mm} "
                       f"{'-' if not od else ('raw' if ax == AXIS_NONE else AXES[ax])} "
                       f"{gx or '-'}x{gy or '-'}"
                       + (f" shifts {'/'.join(str(v) for v in sh)}" if lit >= 2 else ""))
+        elif tag == PICK_BROTLI:
+            chosen = f"brotli q{BROTLI_QUALITY}"
+        else:
+            chosen = tag
         open(args.dst, "wb").write(blob)
         print(f"{len(data)} -> {len(blob)} bytes "
               f"({100 * (1 - len(blob) / max(1, len(data))):.1f}% smaller) [{chosen}]")

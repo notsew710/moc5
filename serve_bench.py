@@ -116,7 +116,7 @@ def run(data: bytes, grid: str = "default", top: int = 1, jobs: int = 1,
         shape = f"{gx}x{gy}" if gx else "-"
     else:
         chosen = (f"brotli q{M.BROTLI_QUALITY}" if tag == M.PICK_BROTLI
-                  else "deflate fallback")
+                  else tag)
         axis = shape = shifts = None
     t1 = time.perf_counter()
     out = M.decompress_lz(blob)

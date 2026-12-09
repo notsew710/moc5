@@ -513,9 +513,68 @@ class ChooserTests(unittest.TestCase):
         plain = V.deflate_blob(data)
         br = V.brotli_blob(data)
         small = min((plain, "deflate"), (br, "brotli"), key=lambda kv: len(kv[0]))
-        self.assertEqual(V.pick_container(data, None, 9)[0], small[0])
+        # The filtered candidates may win, but they can never make it bigger.
+        blob = V.pick_container(data, None, 9)[0]
+        self.assertLessEqual(len(blob), len(small[0]))
+        self.assertEqual(V.decompress(blob), data)
         bigger = V.deflate_blob(data) + b"\0" * 8   # a search blob that lost
-        self.assertEqual(V.pick_container(data, bigger, 9)[0], small[0])
+        blob = V.pick_container(data, bigger, 9)[0]
+        self.assertLessEqual(len(blob), len(small[0]))
+        self.assertEqual(V.decompress(blob), data)
+
+
+class FilterTests(unittest.TestCase):
+    """Mode 7: a filter then Brotli or LZMA, and the inverse that must match."""
+
+    # Awkward tables on purpose: trailing newline, CRLF, an uneven row, an
+    # empty line, and a field holding a comma would break a naive transpose.
+    TABLES = (b"a,b\n1,2\n3,4\n", b"a,b\r\n1,2\r\n", b"a,b,c\n1,2\n\n3,4,5\n",
+              b"", b"\n", b"no commas here\njust lines\n",
+              b"x,y\n\xff\x00,\xfe\n".replace(b"\n", b"\n"))
+
+    def test_delta_filter_round_trips_every_byte(self):
+        data = bytes(range(256)) * 8
+        self.assertEqual(V.delta1_decode(V.delta1_encode(data)), data)
+        self.assertEqual(V.delta1_decode(V.delta1_encode(b"")), b"")
+
+    def test_columns_transpose_is_exact(self):
+        for data in self.TABLES:
+            with self.subTest(data=data[:20]):
+                stream, ncols, nrows = V.columns_encode(data)
+                self.assertEqual(V.columns_decode(stream, ncols, nrows), data)
+
+    def test_filtered_container_round_trips_both_backends(self):
+        table = b"id,value\n" + b"".join(b"%d,%d\n" % (i, i // 3)
+                                         for i in range(400))
+        for data in (TEXT[:4000], table):
+            for backend in (V.BACKEND_LZMA, V.BACKEND_BROTLI):
+                if backend == V.BACKEND_BROTLI and V._brotli is None:
+                    continue
+                for filter_id in (V.FILTER_DELTA, V.FILTER_COLUMNS):
+                    blob = V.filtered_blob(data, filter_id, backend)
+                    if blob is None:
+                        continue
+                    with self.subTest(backend=backend, filter_id=filter_id):
+                        self.assertEqual(V.HEADER.unpack_from(blob, 0)[1],
+                                         V.FILTER_MODE)
+                        self.assertEqual(R.decompress_lz(blob), data)
+
+    def test_columns_only_apply_to_tables(self):
+        self.assertIsNone(V.filtered_blob(TEXT[:4000], V.FILTER_COLUMNS))
+        self.assertTrue(V._looks_columns(b"a,b\n1,2\n" * 40))
+        self.assertFalse(V._looks_columns(b"{\"json\": 1}"))
+
+    def test_a_table_gets_smaller_than_brotli_alone(self):
+        if V._brotli is None:
+            self.skipTest("brotli module not installed")
+        import brotli
+        table = b"id,name,amount\n" + b"".join(
+            b"%d,user%05d,%.2f\n" % (i, i % 977, i / 100.0) for i in range(600))
+        blob, tag = V.pick_container(table, None, 9)
+        self.assertEqual(V.decompress(blob), table)
+        bare = len(brotli.compress(table, quality=11, lgwin=24)) + V.HEADER.size
+        self.assertLess(len(blob), bare)
+        self.assertIn("+", tag)
 
 
 class StreamTests(unittest.TestCase):

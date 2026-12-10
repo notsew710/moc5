@@ -4520,3 +4520,27 @@ size grid 373 703 B (was 379 833), 13 s and 138 s of candidate encoding (was
 (10 089 -> 8 303, 8/16/4/8), 0.5 % of the corpus, where the part above measured
 1 188 B; and `text.bin` 37 010 B and `table.csv` 15 442 B are now 15.8 % and
 64.0 % under the deflate pipeline.
+
+## Part 55 — A drop anywhere on the page
+
+The load panel listened for `dragover` and `drop` on the dashed label only, so
+a file dropped anywhere else fell through to the browser, which opened it in the
+tab; nothing in the panel changed. The handlers now sit on `window`: any drag
+that carries files is accepted, the dashed box lights up while it is over the
+page, and the drop hands the file to the same `selectFile` the browse button
+uses. A drag that carries only text is left alone.
+
+Checked in Chromium on the deployed page, with a `DragEvent` carrying a `File`
+dispatched at the page's top-left corner, outside the box: the box takes the
+`hot` class on `dragenter`/`dragover`, the drop reads `live-drop.txt · 14.65 KB`,
+Run enables, and the run prints `Done: 14.65 KB -> 46 B in 1.1 s (search),
+round trip checked.` with MOC 46 B / GZIP 78 B / DEFLATE 66 B, all PASS. A
+second drop on the box itself, with a different name, also took.
+
+Not checked: a real operating-system drag. The cloud browser refuses
+`Input.dispatchDragEvent` ("Files must exist in the downloads directory"), so
+the test dispatches the DOM events by hand. That exercises this page's handlers
+but not the browser's own file-input drop path.
+
+Deployed to preview (`2026-12-10T19:11:07Z`) and production
+(`2026-12-10T19:11:42Z`), site `b7c3f1a2-9e64-4c58-8d1f-2e5a7b9c0d31`.

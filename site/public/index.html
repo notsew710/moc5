@@ -116,6 +116,10 @@ body {
   opacity: 0;
   cursor: pointer;
 }
+.drop.hot {
+  border-color: #59e1ff;
+  background: #0d1a2b;
+}
 .btn {
   border: 0;
   border-radius: 10px;
@@ -602,10 +606,29 @@ function selectFile(file) {
   setStatus("File ready. Select Run benchmark.", 0);
 }
 $("file").addEventListener("change", event => selectFile(event.target.files[0]));
-$("drop").addEventListener("dragover", event => event.preventDefault());
-$("drop").addEventListener("drop", event => {
+// The whole page takes a drop, not only the dashed box: a visitor aims at the
+// window, and a drop outside the box used to make the browser open the file
+// instead.  Only drags that carry files are taken, so dragging text still works.
+const dragHot = on => $("drop").classList.toggle("hot", on);
+const hasFiles = event => Boolean(event.dataTransfer) &&
+  Array.from(event.dataTransfer.types || []).includes("Files");
+for (const type of ["dragenter", "dragover"]) {
+  window.addEventListener(type, event => {
+    if (!hasFiles(event)) return;
+    event.preventDefault();
+    event.dataTransfer.dropEffect = "copy";
+    dragHot(true);
+  });
+}
+window.addEventListener("dragleave", event => {
+  if (!event.relatedTarget) dragHot(false);
+});
+window.addEventListener("drop", event => {
+  if (!hasFiles(event)) return;
   event.preventDefault();
-  selectFile(event.dataTransfer.files[0]);
+  dragHot(false);
+  const file = event.dataTransfer.files[0];
+  if (file) selectFile(file);
 });
 
 // Test files made here: no server, so a visitor without a file to hand can

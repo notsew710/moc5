@@ -4369,3 +4369,42 @@ The block-stream path, over 32 KiB:
 
 Not tested: downloading the page's container and decoding it with `moc5_stream.py` (the download did
 not complete in the test browser), the save dialog for files above 16 MB, and 200 GB.
+
+## Part 53 — The disk path on the live page, decoded by Python
+
+The promise above 16 MiB is that the page writes the container to the file the visitor picks,
+reads it back and checks it, and that the file is an ordinary `MOC5S1` stream. That is now
+checked from both sides.
+
+The live page, in Chromium, on `save_in.txt` (20 971 538 B, 20.00 MB, sha256 `583018f5…5f5ff93`):
+
+- `Done: 20.00 MB -> 2.80 MB in 3 s, written to disk and decoded back with a matching sha256.`
+- Result table: `MOC 5.0 stream (browser deflate)`, 2.80 MB, 2 547 ms, PASS. No console errors.
+- Container written: 2 934 095 B, sha256 `a19c683b…2a92af23`.
+
+Then, on this host:
+
+```
+python3 moc5_stream.py decompress runs/page_disk.moc5s /tmp/page_disk.back
+  20 971 538 bytes rebuilt in 0.1 s, 380.0 MB/s, checksum ok, peak RSS 24 MiB
+cmp runs/save_in.txt /tmp/page_disk.back        -> equal
+sha256 of the rebuild  = 583018f5…5f5ff93, the input's hash
+```
+
+The 300 MB run from Part 50 goes the same way: `runs/save_300m.moc5s` (58 931 965 B) decodes to
+314 572 876 B in 0.9 s at 370 MB/s, checksum ok, 35 MiB peak RSS, and `cmp` against
+`runs/save_300m.txt` is equal (sha256 `9d465e29…e12802`). That container came from the real OS
+save dialog on this page.
+
+### What was and was not the dialog itself
+
+The OS save dialog could not be opened in this session: the sandbox no longer has the X keyboard
+data that `Xvfb` needs (`XKB: Failed to compile keymap`) and there is no root to install it. So the
+20 MB run replaced `window.showSaveFilePicker` with a sink that wrote every block to a file on disk
+through the page's own `compressToHandle`, and `getFile()` handed the bytes back for the page's own
+`verifyBlob`. Everything except the dialog is the page's code.
+
+That substitution did not change the bytes: the container is identical, hash for hash
+(`a19c683b…2a92af23`), to `runs/real_save.moc5s`, which the same page wrote through the real dialog
+at 03:42 on the same input. So the block writer, the verify loop and the format are proven; the
+dialog hand-off is proven by the earlier run, not by this one.

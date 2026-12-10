@@ -254,3 +254,13 @@ PART 50: 200 GB, AND WHERE THE LIMIT REALLY WAS
       stream path, sample.txt 3.00 MB -> 9.24 KB in 71 ms (2 000 blocks), PASS, sha256 equal
         GZIP 9.01 KB, DEFLATE 9.00 KB, both PASS; no console errors
       served files equal to the checkout by sha256 (index.html, py/*.py, stream.js)
+
+  - live page disk path, Chromium (Part 53), save_in.txt 20 971 538 B:
+      page wrote 2 934 095 B in 2 547 ms, "written to disk and decoded back with a matching sha256"
+      container sha256 a19c683b…2a92af23, identical to the real-dialog file from 03:42
+      moc5_stream.py decompress: 20 971 538 B in 0.1 s, 380.0 MB/s, checksum ok, RSS 24 MiB
+      cmp equal; rebuild sha256 583018f5…5f5ff93 = input
+      caveat: showSaveFilePicker was replaced by a sink for this run (no X keyboard data for Xvfb)
+  - real OS save dialog, 300 MB (Part 50 file, re-decoded in Part 53):
+      runs/save_300m.moc5s 58 931 965 B -> 314 572 876 B in 0.9 s, 370 MB/s, checksum ok, RSS 35 MiB
+      cmp equal against runs/save_300m.txt; sha256 9d465e29…e12802

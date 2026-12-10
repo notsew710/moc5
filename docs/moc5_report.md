@@ -4329,6 +4329,43 @@ Block stream, merged code, 64 MiB of `runs/save_300m.txt`: 67 108 864 -> 12 620 
 in 3.6 s with 23 MiB peak RSS; decode 0.3 s at 251 MB/s, trailer checksum ok, sha256 equal and `cmp`
 equal. `results/stream_results.txt` and `results/opt_results.txt` carry these rows.
 
-Not tested here: the published page in a browser with the merged site files, the real save dialog, and
-200 GB. The page's Python is the same merged file that `tests.py` imports, and `site/sync_py.py --check`
-says the copies are current.
+Not tested in that run: the published page in a browser with the merged site files, the real save
+dialog, and 200 GB. The page's Python is the same merged file that `tests.py` imports, and
+`site/sync_py.py --check` says the copies are current. Part 52 covers the published page.
+
+## Part 52 — The published page, running the merged code
+
+`main` was fast-forwarded to the merged tree (`ade250d`) and pushed, then `site/` was deployed to
+production (`2026-12-10T05:43:38Z`). The live site reports `published: true`.
+
+The served files were compared with the checkout by sha256, fetched with a cache-busting query:
+
+| file | served sha256 |
+|---|---|
+| `index.html` | `716644a1…59e070` |
+| `py/moc5_rc.py` | `ede7b19c…3b106a` |
+| `py/moc5_volume.py` | `384b9f56…679170` |
+| `py/moc5_tab.py` | `71928d75…49f694` |
+| `stream.js` | `afa9e908…d26995` |
+
+Every hash equals the local file, so the page serves the merged codec. `stream.js` did not change in
+the merge itself: `git diff 1734307..ade250d -- site/public/stream.js` is empty, because its last change
+(`34e7468`) came from `main` before the merge.
+
+### Browser runs, Chromium, the live URL
+
+The engine path, under 32 KiB, Pyodide with the merged modules:
+
+- `sample-24k.txt`, 24.02 KB -> 75 B in 1.7 s, tag `search`, PASS, round trip checked.
+- `small-table.csv`, 19.53 KB -> 1.68 KB (1 724 B) in 56.8 s, tag `columns+lzma`, PASS. The same
+  file through `site/public/py/engine.run_file` on this host gave 1 724 B with the same tag and
+  `ok: true`. That is the new column transform, so the page is not the old build.
+
+The block-stream path, over 32 KiB:
+
+- `sample.txt`, 3.00 MB -> 9.24 KB in 71 ms, 2 000 blocks, PASS. The page printed "The sha256 of the
+  rebuilt bytes matches the input." GZIP 9.01 KB and DEFLATE 9.00 KB also passed.
+- The browser console showed no errors in any run.
+
+Not tested: downloading the page's container and decoding it with `moc5_stream.py` (the download did
+not complete in the test browser), the save dialog for files above 16 MB, and 200 GB.

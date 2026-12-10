@@ -246,3 +246,11 @@ PART 50: 200 GB, AND WHERE THE LIMIT REALLY WAS
         67 108 864 -> 12 620 497 B in 3.6 s (18.7 MB/s, peak RSS 23 MiB)
         12 620 497 -> 67 108 864 B in 0.3 s (251 MB/s, peak RSS 24 MiB)
         trailer checksum ok; sha256 equal and cmp equal
+
+  - published page, merged site (Part 52), Chromium, live URL:
+      engine path, sample-24k.txt 24.02 KB -> 75 B in 1.7 s (search), PASS
+      engine path, small-table.csv 19.53 KB -> 1 724 B in 56.8 s (columns+lzma), PASS;
+        same file through site/public/py/engine.run_file: 1 724 B, same tag, ok
+      stream path, sample.txt 3.00 MB -> 9.24 KB in 71 ms (2 000 blocks), PASS, sha256 equal
+        GZIP 9.01 KB, DEFLATE 9.00 KB, both PASS; no console errors
+      served files equal to the checkout by sha256 (index.html, py/*.py, stream.js)

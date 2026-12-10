@@ -212,3 +212,11 @@ python3 opt_bench.py --dir . --compare runs/baseline --repeat 1 --json runs/opt_
     noise.bin     200001 B stored        -> 200001 B stored
 
   tests: python3 tests.py -> 68 tests, OK (48 s)
+
+  lzbench, both grids, after the order-9 cap (results/lz_results.txt):
+    default TOTAL 375 489 B, 13 s of candidate encoding (was 381 021 B, 120 s)
+    size    TOTAL 373 703 B, 138 s (was 379 833 B, 317 s)
+    volume3d.bin 10 089 -> 8 303 in size mode (1 786 B, 0.5 % of the corpus)
+    bug: _refine proposed order 9 on an order-8 winner; decompress_lz refuses
+    order > 8, so that stream would not have been readable.  Capped at 8.
+    tests: python3 tests.py -> 68 tests, OK

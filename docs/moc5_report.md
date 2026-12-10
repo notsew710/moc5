@@ -4498,3 +4498,25 @@ the same comparison, the file gets the 4 % too.
 
 `python3 tests.py`: 68 tests, OK. The C and pure-Python encoders still produce
 the same bytes, which is what the lazy rule had to preserve in both places.
+
+### A bug the C guard found
+
+The C function refuses an order outside 1..8, and the first `lzbench` run after
+it was added stopped on `volume3d.bin` with `C ROLZ encoder failed (1)`:
+`_refine` builds its order neighbours as `od + 1` with no upper bound, so a grid
+winner at order 8 — which is what the default grid picks on that file —
+proposed order 9 for the prefix screen. Python encodes order 9 without
+complaint, because its hash mask `(1 << 72) - 1` leaves the 64-bit history
+unchanged, but `decompress_lz` refuses any header with order > 8. An order-9
+stream that won its prefix would therefore have shipped a container the same
+build could not read. It never won on this corpus, which is why earlier runs did
+not show it. `_refine` now caps the neighbour at `LZ_ORDER_MAX` (8) in both
+encoders.
+
+With the cap and the lazy parse in place, the regenerated
+`results/lz_results.txt` reads: default grid 375 489 B (was 381 021),
+size grid 373 703 B (was 379 833), 13 s and 138 s of candidate encoding (was
+120 s and 317 s). Size mode now gains 1 786 B on `volume3d.bin`
+(10 089 -> 8 303, 8/16/4/8), 0.5 % of the corpus, where the part above measured
+1 188 B; and `text.bin` 37 010 B and `table.csv` 15 442 B are now 15.8 % and
+64.0 % under the deflate pipeline.

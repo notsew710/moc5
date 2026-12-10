@@ -123,6 +123,7 @@ ORDERS_TRIED = (0, 4, 8)  # the encoder tries these and records the winner in th
 
 # ROLZ layer
 LZ_ORDER_DEFAULT = 4      # match-context length in bytes
+LZ_ORDER_MAX = 8          # decompress_lz refuses anything longer
 LZ_SLOTS = 4              # candidate matches kept per context (the "reduced offset" set)
 LZ_SLOT_BITS = 2          # log2(LZ_SLOTS): index field width in the token
 LZ_HASH_BITS = 18
@@ -1975,7 +1976,11 @@ def _refine(resid: bytes, choices: bytes, axis: int, n: int, gx: int, gy: int,
     for _round in range(REFINE_ROUNDS):
         od, sb2, lm2, mm = best[1]
         variants = [(od, sb2, lm2, m2) for m2 in REFINE_MM if m2 != mm]
-        variants += [(od + d, sb2, lm2, mm) for d in REFINE_ORDERS if od + d >= 1]
+        # order 9 is not a configuration: the history is 64 bits and
+        # decompress_lz rejects the header.  Screening it was harmless only
+        # until it won a prefix; then the stream could not be read back.
+        variants += [(od + d, sb2, lm2, mm) for d in REFINE_ORDERS
+                     if 1 <= od + d <= LZ_ORDER_MAX]
         combos = [(od, sb2, lm2, mm)] + variants
         t0 = time.perf_counter()
         if par:

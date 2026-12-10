@@ -216,8 +216,9 @@ LIMITS
     keep the in-tab path and its 512 MiB stop
   - the lab page runs the search up to 4 MiB; above that it takes the block stream (4 MiB
     slices up, one 1 MiB block in RAM, download streamed to disk, 2 GiB cap on this host)
-  - the engine path costs about 1.3 s per KB in the tab: 32 KB takes 42 s; bigger files
-    need the block stream, or a C/WASM port of the search
+  - the engine path costs about 2.4 s per KB in the tab plus 11 s of setup; measured on
+    the published page: 8 KB 27 s, 16 KB 50 s, 32 KB 88 s, 39 KB 99 s.  Bigger files are
+    minutes, or the block stream
   - no parallel block workers: one core and the disk are the limit at these speeds
   - 200 GB is refused by one container (32-bit header length, 1 GiB decoder bound) and carried
     by the block stream; the largest run measured here is 5 GiB
@@ -264,3 +265,28 @@ PART 50: 200 GB, AND WHERE THE LIMIT REALLY WAS
   - real OS save dialog, 300 MB (Part 50 file, re-decoded in Part 53):
       runs/save_300m.moc5s 58 931 965 B -> 314 572 876 B in 0.9 s, 370 MB/s, checksum ok, RSS 35 MiB
       cmp equal against runs/save_300m.txt; sha256 9d465e29…e12802
+
+
+PART 59: THE PAGE'S TIME ESTIMATE, RE-MEASURED
+----------------------------------------------
+  The estimate was a flat 1.4 s per KB.  It promised 55 s for 39.06 KB of text, and that
+  run took 99 s, so the promise was 44 s short (1.8x).
+  Measured on the published page, Chromium, engine time from the page's own "in X s":
+        8.00 KB   27.4 s
+       16.00 KB   50.0 s
+       32.00 KB   88.3 s
+       39.06 KB   99.0 s
+  The points are a line with a fixed part: least squares gives 10.9 s + 2.33 s per KB.
+  The fixed part is the candidate encoders (Brotli, LZMA, the filters) over the whole file;
+  the part per KB is the search.
+  The page now uses 11 s + 2.4 s per KB, rounded to the nearest second:
+        8.00 KB   about  30 s   (measured 27.4 s, 9 % over)
+       16.00 KB   about  49 s   (measured 50.0 s, 2 % under)
+       32.00 KB   about  88 s   (measured 88.3 s, equal)
+       39.06 KB   about 105 s   (measured 99.0 s, 6 % over)
+  Checked on the live page after the change: 8 KB said "about 30 s" and finished in 25.2 s;
+  39.06 KB said "about 105 s" (run stopped, the 99.0 s above is from the same file).
+  The note under the drop box now reads "about 2.4 s per KB here plus 11 s of setup".
+  Caveat: one host, one browser, text-like input.  A different machine or a much harder
+  input moves these numbers; the estimate is arithmetic from these four points, not a
+  promise of the exact second.

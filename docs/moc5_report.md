@@ -4645,3 +4645,24 @@ passes.
 
 Not checked: stopping the stream path on a file large enough to take more than
 one block; the 3 MB sample finishes in 70 ms, so there is nothing to interrupt.
+
+## Part 59 — The time estimate was 1.8x too low
+
+The page promised 1.4 s per KB. On 39.06 KB of text it said "about 55 s" and the run took
+99 s.
+
+Measured again on the published page in Chromium, engine time as the page reports it:
+8.00 KB 27.4 s, 16.00 KB 50.0 s, 32.00 KB 88.3 s, 39.06 KB 99.0 s. These points do not
+pass through the origin: a fit gives 10.9 s + 2.33 s per KB. The fixed part is the
+candidate encoders over the whole file; the part per KB is the search.
+
+The page now computes `11 s + 2.4 s per KB` (`engineEstimate`). Against the four measured
+runs that is 9 % over, 2 % under, equal, and 6 % over — inside 10 % either way, so the
+promise no longer breaks by a factor of two.
+
+Checked on the live page: 8.00 KB said "about 30 s" and finished in 25.2 s; 39.06 KB said
+"about 105 s" (I stopped that run; its full run above took 99.0 s). The note under the
+drop box now says "about 2.4 s per KB here plus 11 s of setup".
+
+Not checked: another machine, another browser, or a much harder input. The estimate is
+arithmetic from four points on this host, and the page says "about".

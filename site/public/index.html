@@ -495,13 +495,23 @@ const COMPARE_LIMIT = 64 * 1024 * 1024;
 // and one block of memory, not three copies of the file.
 const STREAM_MIN = 16 * 1024 * 1024;
 // Up to this size the page runs the real codec in Pyodide; above it the search
-// is too slow and the block stream takes over.  Measured: 16 KB of table.csv
-// takes 22 s in the tab against 2.6 s in CPython, so 32 KB is about 45 s.
+// is too slow and the block stream takes over.
 const ENGINE_LIMIT = 32 * 1024;
 // The full engine keeps the whole file in the tab and in Pyodide's memory, so
 // it has a ceiling of its own; above it the block stream is the only path.
 const ENGINE_MAX = 8 * 1024 * 1024;
-const ENGINE_SECONDS_PER_KB = 1.4;
+// Engine time in the tab, measured in Chromium on the live page on this host:
+// 8 KB 27.4 s, 16 KB 50.0 s, 32 KB 88.3 s, 39 KB 99.0 s.  A fit over those
+// four points gives 10.9 s + 2.33 s per KB, so the estimate has a fixed part
+// (the candidate encoders over the whole file) and a part that grows with the
+// search.  The old 1.4 s/KB promised 55 s for a 39 KB file that took 99 s.
+const ENGINE_SECONDS_FIXED = 11;
+const ENGINE_SECONDS_PER_KB = 2.4;
+
+function engineEstimate(bytes) {
+  return Math.max(
+    2, Math.round(ENGINE_SECONDS_FIXED + bytes / 1024 * ENGINE_SECONDS_PER_KB));
+}
 
 let currentFile = null;
 let stopped = false;
@@ -824,8 +834,7 @@ async function engineRun(file) {
   const input = new Uint8Array(await file.arrayBuffer());
   const started = performance.now();
   const packed = input.length > ENGINE_LIMIT && await looksPacked(input);
-  const estimate = Math.max(
-    2, Math.round(input.length / 1024 * ENGINE_SECONDS_PER_KB));
+  const estimate = engineEstimate(input.length);
   if (packed) {
     setStatus(
       "MOC 5.0: the file is already compressed, so the search is skipped. " +
@@ -1120,8 +1129,9 @@ $("enginenote").textContent =
   "Up to " + fmt(ENGINE_LIMIT) + " this page runs the MOC 5.0 engine itself: " +
   "the same Python modules as the lab server, in WebAssembly through " +
   "Pyodide, so the sizes match it byte for byte. The search is about " +
-  "" + ENGINE_SECONDS_PER_KB + " s per KB here, and the first run loads the " +
-  "engine, about 10 MB. Above " + fmt(ENGINE_LIMIT) + " the search is too " +
+  "" + ENGINE_SECONDS_PER_KB + " s per KB here plus " + ENGINE_SECONDS_FIXED +
+  " s of setup, and the first run also loads the engine, about 10 MB. " +
+  "Above " + fmt(ENGINE_LIMIT) + " the search is too " +
   "slow, and the page writes the MOC5S1 block stream with the browser's " +
   "deflate, one block at a time. Tick Full engine above " + fmt(ENGINE_LIMIT) +
   " to run that search anyway, up to " + fmt(ENGINE_MAX) + "; a file that is " +

@@ -624,15 +624,15 @@ def _brotli_payload(data: bytes) -> bytes | None:
     return best
 
 
-def _backend_payload(data: bytes, backend: int) -> bytes | None:
+def _backend_payload(data: bytes, backend: int, preset: int | None = None) -> bytes | None:
     if backend == BACKEND_BROTLI:
         return _brotli_payload(data)
     return lzma.compress(data, format=lzma.FORMAT_XZ,
-                         preset=9 | lzma.PRESET_EXTREME)
+                         preset=9 | lzma.PRESET_EXTREME if preset is None else preset)
 
 
 def filtered_blob(data: bytes, filter_id: int,
-                  backend: int = BACKEND_LZMA) -> bytes | None:
+                  backend: int = BACKEND_LZMA, preset: int | None = None) -> bytes | None:
     """Mode 7, or None when the filter does not apply or the backend is absent."""
     gx = gy = 0
     if filter_id == FILTER_DELTA:
@@ -643,7 +643,7 @@ def filtered_blob(data: bytes, filter_id: int,
         stream, gx, gy = columns_encode(data)
     else:
         stream = data
-    payload = _backend_payload(stream, backend)
+    payload = _backend_payload(stream, backend, preset)
     if payload is None:
         return None
     return (HEADER.pack(MAGIC, FILTER_MODE, filter_id, backend, 0, 0, len(data),
@@ -701,6 +701,33 @@ def check_input_size(n: int) -> None:
         raise ValueError(
             f"{n} bytes is over the {MAX_DECLARED} byte limit of one container; "
             "use moc5_stream.py, which compresses the file in blocks")
+
+
+FAST_LZMA_PRESET = 6      # ~8 MB/s where preset 9 + EXTREME runs ~2 MB/s
+
+
+def pick_fast(data: bytes, search: bytes | None = None,
+              level: int = 6) -> tuple[bytes, str]:
+    """The cheap container choice: no Brotli quality 11, no extreme LZMA.
+
+    Deflate, the stored form, LZMA at a fast preset (also behind the columns
+    filter when the file looks like a table) and, if given, a search result.
+    Tens of MB/s on a normal file, and every container it returns decodes with
+    the same `decompress` as the slow path.
+    """
+    check_input_size(len(data))
+    best, tag = deflate_blob(data, level), PICK_DEFLATE
+    if search is not None and len(search) < len(best):
+        best, tag = search, PICK_SEARCH
+    if len(data) + 1 < len(best):
+        best, tag = stored_blob(data), PICK_STORED
+    if len(data) <= FILTER_MAX and len(best) > 1:
+        ids = (FILTER_NONE, FILTER_COLUMNS) if _looks_columns(data) else (FILTER_NONE,)
+        for filter_id in ids:
+            blob = filtered_blob(data, filter_id, BACKEND_LZMA, FAST_LZMA_PRESET)
+            if blob is not None and len(blob) < len(best):
+                best, tag = blob, f"{FILTER_NAMES[filter_id]}+{BACKEND_NAMES[BACKEND_LZMA]}"
+    return best, tag
 
 
 def pick_container(data: bytes, search: bytes | None = None,

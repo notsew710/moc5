@@ -35,6 +35,13 @@ Every mode is verified to round-trip: `decompress(compress(x)) == x`.
   column streams with numeric fields delta-coded before the search (container mode 6).
   Files that are not plain tables are untouched.
 - **Stored form**: a one-byte tag plus the raw bytes, so incompressible input costs 1 byte.
+- **Effort levels** (`compress --effort fast|balanced|best`): `fast` skips the model search
+  (deflate, fast LZMA, the table transform; tens of MB/s to encode, 30-130 MB/s to decode),
+  `balanced` runs one model candidate, `best` (the default) is the full search. All three
+  write containers the same decoder reads.
+- **Native decode loop and contexts** (`moc5_lit.c`): the ROLZ decoder runs in C, about 5x
+  faster than the Python loop it replaces, and gives identical bytes (tests check both paths,
+  including damaged streams).
 - **Search pruning**: on inputs of 128 KiB or more, geometries and candidates are screened on
   the first 64 KiB and only the near-best go on to a full encode. Sizes on the corpus are
   unchanged; encode time drops 2-2.5x.

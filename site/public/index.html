@@ -419,13 +419,17 @@ td.fail {
 </section>
 </div>
 <script type="module">
-import { BLOCK, compressBlob, verifyBlob } from "./stream.js";
+import { BLOCK, blockFor, compressBlob, compressToHandle, verifyBlob } from "./stream.js";
 
 const $ = id => document.getElementById(id);
 // The tab holds the original, the container and the download copy, so the
 // page stops well before the browser runs out of room.
 const SOFT_MAX = 512 * 1024 * 1024;
 const COMPARE_LIMIT = 64 * 1024 * 1024;
+// Above this, a file goes straight to a file the user picks when the browser
+// can do that, so the tab never holds the container: 200 GB is 200 GB of disk
+// and one block of memory, not three copies of the file.
+const STREAM_MIN = 16 * 1024 * 1024;
 // Up to this size the page runs the real codec in Pyodide; above it the search
 // is too slow and the block stream takes over.  Measured: 16 KB of table.csv
 // takes 22 s in the tab against 2.6 s in CPython, so 32 KB is about 45 s.
@@ -614,10 +618,13 @@ $("run").addEventListener("click", async () => {
     setStatus("That file is empty; nothing to compress.", 0);
     return;
   }
-  if (file.size > SOFT_MAX) {
+  const canWriteFile = typeof window.showSaveFilePicker === "function";
+  if (file.size > ENGINE_LIMIT && !canWriteFile && file.size > SOFT_MAX) {
     setStatus(
-      "This page stops at " + fmt(SOFT_MAX) + ": the tab would hold the " +
-      "file three times. Split it, or use the Python engine for larger files.", 0);
+      "This browser cannot write to a file you choose, so the tab must hold " +
+      "the container, and this page stops at " + fmt(SOFT_MAX) + ". Chrome or " +
+      "Edge writes bigger files straight to disk; the Python engine " +
+      "(moc5_stream.py) has no limit.", 0);
     return;
   }
   $("run").disabled = true;
@@ -625,6 +632,8 @@ $("run").addEventListener("click", async () => {
   try {
     if (file.size <= ENGINE_LIMIT) {
       await engineRun(file);
+    } else if (canWriteFile && file.size > STREAM_MIN) {
+      await diskRun(file);
     } else {
       await blockRun(file);
     }
@@ -783,6 +792,95 @@ async function blockRun(file) {
       "matches the input.", 100);
 }
 
+function clock(secs) {
+  if (!isFinite(secs) || secs <= 0) return "a moment";
+  if (secs < 90) return Math.round(secs) + " s";
+  if (secs < 5400) return Math.round(secs / 60) + " min";
+  return (secs / 3600).toFixed(1) + " h";
+}
+
+// The 200 GB path: the container goes to a file the user picks, one block at a
+// time, and is then decoded back from that file and hashed.  The tab holds one
+// block and one hash state, so the input size stops at the disk, not the heap.
+async function diskRun(file) {
+  let handle;
+  try {
+    handle = await window.showSaveFilePicker(
+      { suggestedName: file.name + ".moc5s" });
+  } catch (error) {
+    if (error.name === "AbortError") {
+      setStatus("Save cancelled: nothing was written.", 0);
+      return;
+    }
+    setStatus("The save dialog is not available here; using the tab instead.",
+      0);
+    await blockRun(file);
+    return;
+  }
+  const block = blockFor(file.size);
+  $("results").innerHTML = rowHtml(
+    { name: "MOC 5.0 stream (browser deflate)", size: null, note: "writing…" });
+  let out;
+  try {
+    out = await compressToHandle(file, handle, {
+      block,
+      onProgress: (done, total, t0) => {
+        const secs = (performance.now() - t0) / 1000;
+        const rate = secs > 0 ? done / secs : 0;
+        const left = rate > 0 ? (total - done) / rate : 0;
+        setStatus(
+          "Writing blocks — " + fmt(done) + " of " + fmt(total) + " (" +
+          Math.round(100 * done / total) + " %), " + fmt(rate) + "/s, " +
+          clock(left) + " left", 60 * done / total);
+      }
+    });
+  } catch (error) {
+    setStatus("Compression failed: " + error.message +
+      ". The part-written file is yours to delete.", 0);
+    return;
+  }
+  setStatus("Written " + fmt(out.packed) + " in " + clock(out.ms / 1000) +
+    ". Decoding it back from disk to check it.", 62);
+  const written = await handle.getFile();
+  const started = performance.now();
+  let check;
+  try {
+    check = await verifyBlob(written, out.bytes, out.digest, {
+      onProgress: (done, total) => setStatus(
+        "Verifying — " + fmt(done) + " of " + fmt(total) + " (" +
+        Math.round(100 * done / total) + " %)", 62 + 33 * done / total)
+    });
+  } catch (error) {
+    $("results").innerHTML = rowHtml({
+      name: "MOC 5.0 stream (browser deflate)", size: out.packed,
+      ms: out.ms, verify: false
+    });
+    setStatus("The check failed: " + error.message +
+      ". Delete the file you chose.", 100);
+    return;
+  }
+  const verifySecs = (performance.now() - started) / 1000;
+  $("results").innerHTML = rowHtml({
+    name: "MOC 5.0 stream (browser deflate)",
+    size: out.packed, ms: out.ms, verify: check.ok
+  });
+  $("saved").textContent =
+    ((1 - out.packed / out.bytes) * 100).toFixed(1) + " %";
+  $("speed").textContent =
+    (out.bytes / 1e6 / Math.max(out.ms / 1000, 0.001)).toFixed(1) + " MB/s";
+  $("verify").textContent = check.ok ? "PASS" : "FAIL";
+  savedBlob = null;
+  $("save").textContent = "Saved to the file you chose";
+  $("save").disabled = true;
+  $("savehint").textContent = "The result is on disk. Verification read it back in " +
+    clock(verifySecs) + ".";
+  $("resultbox").style.display = "block";
+  setStatus(
+    "Done: " + fmt(out.bytes) + " → " + fmt(out.packed) + " in " +
+    clock(out.ms / 1000) + ", written to disk and decoded back with a " +
+    "matching sha256.", 100);
+}
+
 // Save: the file picker writes the container straight to the folder the user
 // chooses.  Where that is not available (Firefox, Safari, a sandboxed frame),
 // fall back to an ordinary download.
@@ -851,7 +949,12 @@ $("enginenote").textContent =
   "" + ENGINE_SECONDS_PER_KB + " s per KB here, and the first run loads the " +
   "engine, about 10 MB. Above " + fmt(ENGINE_LIMIT) + " the search is too " +
   "slow, and the page writes the MOC5S1 block stream with the browser's " +
-  "deflate, one " + fmt(BLOCK) + " block at a time.";
+  "deflate, one block at a time. Above " + fmt(STREAM_MIN) + " in Chrome or " +
+  "Edge it first asks where to save, then writes the container straight to " +
+  "that file and reads it back to check it, so the tab holds one block and " +
+  "the file can be as large as your disk" +
+  (window.showSaveFilePicker ? "" : " (this browser cannot do that, so the tab " +
+   "holds the result and stops at " + fmt(SOFT_MAX) + ")") + ".";
 probeEngine();
 draw(0);
 

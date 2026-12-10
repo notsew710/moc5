@@ -2532,14 +2532,12 @@ def main(argv: list[str]) -> int:
         grids = GRIDS[args.grid]
         blob, tag, entry = ship_best(data, args.top, grids, level=args.level,
                                      fast=getattr(args, "fast", False))
-        if tag == PICK_BROTLI:
-            chosen = f"brotli q{BROTLI_QUALITY}"
-        elif tag == "table":
+        if tag == "table":
             chosen = "column transform (moc5_tab) + search"
         elif tag == PICK_STORED:
             chosen = "stored"
         elif tag != PICK_SEARCH:
-            chosen = "deflate"
+            chosen = tag
         else:
             (od, sb, lit, mm), sh, (ax, gx, gy) = entry[1:4]
             chosen = (f"rolz order {od} slots {1 << sb} literal {lit} min {mm} "

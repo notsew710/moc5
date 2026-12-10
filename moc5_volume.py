@@ -18,8 +18,11 @@ Modes
 
 compress() always compares its result against a plain deflate fallback (mode
 2) and, when the brotli module is installed, against Brotli quality 11 (mode
-5), so the container can never be larger than either one.  pick_container()
-is that one choice, and every CLI path uses it.
+5), so the container can never be larger than either one.  It also tries a
+reversible filter in front of Brotli or LZMA (mode 7): a delta for flat data
+and a column grouping for tables, because a table repeats down a column and
+Brotli on the raw bytes cannot see that.  pick_container() is that one choice,
+and every CLI path uses it.
 
 Container (24 bytes, little endian):
     magic "MOC5"  4 | mode 1 | axis 1 | dx,dy,dz int16 6 | n uint32 4
@@ -35,6 +38,7 @@ Usage
 from __future__ import annotations
 
 import argparse
+import lzma
 import math
 import os
 import random
@@ -373,10 +377,11 @@ def deflate_blob(data: bytes, level: int = 9) -> bytes:
 
 def brotli_blob(data: bytes, quality: int = BROTLI_QUALITY) -> bytes | None:
     """Container mode 5: a bare Brotli payload, or None when brotli is absent."""
-    if _brotli is None:
+    payload = _brotli_payload(data)
+    if payload is None:
         return None
     return (HEADER.pack(MAGIC, BROTLI_MODE, 0, 0, 0, 0, len(data), 0, 0)
-            + _brotli.compress(data, quality=quality))
+            + payload)
 
 
 PICK_SEARCH, PICK_DEFLATE, PICK_BROTLI = "search", "deflate", "brotli"
@@ -390,16 +395,227 @@ def stored_blob(data: bytes) -> bytes:
     """The raw bytes behind one tag byte: the floor for incompressible input."""
     return bytes([STORED_TAG]) + data
 
+# --------------------------------------------------------------------------
+# mode 7: a reversible filter, then Brotli or LZMA (Part 48)
+# --------------------------------------------------------------------------
+# The filter is the win: Brotli on raw bytes cannot see that a CSV column, a
+# flat raster or a volume repeats along one axis, and every backend then reads
+# mostly-zero residues.  Measured on the corpus, the best candidate per class:
+#   tabular  columns + lzma   8 420 B  against Brotli 14 599 B
+#   raster   delta + brotli 111 531 B  against Brotli 148 342 B
+#   volume   delta + lzma     5 024 B  against Brotli  31 747 B
+FILTER_MODE = 7
+FILTER_NONE, FILTER_DELTA, FILTER_COLUMNS = 0, 1, 2
+FILTER_NAMES = {FILTER_NONE: "raw", FILTER_DELTA: "delta",
+                FILTER_COLUMNS: "columns"}
+BACKEND_BROTLI, BACKEND_LZMA = 0, 1
+BACKEND_NAMES = {BACKEND_BROTLI: "brotli", BACKEND_LZMA: "lzma"}
+BROTLI_MODE_SCAN_MAX = 1 << 20    # above this, only MODE_GENERIC pays its way
+FILTER_MAX = 4 << 20              # the filtered candidates stop here (seconds)
+
+
+def delta1_encode(data: bytes) -> bytes:
+    """Each byte against the one before it; the residues carry the structure."""
+    out = bytearray(len(data))
+    prev = 0
+    for i, byte in enumerate(data):
+        out[i] = (byte - prev) & 0xFF
+        prev = byte
+    return bytes(out)
+
+
+def delta1_decode(data: bytes) -> bytes:
+    out = bytearray(len(data))
+    acc = 0
+    for i, residue in enumerate(data):
+        acc = (acc + residue) & 0xFF
+        out[i] = acc
+    return bytes(out)
+
+
+def _varint(n: int) -> bytes:
+    out = bytearray()
+    while True:
+        byte = n & 0x7F
+        n >>= 7
+        out.append(byte | (0x80 if n else 0))
+        if not n:
+            return bytes(out)
+
+
+def _read_varint(buf: bytes, pos: int) -> tuple[int, int]:
+    n = shift = 0
+    while True:
+        if pos >= len(buf):
+            raise ValueError("truncated field length")
+        byte = buf[pos]
+        pos += 1
+        n |= (byte & 0x7F) << shift
+        if not byte & 0x80:
+            return n, pos
+        shift += 7
+        if shift > 35:
+            raise ValueError("field length is not a varint")
+
+
+def columns_encode(data: bytes) -> tuple[bytes, int, int]:
+    """Rows of comma-separated fields grouped by column; lengths in varints.
+
+    `data.split(b"\n")` keeps a trailing empty row, so joining the rebuilt rows
+    with a newline reproduces the input byte for byte, whatever the line ending
+    and however uneven the field counts are.
+    """
+    rows = [line.split(b",") for line in data.split(b"\n")]
+    ncols = max((len(fields) for fields in rows), default=0)
+    # Each row's own field count travels first: a short row must not come back
+    # with the empty fields that padded it to ncols.
+    out = bytearray()
+    for fields in rows:
+        out += _varint(len(fields))
+    for col in range(ncols):
+        for fields in rows:
+            field = fields[col] if col < len(fields) else b""
+            out += _varint(len(field))
+            out += field
+    return bytes(out), ncols, len(rows)
+
+
+def columns_decode(stream: bytes, ncols: int, nrows: int) -> bytes:
+    counts = []
+    pos = 0
+    for _row in range(nrows):
+        count, pos = _read_varint(stream, pos)
+        counts.append(count)
+    cols = []
+    for _col in range(ncols):
+        fields = []
+        for _row in range(nrows):
+            size, pos = _read_varint(stream, pos)
+            fields.append(stream[pos:pos + size])
+            pos += size
+        cols.append(fields)
+    if pos != len(stream):
+        raise ValueError(f"{len(stream) - pos} bytes left after the columns")
+    rows = []
+    for row in range(nrows):
+        rows.append(b",".join(cols[col][row] for col in range(counts[row])))
+    return b"\n".join(rows)
+
+
+def _brotli_payload(data: bytes) -> bytes | None:
+    """Brotli at quality 11 in whichever mode is smallest.
+
+    The mode is a hint to the encoder only, so the decoder needs nothing to undo
+    it: a stream says which mode made it.
+    """
+    if _brotli is None:
+        return None
+    modes = (0, 1, 2) if len(data) <= BROTLI_MODE_SCAN_MAX else (0,)
+    best = None
+    for mode in modes:
+        try:
+            payload = _brotli.compress(data, quality=BROTLI_QUALITY,
+                                       lgwin=24, mode=mode)
+        except TypeError:      # an older binding without `mode`
+            payload = _brotli.compress(data, quality=BROTLI_QUALITY, lgwin=24)
+            modes = (0,)
+        if best is None or len(payload) < len(best):
+            best = payload
+    return best
+
+
+def _backend_payload(data: bytes, backend: int) -> bytes | None:
+    if backend == BACKEND_BROTLI:
+        return _brotli_payload(data)
+    return lzma.compress(data, format=lzma.FORMAT_XZ,
+                         preset=9 | lzma.PRESET_EXTREME)
+
+
+def filtered_blob(data: bytes, filter_id: int,
+                  backend: int = BACKEND_LZMA) -> bytes | None:
+    """Mode 7, or None when the filter does not apply or the backend is absent."""
+    gx = gy = 0
+    if filter_id == FILTER_DELTA:
+        stream = delta1_encode(data)
+    elif filter_id == FILTER_COLUMNS:
+        if not _looks_columns(data):
+            return None
+        stream, gx, gy = columns_encode(data)
+    else:
+        stream = data
+    payload = _backend_payload(stream, backend)
+    if payload is None:
+        return None
+    return (HEADER.pack(MAGIC, FILTER_MODE, filter_id, backend, 0, 0, len(data),
+                        gx, gy) + payload)
+
+
+def _looks_columns(data: bytes) -> bool:
+    """Cheap test for a row-and-comma table: enough rows, steady field count."""
+    if len(data) < 64 or b"\n" not in data or b"," not in data:
+        return False
+    lines = data.split(b"\n")
+    if len(lines) < 16:
+        return False
+    counts = {line.count(b",") for line in lines[:512] if line}
+    return len(counts) <= 2
+
+
+def filtered_decode(blob: bytes) -> bytes:
+    magic, _mode, filter_id, backend, _dz, _a, n, gx, gy = HEADER.unpack_from(blob, 0)
+    payload = blob[HEADER.size:]
+    if filter_id not in FILTER_NAMES:
+        raise ValueError(f"unknown filter {filter_id}")
+    if backend not in BACKEND_NAMES:
+        raise ValueError(f"unknown backend {backend}")
+    # The filtered stream is the input plus one length byte per field (and one
+    # field count per row) for the columns filter, so it can pass n but not
+    # twice it.  A forged body stops at that bound, as the deflate path does.
+    limit = n if filter_id != FILTER_COLUMNS else 2 * n + 1024
+    if backend == BACKEND_LZMA:
+        stream = lzma_bounded(payload, limit)
+    else:
+        stream = brotli_bounded(payload, limit)
+    if filter_id == FILTER_DELTA:
+        out = delta1_decode(stream)
+    elif filter_id == FILTER_COLUMNS:
+        out = columns_decode(stream, gx, gy)
+    elif filter_id == FILTER_NONE:
+        out = stream
+    else:
+        raise ValueError(f"unknown filter {filter_id}")
+    if len(out) != n:
+        raise ValueError(f"decoded {len(out)} bytes, expected {n}")
+    return out
+
+
+def check_input_size(n: int) -> None:
+    """Refuse a file too large for one container, and name the way out.
+
+    The header holds the length in 32 bits, and the decoder refuses anything
+    over `MAX_DECLARED`, so a 200 GB file cannot be one container however much
+    memory the host has.  `moc5_stream.py` (and the page's block stream) keep
+    one block in memory and carry a 64-bit total, so that is what to use.
+    """
+    if n > MAX_DECLARED:
+        raise ValueError(
+            f"{n} bytes is over the {MAX_DECLARED} byte limit of one container; "
+            "use moc5_stream.py, which compresses the file in blocks")
+
 
 def pick_container(data: bytes, search: bytes | None = None,
                   level: int = 9) -> tuple[bytes, str]:
     """The one container choice: every CLI path calls this (Part 43).
+
+    Raises ValueError for a file a single container cannot describe; the
+    caller then has the block stream to fall back on.
 
     The candidates are the search's own container, a plain deflate container
     and, when the brotli module is installed, Brotli at quality 11.  The
     smallest ships, so the container is never larger than deflate or Brotli
     alone.  Returns (blob, tag) with tag in ("search", "deflate", "brotli").
     """
+    check_input_size(len(data))
     best, tag = deflate_blob(data, level), PICK_DEFLATE
     if search is not None and len(search) < len(best):
         best, tag = search, PICK_SEARCH
@@ -408,14 +624,61 @@ def pick_container(data: bytes, search: bytes | None = None,
         best, tag = br, PICK_BROTLI
     if len(data) + 1 < len(best):
         best, tag = stored_blob(data), PICK_STORED
+    # The filtered candidates go last because they are the slow ones, and they
+    # only have to beat what the plain paths already found.
+    if len(data) <= FILTER_MAX:
+        for filter_id in (FILTER_NONE, FILTER_DELTA, FILTER_COLUMNS):
+            for backend in (BACKEND_BROTLI, BACKEND_LZMA):
+                blob = filtered_blob(data, filter_id, backend)
+                if blob is not None and len(blob) < len(best):
+                    best, tag = blob, f"{FILTER_NAMES[filter_id]}+{BACKEND_NAMES[backend]}"
     return best, tag
+
+
+DECODE_CHUNK = 1024      # the brotli binding has no max-length argument
+
+
+def brotli_bounded(payload: bytes, limit: int) -> bytes:
+    """Brotli-decode `payload`, refusing to produce more than `limit` bytes.
+
+    `brotli.decompress` takes no max-length argument, so the body goes in
+    through a streaming decoder in small chunks and the output is checked after
+    each one.  A forged bomb therefore stops within one chunk of the declared
+    length instead of filling memory, which is what `inflate_bounded` gives the
+    deflate path.
+    """
+    if _brotli is None:
+        raise ValueError("brotli container: install the brotli module to decode it")
+    dec = _brotli.Decompressor()
+    out = bytearray()
+    try:
+        for i in range(0, len(payload), DECODE_CHUNK):
+            out += dec.process(payload[i:i + DECODE_CHUNK])
+            if len(out) > limit:
+                raise ValueError(
+                    f"brotli payload expands past the declared {limit} bytes")
+    except _brotli.error as exc:
+        raise ValueError(f"damaged brotli payload: {exc}") from exc
+    if not dec.is_finished:
+        raise ValueError("truncated brotli payload")
+    return bytes(out)
+
+
+def lzma_bounded(payload: bytes, limit: int) -> bytes:
+    """LZMA-decode `payload`, refusing to produce more than `limit` bytes."""
+    dec = lzma.LZMADecompressor()
+    try:
+        out = dec.decompress(payload, limit + 1)
+    except lzma.LZMAError as exc:
+        raise ValueError(f"damaged lzma payload: {exc}") from exc
+    if len(out) > limit or not dec.eof:
+        raise ValueError(f"lzma payload expands past the declared {limit} bytes")
+    return out
 
 
 def brotli_decode(payload: bytes, n: int) -> bytes:
     """The mode 5 payload, checked against the declared length."""
-    if _brotli is None:
-        raise ValueError("brotli container: install the brotli module to decode it")
-    out = _brotli.decompress(payload)
+    out = brotli_bounded(payload, n)
     if len(out) != n:
         raise ValueError(f"decoded {len(out)} bytes, expected {n}")
     return out
@@ -452,6 +715,8 @@ def decompress(blob: bytes) -> bytes:
         raise ValueError(f"container declares {n} bytes, over the {MAX_DECLARED} limit")
     if mode == BROTLI_MODE:
         return brotli_decode(blob[HEADER.size:], n)
+    if mode == FILTER_MODE:
+        return filtered_decode(blob)
     if mode in (3, 4, 6):              # the ROLZ and table containers live in moc5_rc
         from moc5_rc import decompress_lz
         return decompress_lz(blob)

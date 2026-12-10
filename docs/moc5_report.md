@@ -4122,9 +4122,156 @@ sha256. The estimate said 45 s and the run took 42.0 s, so the 1.4 s per KB esti
 - Screenshot: `runs/site_cap32k.png` (gitignored).
 - Not checked: the same file in Firefox or Safari.
 
+## Part 48 — the filters that beat Brotli, and the six files it still owns
+
+The ask: beat Brotli on everything. The honest answer after measuring: five of eleven files, three of them
+by a wide margin, and on the other six the container is Brotli's own payload plus the header. Nothing in
+the measurement set ends up larger than Brotli apart from that framing.
+
+### What changed
+
+Container mode 7 is a reversible filter followed by one backend. The header carries the filter and the
+backend; the payload is a single backend stream.
+
+| filter | reversible transform | wins on |
+| :--- | :--- | :--- |
+| raw | none | files where LZMA alone beats Brotli (`slices.bin`) |
+| delta | each byte against the one before it | rasters, voxel grids, volumes |
+| columns | rows split on `,`, grouped by column, each row's field count and each field's length as varints | tables |
+
+Backends are Brotli quality 11, lgwin 24 (smallest of MODE_GENERIC, MODE_TEXT, MODE_FONT on files up to
+1 MiB; the mode is an encoder hint, so decoding needs nothing) and LZMA in an xz container at preset
+9 | PRESET_EXTREME. `pick_container` tries the plain candidates first, then raw, delta and columns with
+both backends, for files up to 4 MiB. The smallest blob ships, so nothing can grow.
+
+### The numbers
+
+Brotli is the bare payload at quality 11, lgwin 24. MOC5 is the container (24 B header included). Every
+container round-tripped. Full table and the losing alternatives: `results/brotli_chase.txt`.
+
+| file | bytes | Brotli 11 | MOC5 | candidate | against Brotli |
+| :--- | ---: | ---: | ---: | :--- | ---: |
+| volume3d.bin | 262 144 | 31 747 | **5 048** | delta+lzma | −84.1 % |
+| table.csv | 157 372 | 14 599 | **7 608** | columns+lzma | −47.9 % |
+| raster.bin | 262 144 | 148 342 | **111 555** | delta+brotli | −24.8 % |
+| voxels.bin | 262 144 | 16 575 | **14 082** | delta+brotli | −15.0 % |
+| slices.bin | 884 736 | 349 507 | **302 188** | raw+lzma | −13.5 % |
+| text.bin | 161 752 | 36 968 | 36 979 | brotli | +11 B |
+| cloud.ply | 252 119 | 227 276 | 227 300 | brotli | +24 B |
+| points.las | 249 227 | 139 805 | 139 829 | brotli | +24 B |
+| mesh.obj | 192 363 | 18 911 | 18 935 | brotli | +24 B |
+| make3d.py | 5 166 | 1 768 | 1 792 | brotli | +24 B |
+| noise.bin | 200 000 | 200 005 | 200 029 | brotli | +24 B |
+| **total** | 2 539 089 | 1 185 503 | **1 065 345** | | −10.1 % |
+
+Five wins, six losses, and the six losses are all the header: where Brotli wins, the container carries
+Brotli's payload and nothing else. Noise cannot be won at all — an incompressible file ends at its own
+size plus each codec's framing, and Brotli's framing is smaller than any container header.
+
+### What was tried and lost
+
+| attempt | result |
+| :--- | :--- |
+| Brotli MODE_TEXT / MODE_FONT | wins 13 B on text and 186 B on table; those two ship. Raster 147 619, worse than the delta |
+| byte-plane split, 2 and 4 planes | text 60 187, table 20 636, raster 153 493 |
+| delta by stride 2, 3, 4, 8, 16, 20, 34 | cloud.ply best 234 248, points.las 172 640, mesh.obj 23 308 — all worse than raw |
+| Paeth 2-D predictor, widths 256/512/1024 | raster 113 834 at the best width; the plain delta gives 111 555 |
+| LZMA's built-in delta filter, dist 1–128 | raster 117 960; volume 5 024 at dist 1, which is why delta+lzma ships |
+| LZMA lc=0, pb=0 | text 39 288, table 17 004 |
+| word substitution, top 64/128/200 identifiers | 37 446 / 37 169 / 36 976 — the dictionary costs what the substitution saves |
+| case-bit split | text 40 324 |
+| MOC5's own search on text | 40 473 |
+
+So text (a 161 KB slice of Python source) stays Brotli's by 11 bytes, and it is the one class where a win
+would need a better model, not a better filter. Brotli's static dictionary and long-range match finder
+are the difference, as Part 43 concluded.
+
+### Cost
+
+The comparison is heavier: one Brotli pass per mode (up to 1 MiB), then LZMA on raw, delta and columns.
+`pick_container` alone takes 0.34–2.4 s per corpus file and 14 s on the 884 KB slice, against about
+0.1–0.4 s before. The search still dominates: table.csv 36 s end to end, raster 70 s, text 33 s.
+
+### Verification
+
+- `python3 tests.py` — 48 tests, OK, including seven new ones: delta round-trip on all 256 byte values,
+  columns exact on a trailing newline, CRLF, an uneven row, an empty line and binary fields, both
+  backends round-tripping through `decompress_lz`, columns refusing non-tables, and a table shipping
+  smaller than bare Brotli.
+- `python3 moc5_rc.py compress corpus/table.csv` → 7 608 B, `[columns+lzma]`; `decompress` rebuilds the
+  input, `cmp` equal.
+- Published site, 16 KB of `table.csv`: `MOC 5.0 (engine, columns+lzma) 1.50 KB 21715 ms PASS`, saved
+  container 1 532 B, sha256 `de6b7834…` — the same hash as CPython on the same file. So mode 7 decodes
+  inside Pyodide as well.
+- Every row of the table above round-tripped in the measurement run.
+- Not checked: mode 7 on files above 4 MiB (the block stream handles those), and the browsers other than
+  Chromium.
+
+## Part 49 — the Brotli and filtered decoders are bounded too
+
+The hardening branch bounded the deflate path and left the other two decoders reading their whole payload
+before they compared it with the header. Two functions close that: `lzma_bounded` passes `max_length` to
+`LZMADecompressor` and fails when the stream is not finished at that point, and `brotli_bounded` feeds the
+payload through `brotli.Decompressor` in 1 KiB chunks and checks the output after each one, because the
+binding has no max-length argument. `brotli_decode` (mode 5) and `filtered_decode` (mode 7) both call them,
+with the declared length as the limit; the columns filter gets `2n + 1024`, because its stream carries a
+length byte per field and a count per row and so can pass `n`. A forged header that declares 1 KB and
+carries a 50 MB bomb now raises `ValueError` in both modes instead of allocating.
+
+### Verification
+
+- `python3 tests.py` — 56 tests, OK. Two are new in `HostileInputTests`: a Brotli bomb behind a mode 5
+  header that declares 1 KB, and a mode 7 bomb for each backend, with the honest container decoding on the
+  same run.
+- `python3 site/sync_py.py` — the site copies of `moc5_volume.py` carry the bound as well.
+
+## Part 50 — 200 GB: one container refuses, the block stream carries it
+
+A 200 GB file cannot be one container. The header holds the length in 32 bits, and the decoder already
+refused anything over `MAX_DECLARED` (1 GiB), but the writer did not say so: it reached `struct.error` or
+allocated until the host gave up. `moc5_volume.check_input_size` now refuses such an input with a
+`ValueError` that names the way out, and `pick_container` calls it, so every CLI path hits it.
+
+The block stream is the answer, and it was already 64-bit clean: `u32` per block, `u64` total in the
+trailer, one block in RAM. What was missing for a run measured in hours was a sign of life, so
+`moc5_stream.py` prints a progress line to stderr every 10 s (bytes, MB/s, time left); stdout stays one
+summary line. A block larger than the 1 GiB decoder bound is refused.
+
+Measured here with a sparse 5 GiB file (5 368 709 120 B), 1 280 blocks of 4 MiB:
+
+| step | size | time | rate | peak RSS |
+|---|---|---|---|---|
+| compress | 5 368 709 120 -> 5 236 540 B | 23.3 s | 230 MB/s | 29 MiB |
+| decompress | 5 236 540 -> 5 368 709 120 B | 18.7 s | 287 MB/s | 33 MiB |
+| compare | `cmp` equal, trailer sha256 ok | — | — | — |
+
+That is past the 4 GiB mark where a 32-bit length would break, at 33 MiB of memory. A 200 GB file is
+about 14 minutes of compress and 19 minutes of decode at that rate by arithmetic; it is an estimate, not
+a measurement. Nothing in the format stops it: 200 GB is 200 000 blocks of 1 MiB and 1 MB of framing.
+
+The page had the real limit. It stopped at 512 MiB because it kept the input, the container and the
+download copy in the tab. Above 16 MiB the page now asks where to write, then streams the container to
+that file block by block (1 MiB up to 256 MiB, 4 MiB above), and verifies by reading the written file back
+and hashing it. The tab holds one block and one hash state, so the input size stops at the disk, not the
+heap: 200 GB needs 200 GB free and about two hours. Browsers without the file-save API (Firefox, Safari)
+keep the old path and the 512 MiB stop.
+
+### Verification
+
+- `python3 tests.py` — 60 tests, OK. Four are new in `LargeInputTests`: the 1 GiB and 200 GB inputs are
+  refused with the stream named, the 1 GiB limit itself is accepted, the trailer holds 200 GB, an
+  oversized block is refused, and `declared_total` reads a real trailer.
+- `python3 moc5_stream.py compress /tmp/big5g.bin` — the 5 GiB round trip above, both ways under 24 s.
+- Browser (Chromium, this site's page, a stub for the save dialog): a 20 MB text file wrote 2 706 463 B
+  in 44 chunks with the magic and block size in place, decoded it back from the written file, PASS, 87.1 %
+  saved. A 20 MB file of zeros wrote 20 940 B; the same input through the same `stream.js` under Node gave
+  the same 20 940 B, and Python decoded that container and `cmp` matched the zeros.
+- Not tested: 200 GB itself. This host has 7 GB of disk and 3.9 GB of RAM, so the 5 GiB run and the
+  arithmetic are what back the claim.
+
 ## Verification
 
-`python3 tests.py` — 40 tests, OK (18 s here). `MOC5_NO_C=1 python3 tests.py` — 38 run, 2 skipped, OK.
+`python3 tests.py` — 56 tests, OK (34 s here, after Part 49). `MOC5_NO_C=1 python3 tests.py` — 38 run, 2 skipped, OK.
 `test_size_grid_is_opt_in` now asserts that every default candidate is in the size grid (a subset test;
 the grids are no longer a prefix of one another, because the dropped candidates sit in the middle of
 the old tuple) and that no shipped candidate carries literal model 2. Its behavioural checks are
@@ -4136,3 +4283,52 @@ size-identical: baseline and optimized `compress corpus/table.csv` both write 17
 configuration `order 3 slots 4 literal 3 min 8 z 32x4918 shifts 2/4/4/17`, and `cmp` says the two
 containers match. `results/opt_results.txt` also records the profile, the phase split, the memory
 measurements and the decode table.
+
+## Part 51 — The improve-ratio branch merged, and tested
+
+`origin/improve-ratio` (2a8c1fb) adds literal mode 4 (adaptive-rate counters, which carry a hit count
+and learn at 1/(n+1.5)), the column transform for comma-separated tables (`moc5_tab.py`, container
+mode 6), a one-byte stored form, `ship_best()` as the one place that picks a container, and a 64 KiB
+prefix screen in the search. It forked from `main` at 93c1b61, before Parts 47–50, so it had to be
+merged first.
+
+The merge conflicted in four spots, each one line of reasoning:
+
+| file | both sides changed | resolution |
+|---|---|---|
+| `moc5_volume.py` `pick_container` | branch adds the stored form; main adds the mode 7 filters | both kept: stored first, filters last, since they are the slow candidates |
+| `moc5_volume.py` `decompress` | branch routes modes 3, 4, 6; main routes mode 7 | mode 7 goes to `filtered_decode`, modes 3, 4, 6 to `decompress_lz` |
+| `moc5_rc.py` CLI `compress` | branch prints the `ship_best` tag; main rebuilt the choice from `pick_container` | kept `ship_best`, and a tag that is not search, brotli, stored or table prints as it is |
+| `tests.py` | different test classes at the same line | all three kept: `TableAndStoredTests`, `PruningTests`, `LargeInputTests` |
+
+The site copies were regenerated with `python3 site/sync_py.py`, so the page runs the merged code.
+
+### Verification
+
+`python3 tests.py` — 68 tests, OK (59 s), with the C core rebuilt from the new `moc5_lit.c`. That run
+includes the C/Python byte-parity test for literal modes 3 and 4, so the two paths make the same
+container. `MOC5_NO_C=1 python3 tests.py` — 68 run, 3 skipped, OK (220 s).
+
+Corpus, CLI in and CLI out, `cmp` on every file. The same five inputs went through `main` (a worktree
+at 1734307) and through the merged tree, one build at a time on this 2 vCPU host:
+
+| file | main: bytes, wall time | merged: bytes, wall time | tag on the merged side |
+|---|---|---|---|
+| `noise.bin` | 200 029, 0.7 s | 200 001, 0.9 s | stored (1 byte over the input) |
+| `raster.bin` | 111 555, 78.1 s | 111 555, 53.0 s | delta+brotli |
+| `table.csv` | 7 608, 40.7 s | 167, 30.3 s | column transform (moc5_tab) |
+| `text.bin` | 36 979, 35.0 s | 36 979, 25.1 s | brotli q11 |
+| `volume3d.bin` | 5 048, 34.2 s | 5 048, 16.8 s | delta+lzma |
+
+The one-container sizes are equal or smaller on the merged side, and every file decodes back byte for
+byte. The search alone, one grid, `top` 1, on `text.bin`: main 40 473 B in 32.9 s, merged 37 249 B in
+20.5 s. That is the same shape as the branch's claim (47436 from 50962 on its own measurement of this
+corpus), but this checkout measures both sides smaller, so the numbers here are the ones reported.
+
+Block stream, merged code, 64 MiB of `runs/save_300m.txt`: 67 108 864 -> 12 620 497 B (81.2 % smaller)
+in 3.6 s with 23 MiB peak RSS; decode 0.3 s at 251 MB/s, trailer checksum ok, sha256 equal and `cmp`
+equal. `results/stream_results.txt` and `results/opt_results.txt` carry these rows.
+
+Not tested here: the published page in a browser with the merged site files, the real save dialog, and
+200 GB. The page's Python is the same merged file that `tests.py` imports, and `site/sync_py.py --check`
+says the copies are current.

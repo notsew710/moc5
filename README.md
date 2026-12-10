@@ -138,6 +138,26 @@ Brotli wins, the container is Brotli plus its 24-byte header, and nothing more. 
 `brotli` module; without it the rest of the codec is unchanged. The price is time: every encode that
 reaches the comparison pays about 0.7 MB/s for Brotli quality 11.
 
+Since Part 48 the container also tries a reversible filter in front of Brotli or LZMA (mode 7): a byte
+delta, or a grouping by column for tables. A table repeats down a column and Brotli on the raw bytes
+cannot see that, so the filter is what wins there. Measured against bare Brotli quality 11 on the same
+files: table.csv 7 608 B against 14 599 B, raster.bin 111 555 against 148 342, volume3d.bin 5 048 against
+31 747, voxels.bin 14 082 against 16 575, slices.bin 302 188 against 349 507. On the six files where a
+filter does not win, the container is Brotli's own payload plus the 24-byte header. Text is one of them:
+36 979 B against 36 968 B. `results/brotli_chase.txt` has the table and the alternatives that lost.
+
+A 200 GB file is not one container: the header holds the length in 32 bits and the decoder refuses
+anything over 1 GiB. Since Part 50 that refusal is the writer's too — `moc5_volume.check_input_size`
+raises a `ValueError` that names `moc5_stream.py`, instead of a `struct.error` or a dead host. The block
+stream carries the size: `u32` per block, `u64` total in the trailer, one block in RAM, and a progress
+line on stderr every 10 s. Measured on a 5 GiB sparse file here (past the 4 GiB mark): 5 368 709 120 B
+→ 5 236 540 B in 23.3 s at 230 MB/s with 29 MiB peak RSS, and back in 18.7 s with 33 MiB, `cmp` equal.
+200 GB is about 14 minutes each way at that rate, by arithmetic. The published page now writes the
+container straight to a file you choose when the browser allows it (Chrome, Edge): 1 MiB blocks to
+256 MiB, 4 MiB above, then it reads the file back and checks the sha256. The tab holds one block, so
+200 GB needs 200 GB of disk and about two hours of browser deflate, not memory. Firefox and Safari keep
+the old in-tab path and its 512 MiB stop.
+
 That choice is one function, `moc5_volume.pick_container`, and every path calls it: `moc5_volume.py
 compress`, `moc5_rc.py compress` and the lab page. So the two CLI commands never disagree about the
 container for the same bytes (Part 43). `moc5_volume.py decompress` also reads ROLZ and Brotli files now,

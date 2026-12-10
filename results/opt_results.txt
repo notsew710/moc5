@@ -153,3 +153,22 @@ python3 opt_bench.py --dir . --compare runs/baseline --repeat 1 --json runs/opt_
             "rolz order 3 slots 4 literal 3 min 8 z 32x4918 shifts 2/4/4/17"
   optimized: same command, same size, same chosen configuration
   cmp:       BYTES IDENTICAL
+
+9. improve-ratio branch merged (Part 51)
+----------------------------------------
+  Same five corpus files, CLI in and CLI out, cmp equal on every file.
+  main = 1734307, merged = improve-ratio + main.  One build at a time, 2 vCPU host.
+
+  file            main bytes   main s   merged bytes   merged s   tag (merged)
+  noise.bin           200029      0.7         200001        0.9   stored
+  raster.bin          111555     78.1         111555       53.0   delta+brotli
+  table.csv             7608     40.7            167       30.3   column transform (moc5_tab)
+  text.bin             36979     35.0          36979       25.1   brotli q11
+  volume3d.bin          5048     34.2           5048       16.8   delta+lzma
+
+  search alone, one grid, top 1, text.bin:
+    main    40 473 B in 32.9 s
+    merged  37 249 B in 20.5 s
+
+  tests: python3 tests.py            68 tests, OK (59 s), C core rebuilt
+         MOC5_NO_C=1 python3 tests.py 68 run, 3 skipped, OK (220 s)

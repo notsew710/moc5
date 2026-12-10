@@ -515,9 +515,68 @@ class ChooserTests(unittest.TestCase):
         plain = V.deflate_blob(data)
         br = V.brotli_blob(data)
         small = min((plain, "deflate"), (br, "brotli"), key=lambda kv: len(kv[0]))
-        self.assertEqual(V.pick_container(data, None, 9)[0], small[0])
+        # The filtered candidates may win, but they can never make it bigger.
+        blob = V.pick_container(data, None, 9)[0]
+        self.assertLessEqual(len(blob), len(small[0]))
+        self.assertEqual(V.decompress(blob), data)
         bigger = V.deflate_blob(data) + b"\0" * 8   # a search blob that lost
-        self.assertEqual(V.pick_container(data, bigger, 9)[0], small[0])
+        blob = V.pick_container(data, bigger, 9)[0]
+        self.assertLessEqual(len(blob), len(small[0]))
+        self.assertEqual(V.decompress(blob), data)
+
+
+class FilterTests(unittest.TestCase):
+    """Mode 7: a filter then Brotli or LZMA, and the inverse that must match."""
+
+    # Awkward tables on purpose: trailing newline, CRLF, an uneven row, an
+    # empty line, and a field holding a comma would break a naive transpose.
+    TABLES = (b"a,b\n1,2\n3,4\n", b"a,b\r\n1,2\r\n", b"a,b,c\n1,2\n\n3,4,5\n",
+              b"", b"\n", b"no commas here\njust lines\n",
+              b"x,y\n\xff\x00,\xfe\n".replace(b"\n", b"\n"))
+
+    def test_delta_filter_round_trips_every_byte(self):
+        data = bytes(range(256)) * 8
+        self.assertEqual(V.delta1_decode(V.delta1_encode(data)), data)
+        self.assertEqual(V.delta1_decode(V.delta1_encode(b"")), b"")
+
+    def test_columns_transpose_is_exact(self):
+        for data in self.TABLES:
+            with self.subTest(data=data[:20]):
+                stream, ncols, nrows = V.columns_encode(data)
+                self.assertEqual(V.columns_decode(stream, ncols, nrows), data)
+
+    def test_filtered_container_round_trips_both_backends(self):
+        table = b"id,value\n" + b"".join(b"%d,%d\n" % (i, i // 3)
+                                         for i in range(400))
+        for data in (TEXT[:4000], table):
+            for backend in (V.BACKEND_LZMA, V.BACKEND_BROTLI):
+                if backend == V.BACKEND_BROTLI and V._brotli is None:
+                    continue
+                for filter_id in (V.FILTER_DELTA, V.FILTER_COLUMNS):
+                    blob = V.filtered_blob(data, filter_id, backend)
+                    if blob is None:
+                        continue
+                    with self.subTest(backend=backend, filter_id=filter_id):
+                        self.assertEqual(V.HEADER.unpack_from(blob, 0)[1],
+                                         V.FILTER_MODE)
+                        self.assertEqual(R.decompress_lz(blob), data)
+
+    def test_columns_only_apply_to_tables(self):
+        self.assertIsNone(V.filtered_blob(TEXT[:4000], V.FILTER_COLUMNS))
+        self.assertTrue(V._looks_columns(b"a,b\n1,2\n" * 40))
+        self.assertFalse(V._looks_columns(b"{\"json\": 1}"))
+
+    def test_a_table_gets_smaller_than_brotli_alone(self):
+        if V._brotli is None:
+            self.skipTest("brotli module not installed")
+        import brotli
+        table = b"id,name,amount\n" + b"".join(
+            b"%d,user%05d,%.2f\n" % (i, i % 977, i / 100.0) for i in range(600))
+        blob, tag = V.pick_container(table, None, 9)
+        self.assertEqual(V.decompress(blob), table)
+        bare = len(brotli.compress(table, quality=11, lgwin=24)) + V.HEADER.size
+        self.assertLess(len(blob), bare)
+        self.assertIn("+", tag)
 
 
 def _write(path, data):
@@ -758,6 +817,36 @@ class PruningTests(unittest.TestCase):
         self.assertIn(min(sizes, key=sizes.get), keep)
 
 
+class LargeInputTests(unittest.TestCase):
+    """Sizes one container cannot hold: refuse them, and let the stream carry them."""
+
+    def test_one_container_refuses_over_the_declared_limit(self):
+        for n in (V.MAX_DECLARED + 1, 200 * 10**9):
+            with self.subTest(n=n):
+                with self.assertRaises(ValueError) as caught:
+                    V.check_input_size(n)
+                self.assertIn("moc5_stream", str(caught.exception))
+        V.check_input_size(V.MAX_DECLARED)        # the limit itself is accepted
+
+    def test_stream_trailer_carries_200_gb(self):
+        total = 200 * 10**9
+        packed = S.TRAILER.pack(S.TAG_END, 0, total, bytes(32))
+        self.assertEqual(S.TRAILER.unpack(packed)[2], total)
+
+    def test_stream_block_over_the_record_limit_is_refused(self):
+        with self.assertRaises(ValueError):
+            S.compress_stream(__file__, os.devnull, block=V.MAX_DECLARED + 1)
+
+    def test_declared_total_reads_the_trailer(self):
+        import tempfile
+        data = bytes(range(256)) * 300
+        with tempfile.TemporaryDirectory() as tmp:
+            src, mid = os.path.join(tmp, "a"), os.path.join(tmp, "a.moc5s")
+            _write(src, data)
+            S.compress_stream(src, mid, block=4096)
+            self.assertEqual(S.declared_total(mid), len(data))
+
+
 class HostileInputTests(unittest.TestCase):
     """Forged containers fail with ValueError, quickly, without huge allocations."""
 
@@ -790,6 +879,30 @@ class HostileInputTests(unittest.TestCase):
         blob = self.header(2, n=1000) + bomb
         with self.assertRaises(ValueError):
             R.decompress_lz(blob)
+
+    def test_brotli_bomb_is_bounded(self):
+        if V._brotli is None:
+            self.skipTest("brotli module not installed")
+        import brotli
+        bomb = brotli.compress(bytes(50_000_000), quality=11)   # ~50 KB -> 50 MB
+        blob = self.header(5, n=1000, gx=0, gy=0) + bomb
+        with self.assertRaises(ValueError):
+            V.decompress(blob)
+
+    def test_filtered_bomb_is_bounded(self):
+        data = bytes(4_000_000)
+        for backend in (V.BACKEND_LZMA, V.BACKEND_BROTLI):
+            if backend == V.BACKEND_BROTLI and V._brotli is None:
+                continue
+            with self.subTest(backend=backend):
+                blob = V.filtered_blob(data, V.FILTER_DELTA, backend)
+                self.assertIsNotNone(blob)
+                payload = blob[V.HEADER.size:]
+                forged = self.header(7, n=1000) + payload     # declares 1 KB
+                with self.assertRaises(ValueError):
+                    V.decompress(forged)
+                # The honest container still decodes.
+                self.assertEqual(V.decompress(blob), data)
 
     def test_stream_bomb_block_is_bounded(self):
         import hashlib

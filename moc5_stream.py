@@ -44,7 +44,35 @@ TRAILER = struct.Struct("<BIQ32s")
 TAG_STORED, TAG_DEFLATE, TAG_MOC5, TAG_END = 0, 1, 2, 0xFF
 
 BLOCK = 1 << 20            # 1 MiB: 500 GB is 512 000 blocks, 2.5 MB of framing
+BLOCK_MAX = MAX_DECLARED   # the decoder's own bound on one record
 MOC5_LIMIT = 1 << 18       # the search runs at a few KB/s; only small blocks get it
+
+
+def reporter(total_size: int, every: float = 10.0):
+    """A progress line every `every` seconds, for a run that takes hours.
+
+    200 GB at the speeds this host reaches is measured in hours, so a silent
+    process looks dead.  The line goes to stderr and does not touch stdout,
+    which stays one summary line for a script to read.
+    """
+    start = time.perf_counter()
+    state = {"last": start}
+    if total_size < (64 << 20):        # a small file finishes before a line helps
+        return None
+
+    def report(done: int) -> None:
+        now = time.perf_counter()
+        if now - state["last"] < every and done != total_size:
+            return
+        state["last"] = now
+        secs = now - start
+        rate = done / secs if secs > 0 else 0.0
+        left = (total_size - done) / rate if rate > 0 else 0.0
+        print(f"  {done / 1e9:.2f} of {total_size / 1e9:.2f} GB, "
+              f"{rate / 1e6:.1f} MB/s, about {left / 60:.0f} min left",
+              file=sys.stderr, flush=True)
+
+    return report
 
 
 def compress_stream(src, dst, block: int = BLOCK, level: int = 6,
@@ -60,6 +88,8 @@ def compress_stream(src, dst, block: int = BLOCK, level: int = 6,
         raise ValueError(f"unknown codec {codec!r}")
     if block < 1024:
         raise ValueError("block size must be at least 1024 bytes")
+    if block > BLOCK_MAX:
+        raise ValueError(f"block size must be at most {BLOCK_MAX} bytes")
     R = None
     if codec == "moc5":
         import moc5_rc as R  # noqa: F401  (only needed when the search runs)
@@ -164,6 +194,20 @@ def _decode_into(src, dst, digest, R, progress) -> None:
                 progress(total)
 
 
+def declared_total(src) -> int:
+    """The input length the stream's trailer promises, for a progress line."""
+    with open(src, "rb") as fi:
+        fi.seek(0, os.SEEK_END)
+        size = fi.tell()
+        if size < TRAILER.size:
+            return 0
+        fi.seek(size - TRAILER.size)
+        tail = fi.read(TRAILER.size)
+    if len(tail) != TRAILER.size:
+        return 0
+    return TRAILER.unpack(tail)[2]
+
+
 def peak_mb() -> float:
     """Peak resident memory of this process, in MiB."""
     import resource
@@ -193,14 +237,16 @@ def main(argv: list[str]) -> int:
     mb = lambda n: n / 1e6
     if args.cmd == "compress":
         res = compress_stream(args.src, args.dst, args.block, args.level,
-                              args.codec, args.moc5_limit, args.jobs)
+                              args.codec, args.moc5_limit, args.jobs,
+                              progress=reporter(os.path.getsize(args.src)))
         b, p, s = res["bytes"], res["packed"], res["secs"]
         print(f"{b} -> {p} bytes ({100 * (1 - p / max(1, b)):.1f}% smaller) in "
               f"{s:.1f} s, {mb(b) / s:.1f} MB/s, peak RSS {peak_mb():.0f} MiB "
               f"[stored {res['blocks'][TAG_STORED]}, deflate "
               f"{res['blocks'][TAG_DEFLATE]}, moc5 {res['blocks'][TAG_MOC5]}]")
     else:
-        res = decompress_stream(args.src, args.dst)
+        res = decompress_stream(args.src, args.dst,
+                                progress=reporter(declared_total(args.src)))
         b, s = res["bytes"], res["secs"]
         print(f"{b} bytes rebuilt in {s:.1f} s, {mb(b) / s:.1f} MB/s, "
               f"checksum ok, peak RSS {peak_mb():.0f} MiB")

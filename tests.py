@@ -847,6 +847,125 @@ class LargeInputTests(unittest.TestCase):
             self.assertEqual(S.declared_total(mid), len(data))
 
 
+class NativePredictorTests(unittest.TestCase):
+    """The C predictors in moc5_lit.c produce the Python loops' bytes."""
+
+    def test_native_matches_python(self):
+        if V._native() is None:
+            self.skipTest("moc5_lit.c is not built on this host")
+        rng = random.Random(11)
+        for _ in range(120):
+            n = rng.choice([1, 2, 5, 17, 300, 1024, 1025, 3000])
+            nx, ny = rng.choice([1, 2, 3, 7, 16, 64]), rng.choice([1, 2, 5, 8])
+            kind = rng.choice(["rand", "smooth", "const"])
+            data = (bytes(rng.randrange(256) for _ in range(n)) if kind == "rand" else
+                    bytes((i // 3 + rng.randrange(3)) & 255 for i in range(n)) if kind == "smooth"
+                    else bytes([7]) * n)
+            for axis in range(4):
+                enc = V.delta_encode(data, axis, nx, ny)
+                self.assertEqual(enc, V.delta_encode_py(data, axis, nx, ny))
+                self.assertEqual(V.delta_decode(enc, axis, nx, ny), data)
+            enc = V.med_encode(data, nx, ny)
+            self.assertEqual(enc, V.med_encode_py(data, nx, ny))
+            self.assertEqual(V.med_decode(enc, nx, ny), data)
+            choices, resid = V.adaptive_encode(data, nx, ny)
+            self.assertEqual((choices, resid), V.adaptive_encode_py(data, nx, ny))
+            self.assertEqual(V.adaptive_decode(resid, choices, nx, ny), data)
+
+    def test_bad_geometry_still_raises(self):
+        for fn in (lambda: V.delta_encode(b"abc", 0, 0, 1), lambda: V.med_encode(b"abc", 0, 1)):
+            with self.assertRaises(ZeroDivisionError):
+                fn()
+
+
+class NativeDecodeTests(unittest.TestCase):
+    """The C decode loop agrees with the Python one, on good and damaged streams."""
+
+    def decode_both(self, blob):
+        out = []
+        for use_c in (True, False):
+            saved = R._LITC, R._LITC_TRIED
+            if not use_c:
+                R._LITC, R._LITC_TRIED = None, True
+            try:
+                try:
+                    out.append(R.decompress_lz(blob))
+                except ValueError as exc:
+                    out.append(("error", str(exc)[:20]))
+            finally:
+                R._LITC, R._LITC_TRIED = saved
+        return out
+
+    def test_good_streams_agree(self):
+        if R._lit_c_lib() is None or not hasattr(R._lit_c_lib(), "moc5_lz_decode"):
+            self.skipTest("moc5_lit.c is not built on this host")
+        rng = random.Random(21)
+        for lit in (3, 4):
+            for axis, gx, gy in ((R.AXIS_NONE, 40, 40), (2, 40, 40), (5, 40, 40)):
+                data = bytes((TEXT * 3)[i] ^ (rng.randrange(4) if i % 7 == 0 else 0)
+                             for i in range(3000))
+                blob = R.compress_lz(data, axis, gx, gy, fallback=False, combos=((3, 2, lit, 4),))
+                c_out, py_out = self.decode_both(blob)
+                self.assertEqual(c_out, data)
+                self.assertEqual(py_out, data)
+
+    def test_damaged_streams_agree(self):
+        if R._lit_c_lib() is None or not hasattr(R._lit_c_lib(), "moc5_lz_decode"):
+            self.skipTest("moc5_lit.c is not built on this host")
+        rng = random.Random(22)
+        data = (TEXT * 2)[:4000]
+        blob = bytearray(R.compress_lz(data, 2, 40, 40, fallback=False, combos=((3, 2, 4, 4),)))
+        for _ in range(12):
+            bad = bytearray(blob)
+            for _ in range(3):
+                bad[rng.randrange(R.HEADER.size + 4, len(bad))] ^= 1 << rng.randrange(8)
+            c_out, py_out = self.decode_both(bytes(bad))
+            if isinstance(c_out, tuple) or isinstance(py_out, tuple):
+                self.assertEqual(type(c_out), type(py_out))
+            else:
+                self.assertEqual(c_out, py_out)
+
+
+class EffortTests(unittest.TestCase):
+    """fast / balanced / best all write containers the one decoder reads."""
+
+    def test_every_effort_round_trips(self):
+        table = ("id,v\n" + "\n".join(f"{i},{i * 7 % 31}" for i in range(400))).encode()
+        rng = random.Random(4)
+        noise = bytes(rng.randrange(256) for _ in range(3000))
+        for data in (TEXT[:6000], table, noise, b"", b"a"):
+            sizes = {}
+            for effort in R.EFFORTS:
+                blob, tag, _entry = R.ship_best(data, effort=effort)
+                self.assertEqual(R.decompress_lz(blob), data, (effort, tag))
+                self.assertEqual(V.decompress(blob), data, (effort, tag))
+                sizes[effort] = len(blob)
+            self.assertLessEqual(sizes["best"], sizes["fast"] + 1)
+
+    def test_fast_never_runs_the_model_search(self):
+        calls = []
+        orig = R.encode_lz
+        R.encode_lz = lambda *a, **k: calls.append(1) or orig(*a, **k)
+        try:
+            R.ship_best(TEXT[:6000], effort="fast")
+        finally:
+            R.encode_lz = orig
+        self.assertEqual(calls, [])
+
+    def test_unknown_effort_is_refused(self):
+        with self.assertRaises(ValueError):
+            R.ship_best(b"abc", effort="turbo")
+
+    def test_native_contexts_match_python(self):
+        rng = random.Random(8)
+        for _ in range(30):
+            n = rng.choice([1, 7, 300, 2000])
+            nx, ny = rng.choice([1, 3, 16, 64]), rng.choice([1, 4, 9])
+            data = bytes(rng.randrange(256) for _ in range(n))
+            want = bytearray(R.context_of(data, i, nx, ny) for i in range(n))
+            self.assertEqual(R._contexts(data, nx, ny), want)
+
+
 class HostileInputTests(unittest.TestCase):
     """Forged containers fail with ValueError, quickly, without huge allocations."""
 

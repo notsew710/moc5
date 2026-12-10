@@ -98,6 +98,7 @@ from moc5_volume import (
     med_decode,
     med_encode,
     pick_container,
+    pick_fast,
     PICK_BROTLI,
     PICK_SEARCH,
     PICK_STORED,
@@ -651,7 +652,20 @@ LZ_SHIFTS = ((1, 5, 4, 17), (2, 4, 4, 17), (1, 4, 5, 17))
 # Part 24 has the measurements; both are size-neutral on the corpus.
 INCOMPRESSIBLE_MIN = 1 << 14   # below this the deflate probe costs more than it saves
 PROBE_BYTES = 1 << 16          # prefix used to predict the extra candidates
-JOBS = max(1, int(os.environ.get("MOC5_JOBS", "1") or 1))   # parallel search workers
+def _default_jobs() -> int:
+    """Search workers: MOC5_JOBS if set, else one per core up to 4 (1 in the browser).
+
+    The container is byte-identical for any worker count, so this only changes time.
+    """
+    env = os.environ.get("MOC5_JOBS")
+    if env:
+        return max(1, int(env))
+    if sys.platform in ("emscripten", "wasi"):
+        return 1
+    return max(1, min(4, os.cpu_count() or 1))
+
+
+JOBS = _default_jobs()                  # parallel search workers
 PARALLEL_MIN = 1 << 17         # break-even measured at ~100 KB: below it the hand-off costs more
 PRUNE_MIN = 1 << 17            # below this the prefix is most of the file: screen nothing
 PRUNE_SLACK = 0.03             # keep candidates within 3 % of the best on the prefix
@@ -1375,6 +1389,21 @@ def _lit_c_lib():
             ctypes.c_int]
     except AttributeError:
         pass
+    try:
+        lib.moc5_contexts.restype = ctypes.c_int
+        lib.moc5_contexts.argtypes = [
+            ctypes.POINTER(ctypes.c_uint8), ctypes.POINTER(ctypes.c_uint8),
+            ctypes.c_size_t, ctypes.c_int, ctypes.c_int]
+    except AttributeError:
+        pass
+    try:
+        lib.moc5_lz_decode.restype = ctypes.c_int
+        lib.moc5_lz_decode.argtypes = [
+            ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint8), ctypes.c_size_t,
+            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+            ctypes.c_int, ctypes.c_int]
+    except AttributeError:
+        pass
     _LITC = lib
     return lib
 
@@ -1501,6 +1530,19 @@ class _CLitDecoder:
         return self._lit(self.h, hist, mp, cx2 & 0xFFFFFFFF,
                          0 if cx2 < 0 else 1, grad, 0)
 
+    def rolz(self, n, nx, ny, order, slot_bits, min_match, axis):
+        """Run the whole ROLZ decode loop in C and return the bytes."""
+        import ctypes
+        out = (ctypes.c_uint8 * max(1, n))()
+        rc = self.lib.moc5_lz_decode(self.h, out, n, nx, ny, order, slot_bits,
+                                     min_match, axis)
+        self.close()
+        if rc == 3:
+            raise ValueError("corrupt match reference")
+        if rc:
+            raise ValueError(f"C ROLZ decoder failed ({rc})")
+        return bytes(out[:n])
+
     def close(self):
         if self.h is not None:
             try:
@@ -1578,6 +1620,14 @@ def _contexts(resid, nx: int, ny: int) -> bytearray:
     keeps `context_of` as the only definition of the context -- a second copy of
     the formula is a second place for encoder and decoder to disagree.
     """
+    lib = _lit_c_lib()
+    n = len(resid)
+    if lib is not None and hasattr(lib, "moc5_contexts") and n and nx > 0 and ny > 0:
+        import ctypes
+        src = (ctypes.c_uint8 * n).from_buffer_copy(resid)
+        out = (ctypes.c_uint8 * n)()
+        if lib.moc5_contexts(src, out, n, nx, ny) == 0:
+            return bytearray(out)
     return bytearray(context_of(resid, i, nx, ny) for i in range(len(resid)))
 
 
@@ -1694,6 +1744,9 @@ def decode_lz(stream: bytes, n: int, nx: int, ny: int,
         lit_mode = 3
     clit = _lit_c_lib() if lit_mode == 3 else None
     dec = _CLitDecoder(stream, shifts, adapt) if clit else RangeDecoder(stream)
+    if clit is not None and hasattr(clit, "moc5_lz_decode"):
+        # The whole loop in C: same bytes, and no ctypes call per bit.
+        return dec.rolz(n, nx, ny, order, slot_bits, min_match, axis)
     db = dec.bit
     lit = ResidualModel()
     lm = ((None if clit else LiteralModel3(adapt)) if lit_mode == 3 else
@@ -2149,26 +2202,52 @@ def compress_lz(data: bytes, axis: int = 4, nx: int | None = None,
 TABLE_MODE = 6       # a MOC5 container of a column-major transform of a CSV (moc5_tab)
 
 
+EFFORTS = ("fast", "balanced", "best")
+
+
 def ship_best(data: bytes, top: int = 1, grids=None, level: int = 9,
-              fast: bool = False, jobs: int | None = None, **kw):
+              fast: bool = False, jobs: int | None = None, effort: str = "best", **kw):
     """The container a CLI or page ships for `data`, and how it was chosen.
 
-    Candidates: the search over `data`, deflate, brotli (when installed), the
-    stored form, and, for rectangular comma-separated text, the search over its
-    column-major transform (moc5_tab).  Returns (blob, tag, entry) where `entry`
-    is the search's own entry for `data` (None when it was skipped).
+    `effort` trades time for size; every level writes containers the same
+    decoder reads:
+      fast      no context-mixing search: deflate, stored, fast LZMA (and the
+                columns filter), and the table transform.  Tens of MB/s.
+      balanced  one context-mixing candidate on the best-looking geometry, plus
+                the fast candidates.  About one pass of the model (~0.5 MB/s).
+      best      the full candidate search, Brotli and extreme LZMA (the default).
+    Candidates at `best`: the search over `data`, deflate, brotli (when
+    installed), the stored form, and, for rectangular comma-separated text, the
+    search over its column-major transform (moc5_tab).  Returns (blob, tag,
+    entry); `entry` is the search's own entry for `data` (None when skipped).
     """
     import moc5_tab
-    grids = grids if grids is not None else (LZ_COMBOS,)
-    args = dict(level=level, fast=fast, **kw)
+    if effort not in EFFORTS:
+        raise ValueError(f"effort must be one of {EFFORTS}")
+    if effort == "best":
+        grids = grids if grids is not None else (LZ_COMBOS,)
+        args = dict(level=level, fast=fast, **kw)
+        pick = pick_container
+    else:
+        one = (SCREEN_COMBO,) if effort == "balanced" else None
+        grids = (one,) if one else None
+        args = dict(level=level, fast=fast, refine=False, shifts=(LZ_SHIFTS[0],),
+                    rank_sample=2 * PROBE_BYTES, **kw)
+        pick = lambda d, s, lv: pick_fast(d, s, min(lv, 6))      # noqa: E731
     if jobs is not None:
         args["jobs"] = jobs
-    entry = lz_best_file(data, top, grids, **args)[0]
-    blob, tag = pick_container(data, None if entry is None else entry[0], level)
+
+    def search(buf):
+        if grids is None:
+            return None
+        return lz_best_file(buf, top, grids, **args)[0]
+
+    entry = search(data)
+    blob, tag = pick(data, None if entry is None else entry[0], level)
     t = moc5_tab.encode(data)
     if t is not None:
-        inner_entry = lz_best_file(t, top, grids, **args)[0]
-        inner, _ = pick_container(t, None if inner_entry is None else inner_entry[0], level)
+        inner_entry = search(t)
+        inner, _ = pick(t, None if inner_entry is None else inner_entry[0], level)
         wrapped = HEADER.pack(MAGIC, TABLE_MODE, 0, 0, 0, 0, len(data), 0, 0) + inner
         if len(wrapped) < len(blob):
             blob, tag = wrapped, "table"
@@ -2303,12 +2382,17 @@ def selfcheck() -> None:
 # --------------------------------------------------------------------------
 # benchmark
 # --------------------------------------------------------------------------
-def rank_predictors(data: bytes):
-    """Cheap proxy ranking: score configurations with the deflate pipeline."""
+def rank_predictors(data: bytes, sample: int | None = None):
+    """Cheap proxy ranking: score configurations with the deflate pipeline.
+
+    With `sample`, the shapes are still those of the whole file but each one is
+    scored on its first `sample` bytes: a third of the work on a 256 KiB file.
+    """
     scored = []
+    probe = data if sample is None or len(data) <= sample else data[:sample]
     for gx, gy in candidate_shapes(len(data)):
         for axis in range(6):
-            size = len(deflate_pipeline(data, "delta", axis=axis, nx=gx, ny=gy,
+            size = len(deflate_pipeline(probe, "delta", axis=axis, nx=gx, ny=gy,
                                         fallback=False))
             scored.append((size, axis, gx, gy))
     scored.sort()
@@ -2398,7 +2482,8 @@ def best_time(fn, repeat: int = 3):
 def lz_best_file(data: bytes, top: int = 1, grids=(LZ_COMBOS, LZ_COMBOS_SIZE),
                  level: int = 9, spend: dict | None = None,
                  ranked: list | None = None, jobs: int | None = None,
-                 fast: bool = False):
+                 fast: bool = False, refine: bool = True, shifts=None,
+                 rank_sample: int | None = None):
     """Best entry of each grid in `grids`, over the top-ranked geometry and raw bytes.
 
     Returns `None` for every grid when `incompressible(data)`: no candidate is
@@ -2413,7 +2498,7 @@ def lz_best_file(data: bytes, top: int = 1, grids=(LZ_COMBOS, LZ_COMBOS_SIZE),
     if incompressible(data) or (fast and not_worth_searching(data)):
         return [None] * len(grids)
     if ranked is None:
-        ranked = rank_predictors(data)
+        ranked = rank_predictors(data, rank_sample)
     geoms = [(axis, gx, gy) for _s, axis, gx, gy in ranked[:top]]
     geoms.append((AXIS_NONE, None, None))
     if len(data) >= PRUNE_MIN and len(geoms) > 1:
@@ -2429,7 +2514,8 @@ def lz_best_file(data: bytes, top: int = 1, grids=(LZ_COMBOS, LZ_COMBOS_SIZE),
     gate: dict = {}             # filled with "keep" by the first geometry probed
     for axis, gx, gy in geoms:
         for i, entry in enumerate(lz_best(data, axis, gx, gy, grids, level=level,
-                                          spend=spend, gate=gate, jobs=jobs)):
+                                          shifts=shifts, spend=spend, gate=gate,
+                                          jobs=jobs, refine=refine)):
             if best[i] is None or len(entry[0]) < len(best[i][0]):
                 best[i] = entry
     return best
@@ -2598,6 +2684,9 @@ def main(argv: list[str]) -> int:
                    help="deflate level of the fallback container")
     c.add_argument("--jobs", type=int, default=None,
                    help="worker processes for the candidate search (default MOC5_JOBS, or 1)")
+    c.add_argument("--effort", choices=EFFORTS, default="best",
+                   help="fast: no model search, tens of MB/s; balanced: one model "
+                        "candidate; best: the full search (default)")
     c.add_argument("--fast", action="store_true",
                    help="skip the search when deflate level 1 takes less than "
                         "%d %% of the file (packed formats); the container is then "
@@ -2621,7 +2710,8 @@ def main(argv: list[str]) -> int:
         data = open(args.src, "rb").read()
         grids = GRIDS[args.grid]
         blob, tag, entry = ship_best(data, args.top, grids, level=args.level,
-                                     fast=getattr(args, "fast", False))
+                                     fast=getattr(args, "fast", False),
+                                     effort=args.effort)
         if tag == "table":
             chosen = "column transform (moc5_tab) + search"
         elif tag == PICK_STORED:

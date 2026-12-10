@@ -152,7 +152,48 @@ def scan_order(n: int, d: tuple[int, int, int], shape=None) -> list[int]:
 # --------------------------------------------------------------------------
 # single-axis DPCM
 # --------------------------------------------------------------------------
-def delta_encode(data: bytes, axis: int, nx: int, ny: int) -> bytes:
+# --------------------------------------------------------------------------
+# native predictors: the loops below have C twins in moc5_lit.c (same arithmetic,
+# checked byte for byte by tests.py).  _native() is None when there is no
+# compiler or MOC5_NO_C is set, and every function then runs its Python loop.
+# --------------------------------------------------------------------------
+_NATIVE = [False, None]
+
+
+def _native():
+    if not _NATIVE[0]:
+        _NATIVE[0] = True
+        try:
+            import ctypes
+            import moc5_rc
+            lib = moc5_rc._lit_c_lib()
+            if lib is not None:
+                u8p, i64 = ctypes.POINTER(ctypes.c_uint8), ctypes.c_int64
+                lib.moc5_delta.argtypes = [u8p, u8p, i64, ctypes.c_int, i64, i64, ctypes.c_int]
+                lib.moc5_med.argtypes = [u8p, u8p, i64, i64, i64, ctypes.c_int]
+                lib.moc5_adaptive_enc.argtypes = [u8p, u8p, u8p, i64, i64, i64]
+                lib.moc5_adaptive_dec.argtypes = [u8p, u8p, u8p, i64, i64, i64, i64]
+                for f in (lib.moc5_delta, lib.moc5_med, lib.moc5_adaptive_enc,
+                          lib.moc5_adaptive_dec):
+                    f.restype = ctypes.c_int
+                _NATIVE[1] = lib
+        except Exception:
+            _NATIVE[1] = None
+    return _NATIVE[1]
+
+
+def _buf(data):
+    import ctypes
+    return (ctypes.c_uint8 * max(1, len(data))).from_buffer_copy(data or b"\0")
+
+
+def _out(n):
+    import ctypes
+    return (ctypes.c_uint8 * max(1, n))()
+
+
+
+def delta_encode_py(data: bytes, axis: int, nx: int, ny: int) -> bytes:
     n = len(data)
     out = bytearray(n)
     if axis == 0:
@@ -194,7 +235,7 @@ def delta_encode(data: bytes, axis: int, nx: int, ny: int) -> bytes:
     return bytes(out)
 
 
-def delta_decode(data: bytes, axis: int, nx: int, ny: int) -> bytes:
+def delta_decode_py(data: bytes, axis: int, nx: int, ny: int) -> bytes:
     n = len(data)
     out = bytearray(n)
     if axis == 0:
@@ -257,7 +298,7 @@ def _med_predict(a, b, c):
     return a + b - c
 
 
-def med_encode(data: bytes, nx: int, ny: int) -> bytes:
+def med_encode_py(data: bytes, nx: int, ny: int) -> bytes:
     n = len(data)
     out = bytearray(n)
     for i in range(n):
@@ -270,7 +311,7 @@ def med_encode(data: bytes, nx: int, ny: int) -> bytes:
     return bytes(out)
 
 
-def med_decode(data: bytes, nx: int, ny: int) -> bytes:
+def med_decode_py(data: bytes, nx: int, ny: int) -> bytes:
     n = len(data)
     out = bytearray(n)
     for i in range(n):
@@ -296,7 +337,7 @@ def _block_pred(buf, i, axis, nx, ny):
     return buf[i - nx * ny] if i >= nx * ny else 0
 
 
-def adaptive_encode(data: bytes, nx: int, ny: int):
+def adaptive_encode_py(data: bytes, nx: int, ny: int):
     n = len(data)
     nblocks = -(-n // BLOCK)
     choices = bytearray(nblocks)
@@ -320,7 +361,7 @@ def adaptive_encode(data: bytes, nx: int, ny: int):
     return bytes(choices), bytes(resid)
 
 
-def adaptive_decode(resid: bytes, choices: bytes, nx: int, ny: int) -> bytes:
+def adaptive_decode_py(resid: bytes, choices: bytes, nx: int, ny: int) -> bytes:
     n = len(resid)
     out = bytearray(n)
     for b, axis in enumerate(choices):
@@ -329,6 +370,65 @@ def adaptive_decode(resid: bytes, choices: bytes, nx: int, ny: int) -> bytes:
         for i in range(start, end):
             out[i] = (resid[i] + _block_pred(out, i, axis, nx, ny)) & 255
     return bytes(out)
+
+
+def delta_encode(data: bytes, axis: int, nx: int, ny: int) -> bytes:
+    lib = _native()
+    if lib is not None and data and 0 <= axis <= 3 and nx > 0 and ny > 0:
+        out = _out(len(data))
+        if lib.moc5_delta(_buf(data), out, len(data), axis, nx, ny, 0) == 0:
+            return bytes(out[:len(data)])
+    return delta_encode_py(data, axis, nx, ny)
+
+
+def delta_decode(data: bytes, axis: int, nx: int, ny: int) -> bytes:
+    lib = _native()
+    if lib is not None and data and 0 <= axis <= 3 and nx > 0 and ny > 0:
+        out = _out(len(data))
+        if lib.moc5_delta(_buf(data), out, len(data), axis, nx, ny, 1) == 0:
+            return bytes(out[:len(data)])
+    return delta_decode_py(data, axis, nx, ny)
+
+
+def med_encode(data: bytes, nx: int, ny: int) -> bytes:
+    lib = _native()
+    if lib is not None and data and nx > 0 and ny > 0:
+        out = _out(len(data))
+        if lib.moc5_med(_buf(data), out, len(data), nx, ny, 0) == 0:
+            return bytes(out[:len(data)])
+    return med_encode_py(data, nx, ny)
+
+
+def med_decode(data: bytes, nx: int, ny: int) -> bytes:
+    lib = _native()
+    if lib is not None and data and nx > 0 and ny > 0:
+        out = _out(len(data))
+        if lib.moc5_med(_buf(data), out, len(data), nx, ny, 1) == 0:
+            return bytes(out[:len(data)])
+    return med_decode_py(data, nx, ny)
+
+
+def adaptive_encode(data: bytes, nx: int, ny: int):
+    lib = _native()
+    if lib is not None and data and nx > 0 and ny > 0:
+        n = len(data)
+        nblocks = -(-n // BLOCK)
+        choices, resid = _out(nblocks), _out(n)
+        if lib.moc5_adaptive_enc(_buf(data), choices, resid, n, nx, ny) == 0:
+            return bytes(choices[:nblocks]), bytes(resid[:n])
+    return adaptive_encode_py(data, nx, ny)
+
+
+def adaptive_decode(resid: bytes, choices: bytes, nx: int, ny: int) -> bytes:
+    lib = _native()
+    if lib is not None and resid and nx > 0 and ny > 0 and choices and \
+            len(choices) * BLOCK >= len(resid) - BLOCK + 1 and set(choices) <= {0, 1, 2, ADAPT_RAW}:
+        n = len(resid)
+        out = _out(n)
+        if lib.moc5_adaptive_dec(_buf(resid), _buf(choices), out, n, nx, ny, len(choices)) == 0:
+            return bytes(out[:n])
+    return adaptive_decode_py(resid, choices, nx, ny)
+
 
 
 # --------------------------------------------------------------------------
@@ -524,15 +624,15 @@ def _brotli_payload(data: bytes) -> bytes | None:
     return best
 
 
-def _backend_payload(data: bytes, backend: int) -> bytes | None:
+def _backend_payload(data: bytes, backend: int, preset: int | None = None) -> bytes | None:
     if backend == BACKEND_BROTLI:
         return _brotli_payload(data)
     return lzma.compress(data, format=lzma.FORMAT_XZ,
-                         preset=9 | lzma.PRESET_EXTREME)
+                         preset=9 | lzma.PRESET_EXTREME if preset is None else preset)
 
 
 def filtered_blob(data: bytes, filter_id: int,
-                  backend: int = BACKEND_LZMA) -> bytes | None:
+                  backend: int = BACKEND_LZMA, preset: int | None = None) -> bytes | None:
     """Mode 7, or None when the filter does not apply or the backend is absent."""
     gx = gy = 0
     if filter_id == FILTER_DELTA:
@@ -543,7 +643,7 @@ def filtered_blob(data: bytes, filter_id: int,
         stream, gx, gy = columns_encode(data)
     else:
         stream = data
-    payload = _backend_payload(stream, backend)
+    payload = _backend_payload(stream, backend, preset)
     if payload is None:
         return None
     return (HEADER.pack(MAGIC, FILTER_MODE, filter_id, backend, 0, 0, len(data),
@@ -601,6 +701,33 @@ def check_input_size(n: int) -> None:
         raise ValueError(
             f"{n} bytes is over the {MAX_DECLARED} byte limit of one container; "
             "use moc5_stream.py, which compresses the file in blocks")
+
+
+FAST_LZMA_PRESET = 6      # ~8 MB/s where preset 9 + EXTREME runs ~2 MB/s
+
+
+def pick_fast(data: bytes, search: bytes | None = None,
+              level: int = 6) -> tuple[bytes, str]:
+    """The cheap container choice: no Brotli quality 11, no extreme LZMA.
+
+    Deflate, the stored form, LZMA at a fast preset (also behind the columns
+    filter when the file looks like a table) and, if given, a search result.
+    Tens of MB/s on a normal file, and every container it returns decodes with
+    the same `decompress` as the slow path.
+    """
+    check_input_size(len(data))
+    best, tag = deflate_blob(data, level), PICK_DEFLATE
+    if search is not None and len(search) < len(best):
+        best, tag = search, PICK_SEARCH
+    if len(data) + 1 < len(best):
+        best, tag = stored_blob(data), PICK_STORED
+    if len(data) <= FILTER_MAX and len(best) > 1:
+        ids = (FILTER_NONE, FILTER_COLUMNS) if _looks_columns(data) else (FILTER_NONE,)
+        for filter_id in ids:
+            blob = filtered_blob(data, filter_id, BACKEND_LZMA, FAST_LZMA_PRESET)
+            if blob is not None and len(blob) < len(best):
+                best, tag = blob, f"{FILTER_NAMES[filter_id]}+{BACKEND_NAMES[BACKEND_LZMA]}"
+    return best, tag
 
 
 def pick_container(data: bytes, search: bytes | None = None,

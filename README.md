@@ -327,8 +327,12 @@ says that the search and the Brotli/volume containers are not part of it, and th
 because the tab holds the file, the container and the download. `node site/check_stream.mjs` checks the
 writer against `node:crypto`, and `python3 moc5_stream.py decompress` rebuilds its containers byte for
 byte. Up to 32 KB the page runs the engine itself: Pyodide (CPython in WebAssembly) loads the same
-`moc5_rc.py` and `moc5_volume.py` in a worker, so the container is byte-identical to the engine's. The
-search is about 1.4 s per KB in the tab, so above 32 KB the block stream takes over. A Save button writes
+`moc5_rc.py` and `moc5_volume.py` in a worker, so the container is byte-identical to the engine's, and
+above that the block stream takes over because the search is slow. A checkbox, "Full engine above
+32.00 KB", runs the engine on any file up to 8 MiB instead: it calls `moc5_rc.ship_best`, the CLI's own
+choice, so the search, Brotli, LZMA, the filters and the table transform all compete. A file deflate
+cannot shrink by 10 % skips the search and finishes in a second; a compressible one really runs it,
+and 39 KB of text took 97 s in the tab for 10.00 KB against GZIP's 11.49 KB (report Part 57). A Save button writes
 the container through the browser's save dialog, or falls back to a plain download where the dialog is
 not available. Report Parts 45 and 46.
 

@@ -11,7 +11,7 @@ async function boot() {
   // moc5_rc imports it.
   await py.loadPackage(["brotli", "lzma"]);
   py.FS.mkdirTree("/moc5");
-  for (const name of ["moc5_rc.py", "moc5_volume.py", "engine.py"]) {
+  for (const name of ["moc5_rc.py", "moc5_volume.py", "moc5_tab.py", "engine.py"]) {
     const response = await fetch("py/" + name);
     if (!response.ok) throw new Error("cannot load py/" + name);
     py.FS.writeFile("/moc5/" + name, await response.text());

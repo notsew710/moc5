@@ -1,7 +1,8 @@
 """The MOC 5.0 engine, as the site runs it.
 
-This is the same call sequence `serve_bench.run` makes: the ROLZ search, then
-`pick_container` (search, deflate, Brotli).  The C literal core is left out on
+This is the same call `moc5_rc.ship_best` makes for the CLI: the ROLZ search,
+then every container candidate (deflate, Brotli, the delta and column filters,
+LZMA, the table transform).  The C literal core is left out on
 purpose: it only changes speed, and the container it produces is byte-identical
 to the pure Python one (checked with cmp on corpus/text.bin).
 """
@@ -17,9 +18,10 @@ GRID = M.GRIDS["default"]
 
 def run(data: bytes, fast: bool = False) -> dict:
     t0 = time.perf_counter()
-    entry = M.lz_best_file(data, 1, GRID, level=9, jobs=1, fast=fast)[0]
+    # ship_best is the CLI's own choice: the search, deflate, Brotli, the delta
+    # and column filters, and the table transform, smallest wins.
+    blob, tag, entry = M.ship_best(data, 1, GRID, level=9, fast=fast, jobs=1)
     enc = time.perf_counter() - t0
-    blob, tag = V.pick_container(data, None if entry is None else entry[0], 9)
     t1 = time.perf_counter()
     out = V.decompress(blob)
     dec = time.perf_counter() - t1

@@ -120,6 +120,20 @@ body {
   border-color: #59e1ff;
   background: #0d1a2b;
 }
+.opt {
+  display: flex;
+  gap: 9px;
+  align-items: flex-start;
+  margin: 14px 0 0;
+  font-size: 13px;
+  line-height: 1.45;
+  color: #8aa0b8;
+  cursor: pointer;
+}
+.opt input {
+  margin-top: 3px;
+  accent-color: #59e1ff;
+}
 .btn {
   border: 0;
   border-radius: 10px;
@@ -333,6 +347,11 @@ td.fail {
     <span class="samples-label">Or make a test file here:</span>
     <div class="chips" id="chips"></div>
   </div>
+  <label class="opt">
+    <input type="checkbox" id="fullengine">
+    <span>Full engine above 32.00 KB: the CLI's search, Brotli, LZMA and the
+      table transform. Slow, smallest result.</span>
+  </label>
   <div class="row section">
     <button class="btn" id="run" disabled>
       Run benchmark
@@ -476,6 +495,9 @@ const STREAM_MIN = 16 * 1024 * 1024;
 // is too slow and the block stream takes over.  Measured: 16 KB of table.csv
 // takes 22 s in the tab against 2.6 s in CPython, so 32 KB is about 45 s.
 const ENGINE_LIMIT = 32 * 1024;
+// The full engine keeps the whole file in the tab and in Pyodide's memory, so
+// it has a ceiling of its own; above it the block stream is the only path.
+const ENGINE_MAX = 8 * 1024 * 1024;
 const ENGINE_SECONDS_PER_KB = 1.4;
 
 let currentFile = null;
@@ -595,6 +617,21 @@ const rowHtml = row => {
     (row.verify ? "PASS" : "FAIL") + "</td></tr>";
 };
 
+// One sentence about who won, for any result table that carries GZIP/DEFLATE.
+function verdictFor(rows, packed) {
+  const rivals = rows.slice(1).filter(row => typeof row.size === "number");
+  if (!rivals.length) return "";
+  const best = Math.min(...rivals.map(row => row.size));
+  if (packed > best) {
+    return " GZIP or DEFLATE is " + fmt(packed - best) +
+      " smaller, so this row is not the winner.";
+  }
+  if (packed < best) {
+    return " That is " + fmt(best - packed) + " smaller than GZIP or DEFLATE.";
+  }
+  return " That is the same size as GZIP or DEFLATE.";
+}
+
 function selectFile(file) {
   if (!file) return;
   currentFile = file;
@@ -691,8 +728,15 @@ $("run").addEventListener("click", async () => {
   $("run").disabled = true;
   $("resultbox").style.display = "none";
   try {
-    if (file.size <= ENGINE_LIMIT) {
-      await engineRun(file);
+    if (file.size <= ENGINE_LIMIT || $("fullengine").checked) {
+      if (file.size > ENGINE_MAX) {
+        setStatus(
+          "The full engine keeps the whole file in this tab, so it stops at " +
+          fmt(ENGINE_MAX) + ". This file takes the block stream instead.", 0);
+        await blockRun(file);
+      } else {
+        await engineRun(file);
+      }
     } else if (canWriteFile && file.size > STREAM_MIN) {
       await diskRun(file);
     } else {
@@ -729,23 +773,39 @@ function engine() {
   return engineWorker;
 }
 
-function runEngine(bytes) {
+function runEngine(bytes, fast) {
   return new Promise((resolve, reject) => {
     const id = ++engineSeq;
     enginePending.set(id, { resolve, reject });
-    engine().postMessage({ id, bytes });
+    engine().postMessage({ id, bytes, fast: Boolean(fast) });
   });
+}
+
+// A file deflate cannot shrink by 10 % is already compressed, so the search has
+// nothing to find.  That is the same gate the CLI's `fast` mode uses.
+async function looksPacked(input) {
+  const packed = await streamCompress(input, "deflate");
+  return packed.length > input.length * 0.9;
 }
 
 async function engineRun(file) {
   const input = new Uint8Array(await file.arrayBuffer());
   const started = performance.now();
+  const packed = input.length > ENGINE_LIMIT && await looksPacked(input);
   const estimate = Math.max(
     2, Math.round(input.length / 1024 * ENGINE_SECONDS_PER_KB));
-  setStatus(
-    "MOC 5.0: about " + estimate + " s of search for " + fmt(input.length) +
-    ". The first run also loads the engine, about 10 MB, once.", 3);
-  const ticker = setInterval(() => {
+  if (packed) {
+    setStatus(
+      "MOC 5.0: the file is already compressed, so the search is skipped. " +
+      "Brotli, LZMA and the filters still try; this takes seconds.", 3);
+  } else {
+    setStatus(
+      "MOC 5.0: about " + (estimate > 300
+        ? Math.round(estimate / 60) + " min" : estimate + " s") +
+      " of search for " + fmt(input.length) +
+      ". The first run also loads the engine, about 10 MB, once.", 3);
+  }
+  const ticker = packed ? null : setInterval(() => {
     const secs = Math.round((performance.now() - started) / 1000);
     setStatus(
       "MOC 5.0 is searching — " + secs + " s so far, about " + estimate +
@@ -753,9 +813,9 @@ async function engineRun(file) {
   }, 1000);
   let reply;
   try {
-    reply = await runEngine(input);
+    reply = await runEngine(input, packed);
   } finally {
-    clearInterval(ticker);
+    if (ticker) clearInterval(ticker);
   }
   const meta = reply.meta;
   const rows = [{
@@ -793,7 +853,8 @@ async function engineRun(file) {
   $("resultbox").style.display = "block";
   setStatus(
     "Done: " + fmt(meta.bytes) + " → " + fmt(meta.packed) + " in " +
-    meta.enc_s.toFixed(1) + " s (" + meta.tag + "), round trip checked.", 100);
+    meta.enc_s.toFixed(1) + " s (" + meta.tag + ")." +
+    verdictFor(rows, meta.packed), 100);
 }
 
 // Above ENGINE_LIMIT: the MOC5S1 block stream with the browser's deflate.
@@ -1023,7 +1084,10 @@ $("enginenote").textContent =
   "" + ENGINE_SECONDS_PER_KB + " s per KB here, and the first run loads the " +
   "engine, about 10 MB. Above " + fmt(ENGINE_LIMIT) + " the search is too " +
   "slow, and the page writes the MOC5S1 block stream with the browser's " +
-  "deflate, one block at a time. That stream is the browser's deflate, or " +
+  "deflate, one block at a time. Tick Full engine above " + fmt(ENGINE_LIMIT) +
+  " to run that search anyway, up to " + fmt(ENGINE_MAX) + "; a file that is " +
+  "already compressed skips the search, so a PNG finishes in seconds. " +
+  "That stream is the browser's deflate, or " +
   "the raw bytes when deflate cannot shrink a block, inside a checksummed " +
   "container of 65 bytes: it is the path for large files, not a ratio win. " +
   "On a file that is already compressed (a PNG, a JPEG, a ZIP) it cannot be " +

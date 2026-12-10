@@ -4580,3 +4580,40 @@ Not changed: the engine. Up to 32 KB the page runs it and wins; above that, no
 change to this page can beat deflate, because the page holds no other codec.
 Shipping Brotli or LZMA for medium files would beat it on text and tables, but
 not on a PNG, and it needs Pyodide on every run.
+
+## Part 57 — The full engine on the page, at the visitor's choice
+
+Above 32 KB the page had one path: the browser's deflate in a container. It now
+has the engine itself, behind a checkbox ("Full engine above 32.00 KB"), for
+files up to 8 MiB — the most the tab and Pyodide can be asked to hold.
+
+The engine path got wider at the same time. `py/engine.py` called `lz_best_file`
+and then `pick_container`, which never tried the table transform; it now calls
+`moc5_rc.ship_best`, the function the CLI uses, so the search, deflate, Brotli,
+LZMA, the delta and column filters and the table transform all compete and the
+smallest ships. The worker loads `moc5_tab.py` for it.
+
+Two behaviours worth knowing:
+
+- A file deflate cannot shrink by 10 % gets `fast=True`, the codec's own gate,
+  and its search is skipped: only the container candidates run. 200 000 bytes
+  of random bytes finished in 0.8 s as `stored` (200 001 B) against GZIP's
+  200 071 B.
+- A compressible file really does run the search, and it is slow: 40 000 bytes
+  of `corpus/text.bin` took 97.3 s in the tab and shipped Brotli at 10.00 KB
+  against GZIP's 11.49 KB — 1.48 KB, or 13 %, smaller. The page shows the
+  estimate before it starts, counts the seconds while it runs, and says
+  "minutes" when the estimate is over five of them.
+- Above 8 MiB the checkbox is refused with a message, and the block stream runs
+  as before.
+
+Checked in Chromium on the preview and the live site with the cache disabled.
+Both runs PASS and both end with the comparison sentence: the text run reads
+"That is 1.48 KB smaller than GZIP or DEFLATE.", the random one "That is 70 B
+smaller than GZIP or DEFLATE." `python3 tests.py` passes 68 tests, and
+`site/sync_py.py --check` says the site's copies of the modules are current.
+
+Not checked: a file that is both big and compressible, where the wait is
+minutes; the estimate is arithmetic from the measured 1.4 s per KB, and the
+40 000-byte run took 97 s against a 55 s estimate, so the page under-promises by
+roughly 1.8x on this host.

@@ -189,7 +189,11 @@ export async function compressToSink(blob, sink, { onProgress, block = blockFor(
     await sink.write(body);
     written += rec.length + body.length;
     done = end;
-    if (onProgress) onProgress(done, total, t0);
+    // A false return from onProgress is the caller's stop: the container is
+    // incomplete, so this must throw rather than return a short stream.
+    if (onProgress && onProgress(done, total, t0) === false) {
+      throw new Error("stopped");
+    }
   }
   const sum = digest.digest();
   const trailer = new Uint8Array(45);

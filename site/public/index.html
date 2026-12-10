@@ -356,6 +356,9 @@ td.fail {
     <button class="btn" id="run" disabled>
       Run benchmark
     </button>
+    <button class="btn secondary" id="stop" disabled>
+      Stop
+    </button>
     <button class="btn secondary" id="reset">
       Reset
     </button>
@@ -501,6 +504,7 @@ const ENGINE_MAX = 8 * 1024 * 1024;
 const ENGINE_SECONDS_PER_KB = 1.4;
 
 let currentFile = null;
+let stopped = false;
 let savedBlob = null;
 let savedName = "result.moc5s";
 let points = [];
@@ -709,6 +713,25 @@ function makeChips() {
 }
 makeChips();
 
+// Stop: the engine is a worker, and a search cannot be interrupted politely,
+// so the worker is ended.  The next run boots a new one; the browser has the
+// 10 MB of Pyodide cached.  The block stream checks `stopped` between blocks and
+// throws, so no half-written container is offered for saving.
+function stopRun() {
+  stopped = true;
+  setStatus("Stopping…", 0);
+  if (engineWorker) {
+    engineWorker.terminate();
+    engineWorker = null;
+    for (const job of enginePending.values()) job.reject(new Error("stopped"));
+    enginePending.clear();
+  }
+}
+
+$("stop").addEventListener("click", () => {
+  if (!$("stop").disabled) stopRun();
+});
+
 $("run").addEventListener("click", async () => {
   const file = currentFile;
   if (!file) return;
@@ -726,6 +749,8 @@ $("run").addEventListener("click", async () => {
     return;
   }
   $("run").disabled = true;
+  $("stop").disabled = false;
+  stopped = false;
   $("resultbox").style.display = "none";
   try {
     if (file.size <= ENGINE_LIMIT || $("fullengine").checked) {
@@ -743,9 +768,16 @@ $("run").addEventListener("click", async () => {
       await blockRun(file);
     }
   } catch (error) {
-    setStatus("Error: " + error.message, 0);
+    if (error && error.message === "stopped") {
+      setStatus("Stopped by you. Nothing was saved.", 0);
+      $("resultbox").style.display = "none";
+    } else {
+      setStatus("Error: " + error.message, 0);
+    }
   }
   $("run").disabled = false;
+  $("stop").disabled = true;
+  stopped = false;
 });
 
 // The engine: Pyodide in a worker runs the same Python modules as the lab
@@ -817,6 +849,7 @@ async function engineRun(file) {
   } finally {
     if (ticker) clearInterval(ticker);
   }
+  if (stopped) throw new Error("stopped");
   const meta = reply.meta;
   const rows = [{
     name: "MOC 5.0 (engine, " + meta.tag + ")",
@@ -825,6 +858,7 @@ async function engineRun(file) {
     verify: meta.ok
   }];
   for (const format of ["gzip", "deflate"]) {
+    if (stopped) throw new Error("stopped");
     setStatus("Compressing with " + format.toUpperCase(), 85);
     const start = performance.now();
     const packed = await streamCompress(input, format);
@@ -861,10 +895,14 @@ async function engineRun(file) {
 async function blockRun(file) {
     setStatus("Compressing " + fmt(file.size) + " in 1 MiB blocks.", 0);
     const out = await compressBlob(file, {
-      onProgress: (done, total) => setStatus(
-        "Compressing — " + fmt(done) + " of " + fmt(total) +
-        " (" + Math.round(100 * done / total) + " %)", 70 * done / total)
+      onProgress: (done, total) => {
+        setStatus(
+          "Compressing — " + fmt(done) + " of " + fmt(total) +
+          " (" + Math.round(100 * done / total) + " %)", 70 * done / total);
+        return !stopped;
+      }
     });
+    if (stopped) throw new Error("stopped");
     setStatus("Checking the rebuilt bytes against the input.", 80);
     const check = await verifyBlob(out.blob, out.bytes, out.digest);
 
@@ -967,6 +1005,7 @@ async function diskRun(file) {
           "Writing blocks — " + fmt(done) + " of " + fmt(total) + " (" +
           Math.round(100 * done / total) + " %), " + fmt(rate) + "/s, " +
           clock(left) + " left", 60 * done / total);
+        return !stopped;
       }
     });
   } catch (error) {

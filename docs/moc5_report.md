@@ -4617,3 +4617,31 @@ Not checked: a file that is both big and compressible, where the wait is
 minutes; the estimate is arithmetic from the measured 1.4 s per KB, and the
 40 000-byte run took 97 s against a 55 s estimate, so the page under-promises by
 roughly 1.8x on this host.
+
+## Part 58 — A stop button
+
+The engine search can run for minutes, and the page had no way out of it: Run
+was disabled and the visitor could only close the tab. The panel now has a Stop
+button, enabled only while a run is going.
+
+How it stops depends on the path:
+
+- the engine lives in a Web Worker, and a Python search cannot be interrupted
+  politely, so Stop ends the worker and rejects the pending job as "stopped".
+  The next run boots a new worker; the browser has the 10 MB of Pyodide cached.
+- the block stream checks the flag once per block: `onProgress` returns false
+  and `compressToSink` throws, so a half-written container is never offered for
+  saving, and the save-to-file path aborts its writable for the same reason.
+
+Either way the page prints "Stopped by you. Nothing was saved.", hides the
+result panel and leaves the file loaded, with Run enabled again.
+
+Checked in Chromium on the preview and the live site: 40 000 bytes of text with
+the full engine ticked, Stop after 6-7 s gives "Stopped by you. Nothing was
+saved.", Stop disabled, Run enabled, result panel hidden. The 200 000-byte
+packed file then ran to completion in 3 s (engine `stored`, 200 001 B, 70 B
+under GZIP), so the worker restarts after a stop. `node site/check_stream.mjs`
+passes.
+
+Not checked: stopping the stream path on a file large enough to take more than
+one block; the 3 MB sample finishes in 70 ms, so there is nothing to interrupt.

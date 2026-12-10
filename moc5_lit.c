@@ -673,3 +673,122 @@ int moc5_lz_encode(void *h, const uint8_t *resid, size_t n, int nx, int ny,
     free(ptr);
     return 0;
 }
+
+/* ------------------------------------------------------------------------
+ * Predictor stage (moc5_volume.py): the same arithmetic as the Python loops,
+ * for speed.  Every function returns 0, or -1 on an argument it will not run
+ * (the caller then uses the Python path, which raises the same errors).
+ * ------------------------------------------------------------------------ */
+#define BLOCK 1024
+#define ADAPT_RAW 3
+
+static inline int med_pred(int a, int b, int c, int has_a, int has_b, int has_c)
+{
+    int hi, lo;
+    if (!has_a && !has_b) return 0;
+    if (!has_b) return a;
+    if (!has_a) return b;
+    if (!has_c) return (a + b) >> 1;
+    hi = a > b ? a : b;
+    lo = a > b ? b : a;
+    if (c >= hi) return lo;
+    if (c <= lo) return hi;
+    return a + b - c;
+}
+
+/* axes 0-3 of delta_encode / delta_decode.  dec = 0 encodes, 1 decodes. */
+int moc5_delta(const uint8_t *in, uint8_t *out, int64_t n, int axis,
+               int64_t nx, int64_t ny, int dec)
+{
+    int64_t i, xy = nx * ny;
+    if (nx < 1 || ny < 1 || axis < 0 || axis > 3) return -1;
+    if ((axis == 1 && nx >= n) || (axis == 2 && xy >= n)) {
+        memcpy(out, in, (size_t)n);
+        return 0;
+    }
+    for (i = 0; i < n; i++) {
+        int have = 0, pred = 0;
+        if (axis == 0) {
+            have = (i % nx) != 0;
+            pred = have ? (dec ? out[i - 1] : in[i - 1]) : 0;
+        } else if (axis == 1) {
+            have = ((i / nx) % ny) != 0;
+            pred = have ? (dec ? out[i - nx] : in[i - nx]) : 0;
+        } else if (axis == 2) {
+            have = i >= xy;
+            pred = have ? (dec ? out[i - xy] : in[i - xy]) : 0;
+        } else {
+            const uint8_t *src = dec ? out : in;
+            int64_t x = i % nx, y = (i / nx) % ny, z = i / xy;
+            int total = 0, count = 0;
+            if (x) { total += src[i - 1];  count++; }
+            if (y) { total += src[i - nx]; count++; }
+            if (z) { total += src[i - xy]; count++; }
+            have = 1;
+            pred = count ? total / count : 0;
+        }
+        out[i] = have ? (uint8_t)(dec ? in[i] + pred : in[i] - pred) : in[i];
+    }
+    return 0;
+}
+
+int moc5_med(const uint8_t *in, uint8_t *out, int64_t n, int64_t nx, int64_t ny, int dec)
+{
+    int64_t i;
+    const uint8_t *src = dec ? out : in;
+    if (nx < 1 || ny < 1) return -1;
+    for (i = 0; i < n; i++) {
+        int64_t x = i % nx, y = (i / nx) % ny;
+        int p = med_pred(x ? src[i - 1] : 0, y ? src[i - nx] : 0,
+                         (x && y) ? src[i - nx - 1] : 0, x != 0, y != 0, x && y);
+        out[i] = (uint8_t)(dec ? in[i] + p : in[i] - p);
+    }
+    return 0;
+}
+
+static inline int block_pred(const uint8_t *buf, int64_t i, int axis, int64_t nx, int64_t ny)
+{
+    if (axis == ADAPT_RAW) return 0;
+    if (axis == 0) return (i % nx) ? buf[i - 1] : 0;
+    if (axis == 1) return ((i / nx) % ny) ? buf[i - nx] : 0;
+    return i >= nx * ny ? buf[i - nx * ny] : 0;
+}
+
+/* adaptive_encode: choices has ceil(n / BLOCK) bytes, resid has n. */
+int moc5_adaptive_enc(const uint8_t *in, uint8_t *choices, uint8_t *resid,
+                      int64_t n, int64_t nx, int64_t ny)
+{
+    int64_t b, i, nblocks = (n + BLOCK - 1) / BLOCK;
+    static const int order[4] = {0, 1, 2, ADAPT_RAW};
+    if (nx < 1 || ny < 1) return -1;
+    for (b = 0; b < nblocks; b++) {
+        int64_t start = b * BLOCK, end = start + BLOCK < n ? start + BLOCK : n;
+        int64_t best_cost = -1;
+        int best_axis = ADAPT_RAW, k;
+        for (k = 0; k < 4; k++) {
+            int64_t cost = 0;
+            for (i = start; i < end; i++) {
+                int d = (in[i] - block_pred(in, i, order[k], nx, ny)) & 255;
+                cost += d < 128 ? d : 256 - d;
+            }
+            if (best_cost < 0 || cost < best_cost) { best_cost = cost; best_axis = order[k]; }
+        }
+        choices[b] = (uint8_t)best_axis;
+        for (i = start; i < end; i++)
+            resid[i] = (uint8_t)(in[i] - block_pred(in, i, best_axis, nx, ny));
+    }
+    return 0;
+}
+
+int moc5_adaptive_dec(const uint8_t *resid, const uint8_t *choices, uint8_t *out,
+                      int64_t n, int64_t nx, int64_t ny, int64_t nchoices)
+{
+    int64_t b, i;
+    if (nx < 1 || ny < 1) return -1;
+    for (b = 0; b < nchoices; b++) {
+        int64_t start = b * BLOCK, end = start + BLOCK < n ? start + BLOCK : n;
+        for (i = start; i < end; i++)
+            out[i] = (uint8_t)(resid[i] + block_pred(out, i, choices[b], nx, ny));
+    }
+    return 0;
+}

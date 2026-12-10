@@ -651,7 +651,20 @@ LZ_SHIFTS = ((1, 5, 4, 17), (2, 4, 4, 17), (1, 4, 5, 17))
 # Part 24 has the measurements; both are size-neutral on the corpus.
 INCOMPRESSIBLE_MIN = 1 << 14   # below this the deflate probe costs more than it saves
 PROBE_BYTES = 1 << 16          # prefix used to predict the extra candidates
-JOBS = max(1, int(os.environ.get("MOC5_JOBS", "1") or 1))   # parallel search workers
+def _default_jobs() -> int:
+    """Search workers: MOC5_JOBS if set, else one per core up to 4 (1 in the browser).
+
+    The container is byte-identical for any worker count, so this only changes time.
+    """
+    env = os.environ.get("MOC5_JOBS")
+    if env:
+        return max(1, int(env))
+    if sys.platform in ("emscripten", "wasi"):
+        return 1
+    return max(1, min(4, os.cpu_count() or 1))
+
+
+JOBS = _default_jobs()                  # parallel search workers
 PARALLEL_MIN = 1 << 17         # break-even measured at ~100 KB: below it the hand-off costs more
 PRUNE_MIN = 1 << 17            # below this the prefix is most of the file: screen nothing
 PRUNE_SLACK = 0.03             # keep candidates within 3 % of the best on the prefix

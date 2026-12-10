@@ -847,6 +847,37 @@ class LargeInputTests(unittest.TestCase):
             self.assertEqual(S.declared_total(mid), len(data))
 
 
+class NativePredictorTests(unittest.TestCase):
+    """The C predictors in moc5_lit.c produce the Python loops' bytes."""
+
+    def test_native_matches_python(self):
+        if V._native() is None:
+            self.skipTest("moc5_lit.c is not built on this host")
+        rng = random.Random(11)
+        for _ in range(120):
+            n = rng.choice([1, 2, 5, 17, 300, 1024, 1025, 3000])
+            nx, ny = rng.choice([1, 2, 3, 7, 16, 64]), rng.choice([1, 2, 5, 8])
+            kind = rng.choice(["rand", "smooth", "const"])
+            data = (bytes(rng.randrange(256) for _ in range(n)) if kind == "rand" else
+                    bytes((i // 3 + rng.randrange(3)) & 255 for i in range(n)) if kind == "smooth"
+                    else bytes([7]) * n)
+            for axis in range(4):
+                enc = V.delta_encode(data, axis, nx, ny)
+                self.assertEqual(enc, V.delta_encode_py(data, axis, nx, ny))
+                self.assertEqual(V.delta_decode(enc, axis, nx, ny), data)
+            enc = V.med_encode(data, nx, ny)
+            self.assertEqual(enc, V.med_encode_py(data, nx, ny))
+            self.assertEqual(V.med_decode(enc, nx, ny), data)
+            choices, resid = V.adaptive_encode(data, nx, ny)
+            self.assertEqual((choices, resid), V.adaptive_encode_py(data, nx, ny))
+            self.assertEqual(V.adaptive_decode(resid, choices, nx, ny), data)
+
+    def test_bad_geometry_still_raises(self):
+        for fn in (lambda: V.delta_encode(b"abc", 0, 0, 1), lambda: V.med_encode(b"abc", 0, 1)):
+            with self.assertRaises(ZeroDivisionError):
+                fn()
+
+
 class HostileInputTests(unittest.TestCase):
     """Forged containers fail with ValueError, quickly, without huge allocations."""
 

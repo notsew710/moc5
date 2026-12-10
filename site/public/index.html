@@ -132,6 +132,15 @@ body {
   background: #1a2b40;
   color: var(--text);
 }
+a.btn {
+  display: inline-block;
+  text-decoration: none;
+}
+.support p {
+  color: var(--muted);
+  max-width: 78ch;
+  margin: 0 0 12px;
+}
 .row {
   display: flex;
   gap: 10px;
@@ -418,6 +427,27 @@ td.fail {
   </div>
 </section>
 </div>
+<section class="panel section support">
+  <h3>04 / Support this work</h3>
+  <p>
+    MOC 5.0 is free to use. There are no ads, no account and no tracking,
+    and the code, the measurements and the report stay open.
+  </p>
+  <p>
+    One person writes the codec and pays for the test runs. If this page is
+    useful to you, a one-time or a monthly sponsorship pays for the disk, the
+    test files and the time it takes to check every number.
+  </p>
+  <div class="row">
+    <a class="btn" href="https://github.com/sponsors/notsew710"
+      target="_blank" rel="noopener">Sponsor on GitHub</a>
+    <a class="btn secondary" href="https://github.com/notsew710/moc5"
+      target="_blank" rel="noopener">Read the code and the report</a>
+  </div>
+  <div class="savehint">
+    The sponsor page opens on GitHub. No payment goes through this site.
+  </div>
+</section>
 <script type="module">
 import { BLOCK, blockFor, compressBlob, compressToHandle, verifyBlob } from "./stream.js";
 

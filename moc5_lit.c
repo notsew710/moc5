@@ -512,3 +512,164 @@ void moc5_shifts(void *h, int shc, int sA1, int sA2, int shm)
     m->sA2 = sA2;
     m->shm = shm;
 }
+
+/* --- the ROLZ encode loop, in C --------------------------------------------
+ * encode_lz in moc5_rc.py is the definition; this mirrors it statement for
+ * statement, so both produce the same bytes and tests.py checks that.  It lives
+ * here because otherwise every match flag, length bit and slot index crosses
+ * the ctypes boundary, and a text file makes about 130 000 such crossings.
+ */
+
+#define LZ_HASH_BITS 18
+#define LZ_HASH_SIZE (1u << LZ_HASH_BITS)
+#define LZ_HASH_MUL 0x9E3779B97F4A7C15ULL
+#define AXIS_NONE_C 255
+#define MAX_LEN_C 65535
+#define LAZY_MAX 32
+
+static inline void rc_bit_upd(moc5_t *m, uint16_t *p, int bit)
+{
+    rc_bit(&m->rc, *p, bit);
+    if (bit) *p = (uint16_t)(*p - (*p >> 5));
+    else *p = (uint16_t)(*p + ((2048 - *p) >> 5));
+}
+
+/* mirrors moc5_rc._encode_len */
+static void enc_len(moc5_t *m, uint16_t *un, uint16_t *lb, int tag,
+                    int length, int min_match)
+{
+    int v = length - min_match;
+    int nb = v ? 32 - __builtin_clz((unsigned)v) : 0;
+    int j, bbase;
+    for (j = 0; j < nb; j++) rc_bit_upd(m, &un[tag * 17 + j], 1);
+    rc_bit_upd(m, &un[tag * 17 + nb], 0);
+    bbase = (tag * 17 + nb) * 16;
+    for (j = nb - 1; j >= 0; j--)
+        rc_bit_upd(m, &lb[bbase + (nb - 1 - j)], (v >> j) & 1);
+}
+
+
+/* Longest match among the candidate slots for hash h at position i.
+ * mirrors the search loop in encode_lz. */
+static inline void find_match(const uint8_t *resid, size_t n, size_t i,
+                              const uint32_t *slots, int nslots, uint32_t h,
+                              int *best, int *bestj)
+{
+    size_t limit = n - i;
+    uint32_t base = h * (uint32_t)nslots;
+    int j, b = 0, bj = 0;
+    if (limit > MAX_LEN_C) limit = MAX_LEN_C;
+    for (j = 0; j < nslots; j++) {
+        uint32_t v = slots[base + j];
+        if (v) {
+            size_t c = (size_t)v - 1;
+            if (c < i) {
+                size_t L = 0;
+                while (L < limit && resid[c + L] == resid[i + L]) L++;
+                if ((int)L > b) { b = (int)L; bj = j; }
+            }
+        }
+    }
+    *best = b;
+    *bestj = bj;
+}
+
+int moc5_lz_encode(void *h, const uint8_t *resid, size_t n, int nx, int ny,
+                   const uint8_t *ctxs, int order, int slot_bits,
+                   int min_match, int axis, int lazy)
+{
+    moc5_t *m = (moc5_t *)h;
+    const int nslots = 1 << slot_bits;
+    const int vbits = slot_bits - 1;
+    const uint64_t hmask = order >= 8 ? ~0ULL : ((1ULL << (8 * order)) - 1ULL);
+    uint32_t *slots, *ptr;
+    uint16_t flag[8], unary[2 * 17], lbits[2 * 17 * 16], idx[32];
+    uint64_t hist = 0;
+    size_t i;
+    int tag = 0, k;
+
+    if (order < 1 || order > 8 || slot_bits < 1 || slot_bits > 8) return 1;
+    if (n == 0) return 0;
+    slots = (uint32_t *)calloc((size_t)LZ_HASH_SIZE * (size_t)nslots,
+                               sizeof(uint32_t));
+    ptr = (uint32_t *)calloc(LZ_HASH_SIZE, sizeof(uint32_t));
+    if (!slots || !ptr) {
+        free(slots);
+        free(ptr);
+        return 2;
+    }
+    for (k = 0; k < 8; k++) flag[k] = 1024;
+    for (k = 0; k < 2 * 17; k++) unary[k] = 1024;
+    for (k = 0; k < 2 * 17 * 16; k++) lbits[k] = 1024;
+    for (k = 0; k < 32; k++) idx[k] = 1024;
+
+    for (i = 0; i < n;) {
+        int ctx = ctxs[i];
+        int matched = 0, best = 0, bestj = 0;
+        uint32_t h = 0;
+
+        if (i >= (size_t)order) {
+            h = (uint32_t)(((hist & hmask) * LZ_HASH_MUL) >> (64 - LZ_HASH_BITS));
+            find_match(resid, n, i, slots, nslots, h, &best, &bestj);
+            matched = best >= min_match;
+            if (lazy && matched && best < LAZY_MAX && i + 1 >= (size_t)order) {
+                /* lazy: if a longer match starts one byte later, take that one */
+                uint64_t h1 = (hist << 8) | resid[i];
+                uint32_t hh1 = (uint32_t)(((h1 & hmask) * LZ_HASH_MUL)
+                                          >> (64 - LZ_HASH_BITS));
+                int b1, j1;
+                find_match(resid, n, i + 1, slots, nslots, hh1, &b1, &j1);
+                if (b1 > best) matched = 0;
+            }
+            rc_bit_upd(m, &flag[(tag << 2) | (ctx < 3 ? ctx : 3)], matched);
+        }
+
+        if (matched) {
+            size_t end = i + (size_t)best, p;
+            enc_len(m, unary, lbits, tag, best, min_match);
+            for (k = vbits; k >= 0; k--)
+                rc_bit_upd(m, &idx[tag * slot_bits + (vbits - k)], (bestj >> k) & 1);
+            for (p = i; p < end; p++) {
+                if (p >= (size_t)order) {
+                    uint32_t hh = (uint32_t)(((hist & hmask) * LZ_HASH_MUL)
+                                             >> (64 - LZ_HASH_BITS));
+                    uint32_t s = ptr[hh];
+                    slots[(size_t)hh * nslots + s] = (uint32_t)(p + 1);
+                    ptr[hh] = (s + 1) & (uint32_t)(nslots - 1);
+                }
+                hist = (hist << 8) | resid[p];
+            }
+            i = end;
+            tag = 1;
+        } else {
+            int mp = 256, grad = 256, has2d = 0;
+            uint32_t cx2 = 0;
+            if (i >= (size_t)order) {
+                uint32_t q = ptr[h];
+                long long c = (long long)slots[(size_t)h * nslots +
+                                ((q + (uint32_t)nslots - 1) & (uint32_t)(nslots - 1))] - 1;
+                if (c >= 0 && (size_t)c < i) mp = resid[c];
+            }
+            if (axis != AXIS_NONE_C && nx > 1 && i > (size_t)nx) {
+                uint32_t a = resid[i - 1], b = resid[i - (size_t)nx];
+                uint32_t c2 = resid[i - (size_t)nx - 1], d = resid[i - (size_t)nx + 1];
+                int g = (int)a + (int)b - (int)c2;
+                cx2 = (uint32_t)(((a << 24) | (b << 16) | (c2 << 8) | d) * 0x9E3779B1u);
+                has2d = 1;
+                grad = g < 0 ? 0 : (g > 255 ? 255 : g);
+            }
+            moc5_lit3(m, hist, mp, cx2, has2d, grad, resid[i]);
+            if (i >= (size_t)order) {
+                uint32_t s = ptr[h];
+                slots[(size_t)h * nslots + s] = (uint32_t)(i + 1);
+                ptr[h] = (s + 1) & (uint32_t)(nslots - 1);
+            }
+            hist = (hist << 8) | resid[i];
+            i++;
+            tag = 0;
+        }
+    }
+    free(slots);
+    free(ptr);
+    return 0;
+}

@@ -172,3 +172,43 @@ python3 opt_bench.py --dir . --compare runs/baseline --repeat 1 --json runs/opt_
 
   tests: python3 tests.py            68 tests, OK (59 s), C core rebuilt
          MOC5_NO_C=1 python3 tests.py 68 run, 3 skipped, OK (220 s)
+
+10. The ROLZ loop in C, and the lazy parse (Part 54)
+---------------------------------------------------
+  encode_lz moved into moc5_lit.c (moc5_lz_encode); Python keeps the reference.
+  Byte identity: pure-Python vs C on a 20 000 B slice of table.csv, axis 2 and
+  255, combos (3,4,3,8) and (8,4,3,6): 4 identical streams, 4 round trips.
+  Old module vs new on 6 files: identical containers (sha256 equal).
+
+  lz_best_file, default grid, top 1, one host, old and new in the same session:
+
+  file                    bytes      old s    new s   speed
+  text.bin               161752       19.8      9.9    2.0x
+  table.csv              157372       22.5      9.3    2.4x
+  raster.bin             262144       40.2     16.8    2.4x
+  volume3d.bin           262144       10.8      9.9    1.1x
+  holdout/text2.bin      161752       16.9      8.1    2.1x
+  holdout/csv2.csv       157372       22.4      8.7    2.6x
+  TOTAL                              132.8     62.7    2.1x
+
+  one encode of text.bin at (3,4,3,8), 161 752 B:
+    pure-Python model 3    12.37 s
+    C loop                  0.29 s      (42x; a normal run pays this a few times)
+
+  lazy parse, measured per file (_lazy_entry), same 6 files:
+    text.bin        37249 -> 37010   -0.64%
+    table.csv       15442 -> 15442    0
+    raster.bin     112853 -> 112853   0
+    volume3d.bin    10513 -> 10089   -4.03%
+    holdout/text2.bin 34331 -> 34141 -0.55%
+    holdout/csv2.csv 34048 -> 34048  0   (lazy alone cost +229 B; not taken)
+    TOTAL          244436 -> 243583  -0.35%   (853 B)
+
+  shipped container (ship_best, which also tries brotli/filters/table):
+    text.bin       36979 B brotli        -> 36979 B brotli
+    table.csv        167 B table         ->   166 B table    (-1 B)
+    raster.bin    111555 B delta+brotli  -> 111555 B delta+brotli
+    volume3d.bin    5048 B delta+lzma    ->  5048 B delta+lzma
+    noise.bin     200001 B stored        -> 200001 B stored
+
+  tests: python3 tests.py -> 68 tests, OK (48 s)

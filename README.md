@@ -24,6 +24,12 @@ Every mode is verified to round-trip: `decompress(compress(x)) == x`.
 
 ## Recent changes
 
+- **C ROLZ loop**: the whole range-coded encode now runs in `moc5_lit.c`, so the match flags,
+  lengths and slot indices no longer cross ctypes one at a time. `lz_best_file` over six files
+  fell 132.8 s -> 62.7 s (2.1x) with byte-identical containers (Part 54).
+- **Lazy parse, chosen per file**: a one-byte lookahead, kept only when it encodes smaller.
+  853 B (0.35 %) off the range-coder container total; `holdout/csv2.csv` keeps greedy, which is
+  229 B better there.
 - **Literal mode 4** (adaptive-rate counters) is in the default grid: text.bin -6.9 %.
 - **Table transform** (`moc5_tab.py`): rectangular comma-separated text is rewritten as
   column streams with numeric fields delta-coded before the search (container mode 6).
@@ -254,6 +260,10 @@ pre-C code; Parts 15–28 of `docs/moc5_report.md` have the earlier tables (two 
 the host moves ±40 % between runs), Part 30 has the literal core, and Part 31 §7 has run 7.
 `raster.bin` is still most of the encode cost — 56 s of the 136 s — and the 200 000-byte random file
 costs nothing at all, because the gates in Part 24 skip it outright.
+Part 54 then moved the loop itself into C: `moc5_lz_encode` runs a whole range-coded encode, and
+`lz_best_file` over `text.bin`, `table.csv`, `raster.bin`, `volume3d.bin` and the two holdouts fell
+132.8 s -> 62.7 s (2.1x), every container byte-identical. `volume3d.bin` gains only 1.1x because
+most of its time is the geometry proxy before the search.
 
 ## Layout
 

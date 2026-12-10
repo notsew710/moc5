@@ -129,6 +129,8 @@ LZ_HASH_BITS = 18
 LZ_HASH_SIZE = 1 << LZ_HASH_BITS
 MIN_MATCH = 3
 MAX_LEN = 65535
+LAZY_MAX = 32          # above this a match is long enough not to look ahead
+LAZY_FULL_MAX = 4 << 20  # under this both parse modes are encoded and compared
 # (context length, index bits, literal model) combinations the encoder tries;
 # the winner is recorded in the header.  Literal model 0 = residual magnitude
 # model, 1 = order-N byte context model (see LiteralModel), 2 = mixed contexts
@@ -1362,6 +1364,16 @@ def _lit_c_lib():
                                      ctypes.POINTER(ctypes.c_uint8),
                                      ctypes.c_size_t]
     lib.moc5_free.argtypes = [ctypes.c_void_p]
+    # the whole ROLZ loop in C (Part 54); absent in a stale build, so guarded
+    try:
+        lib.moc5_lz_encode.restype = ctypes.c_int
+        lib.moc5_lz_encode.argtypes = [
+            ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint8), ctypes.c_size_t,
+            ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_uint8),
+            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+            ctypes.c_int]
+    except AttributeError:
+        pass
     _LITC = lib
     return lib
 
@@ -1416,6 +1428,20 @@ class _CLitEncoder:
         # "no 2D geometry" is its own flag: 0xFFFFFFFF is a legal cx2 hash
         self._lit(self.h, hist, mp, cx2 & 0xFFFFFFFF,
                   0 if cx2 < 0 else 1, grad, byte)
+
+    def rolz(self, resid, nx, ny, ctxs, order, slot_bits, min_match, axis,
+             lazy=True):
+        """Run the whole ROLZ loop in C and return the finished stream."""
+        import ctypes
+        n = len(resid)
+        buf = (ctypes.c_uint8 * n).from_buffer_copy(resid)
+        cbuf = (ctypes.c_uint8 * n).from_buffer_copy(bytes(ctxs))
+        rc = self.lib.moc5_lz_encode(self.h, buf, n, nx, ny, cbuf, order,
+                                     slot_bits, min_match, axis, 1 if lazy else 0)
+        if rc:
+            self.close()
+            raise ValueError(f"C ROLZ encoder failed ({rc})")
+        return self.finish()
 
     def finish(self):
         import ctypes
@@ -1496,6 +1522,26 @@ def _lz_hash(hist: int, hmask: int) -> int:
     return (((hist & hmask) * HASH_MUL) & MASK64) >> (64 - LZ_HASH_BITS)
 
 
+def _find_match(resid, slots, i: int, nslots: int, h: int) -> tuple[int, int]:
+    """Longest match among the candidate slots for hash `h` at position `i`."""
+    base = h * nslots
+    limit = len(resid) - i
+    if limit > MAX_LEN:
+        limit = MAX_LEN
+    best = 0
+    bestj = 0
+    for j in range(nslots):
+        v = slots[base + j]
+        if v:
+            c = v - 1
+            if c < i:
+                L = _match_len(resid, c, i, limit)
+                if L > best:
+                    best = L
+                    bestj = j
+    return best, bestj
+
+
 def _encode_len(mm, eb, tag: int, length: int, min_match: int = MIN_MATCH) -> None:
     v = length - min_match
     nb = v.bit_length()
@@ -1538,7 +1584,7 @@ def encode_lz(resid: bytes, nx: int, ny: int, order: int = LZ_ORDER_DEFAULT,
               slot_bits: int = LZ_SLOT_BITS, lit_mode: int = 0,
               min_match: int = MIN_MATCH,
               shifts=DEFAULT_SHIFTS, axis: int = AXIS_NONE,
-              ctxs=None) -> bytes:
+              ctxs=None, lazy: bool = True) -> bytes:
     n = len(resid)
     if ctxs is None:                 # the search computes these once per file
         ctxs = _contexts(resid, nx, ny)
@@ -1548,6 +1594,10 @@ def encode_lz(resid: bytes, nx: int, ny: int, order: int = LZ_ORDER_DEFAULT,
     if adapt:
         lit_mode = 3
     clit = _lit_c_lib() if lit_mode == 3 else None
+    if clit is not None and hasattr(clit, "moc5_lz_encode"):
+        # The whole loop in C: same bytes, and no ctypes call per bit.
+        return _CLitEncoder(shifts, adapt).rolz(
+            resid, nx, ny, ctxs, order, slot_bits, min_match, axis, lazy)
     enc = _CLitEncoder(shifts, adapt) if clit else RangeEncoder()
     eb = enc.bit
     lit = ResidualModel()
@@ -1570,20 +1620,14 @@ def encode_lz(resid: bytes, nx: int, ny: int, order: int = LZ_ORDER_DEFAULT,
         h = -1
         if i >= order:
             h = (((hist & hmask) * HASH_MUL) & M64) >> hshift
-            base = h * nslots
-            limit = n - i
-            if limit > MAX_LEN:
-                limit = MAX_LEN
-            for j in range(nslots):
-                v = slots[base + j]
-                if v:
-                    c = v - 1
-                    if c < i:
-                        L = _match_len(resid, c, i, limit)
-                        if L > best:
-                            best = L
-                            bestj = j
+            best, bestj = _find_match(resid, slots, i, nslots, h)
             matched = best >= min_match
+            if lazy and matched and best < LAZY_MAX and i + 1 >= order:
+                # lazy: a longer match one byte later is worth one literal
+                h1 = (((((hist << 8) | resid[i]) & hmask) * HASH_MUL) & M64) >> hshift
+                b1, _j1 = _find_match(resid, slots, i + 1, nslots, h1)
+                if b1 > best:
+                    matched = False
             eb(mm.flag, (tag << 2) | (ctx if ctx < 3 else 3), 1 if matched else 0)
         if matched:
             _encode_len(mm, eb, tag, best, min_match)
@@ -1734,7 +1778,8 @@ def decode_lz(stream: bytes, n: int, nx: int, ny: int,
 def _enc_task(task):
     """One candidate encode, for the worker processes of a parallel grid."""
     resid, gx, gy, od, sb, lm, mm, sh, axis, ctxs = task
-    return encode_lz(resid, gx, gy, od, sb, lm, mm, sh, axis=axis, ctxs=ctxs)
+    return encode_lz(resid, gx, gy, od, sb, lm, mm, sh, axis=axis, ctxs=ctxs,
+                     lazy=False)
 
 
 def _screen_task(task):
@@ -1744,7 +1789,8 @@ def _screen_task(task):
     encodes of the same PROBE_BYTES chunk, differing only in candidate.
     """
     chunk, gx, gy, combo, sh, axis, ctxs = task
-    return len(encode_lz(chunk, gx, gy, *combo, sh, axis=axis, ctxs=ctxs))
+    return len(encode_lz(chunk, gx, gy, *combo, sh, axis=axis, ctxs=ctxs,
+                         lazy=False))
 
 
 def _shifts_for(lit_mode: int, shift_tries) -> tuple:
@@ -1812,7 +1858,8 @@ def _lz_search(resid: bytes, choices: bytes, axis: int, n: int, gx: int, gy: int
                 else:
                     t0 = time.perf_counter()
                     blob = head + choices + prefix + encode_lz(
-                        resid, gx, gy, od, sb, lm, mm_len, sh, axis=axis, ctxs=ctxs)
+                        resid, gx, gy, od, sb, lm, mm_len, sh, axis=axis,
+                        ctxs=ctxs, lazy=False)
                     if spend is not None:
                         combo = (od, sb, lm, mm_len)
                         spend[combo] = spend.get(combo, 0.0) + time.perf_counter() - t0
@@ -1842,7 +1889,7 @@ def _screen_keys(resid, axis, n, gx, gy, combos, shift_tries, ctxs, spend=None):
     chunk = resid[:PROBE_BYTES]
     pctx = None if ctxs is None else ctxs[:PROBE_BYTES]
     size = {k: len(encode_lz(chunk, gx, gy, k[0], k[1], k[2], k[3], k[4],
-                             axis=axis, ctxs=pctx)) for k in keys}
+                             axis=axis, ctxs=pctx, lazy=False)) for k in keys}
     best = min(size.values())
     if spend is not None:
         spend[PROBE_KEY] = spend.get(PROBE_KEY, 0.0) + time.perf_counter() - t0
@@ -1860,7 +1907,7 @@ def _geometry_prefix_size(data: bytes, axis: int, nx, ny) -> int:
         choices, chunk = residualise(data[:PROBE_BYTES], axis, gx, gy)
     ctxs = _contexts(chunk, gx, gy)
     return len(choices) + len(encode_lz(chunk, gx, gy, *SCREEN_COMBO, LZ_SHIFTS[0],
-                                        axis=axis, ctxs=ctxs))
+                                        axis=axis, ctxs=ctxs, lazy=False))
 
 
 def _probe_extra(resid: bytes, gx: int, gy: int, base, extras, shift_tries,
@@ -1952,7 +1999,8 @@ def _refine(resid: bytes, choices: bytes, axis: int, n: int, gx: int, gy: int,
                                n, gx, gy)
             prefix = pack_shifts(sh) if lm3 >= 2 else b""
             cand = head + choices + prefix + encode_lz(
-                resid, gx, gy, od2, sb3, lm3, mm3, sh, axis=axis, ctxs=ctxs)
+                resid, gx, gy, od2, sb3, lm3, mm3, sh, axis=axis, ctxs=ctxs,
+                lazy=False)
             if len(cand) < len(best[0]):
                 best = (cand, screen[1], sh, geom)
                 improved = True
@@ -1961,6 +2009,38 @@ def _refine(resid: bytes, choices: bytes, axis: int, n: int, gx: int, gy: int,
         if not improved:
             break
     return best
+
+
+def _lazy_entry(resid: bytes, choices: bytes, axis: int, n: int, gx: int, gy: int,
+                entry, ctxs=None):
+    """Re-encode with lazy parsing when a 64 KiB prefix says it wins.
+
+    Greedy parsing is still better on some files (the holdout CSV grows by
+    229 B under lazy), so the choice is measured, not assumed.  The prefix
+    costs one encode of at most PROBE_BYTES either way, and the full lazy
+    stream is kept only when it is smaller than the greedy one, so a file can
+    never ship larger because of this.
+    """
+    blob, combo, sh, geom = entry
+    od, sb, lm, mm = combo
+    if n > LAZY_FULL_MAX:
+        # A second full pass on a large file is not free, so above the limit the
+        # 64 KiB prefix decides whether to pay for it.
+        cut = PROBE_BYTES if n > PROBE_BYTES else n
+        chunk = resid[:cut]
+        pctx = None if ctxs is None else ctxs[:cut]
+        greedy = len(encode_lz(chunk, gx, gy, od, sb, lm, mm, sh, axis=axis,
+                               ctxs=pctx, lazy=False))
+        lazy = len(encode_lz(chunk, gx, gy, od, sb, lm, mm, sh, axis=axis,
+                             ctxs=pctx, lazy=True))
+        if lazy >= greedy:
+            return entry
+    ctrl = SHIFT_FLAG if lm >= 2 else 0
+    head = HEADER.pack(MAGIC, 4, axis, od, sb, ctrl + lm * 16 + mm, n, gx, gy)
+    prefix = pack_shifts(sh) if lm >= 2 else b""
+    cand = head + choices + prefix + encode_lz(resid, gx, gy, od, sb, lm, mm, sh,
+                                               axis=axis, ctxs=ctxs, lazy=True)
+    return (cand, combo, sh, geom) if len(cand) < len(blob) else entry
 
 
 def lz_best(data: bytes, axis: int = AXIS_NONE, nx: int | None = None,
@@ -2011,7 +2091,8 @@ def lz_best(data: bytes, axis: int = AXIS_NONE, nx: int | None = None,
                    _lz_search(resid, choices, axis, n, gx, gy, combos, shift_tries,
                               cache, spend, ctxs, jobs, (PAR_KEY, gi)) + (geom,))
     if not refine:
-        return out
+        return [_lazy_entry(resid, choices, axis, n, gx, gy, e, ctxs)
+                for e in out]
     refined: list = []
     for i, entry in enumerate(out):
         nested = i > 0 and set(grids[i - 1]) <= set(grids[i])
@@ -2027,7 +2108,8 @@ def lz_best(data: bytes, axis: int = AXIS_NONE, nx: int | None = None,
             continue
         refined.append(_refine(resid, choices, axis, n, gx, gy, entry,
                                shift_tries, spend, (REFINE_KEY, i), ctxs, jobs))
-    return refined
+    return [_lazy_entry(resid, choices, axis, n, gx, gy, e, ctxs)
+            for e in refined]
 
 
 def compress_lz(data: bytes, axis: int = 4, nx: int | None = None,
@@ -2050,7 +2132,10 @@ def compress_lz(data: bytes, axis: int = 4, nx: int | None = None,
         tuple((od, LZ_SLOT_BITS, 0, MIN_MATCH) for od in orders) if orders
         else ((order, LZ_SLOT_BITS, 0, MIN_MATCH),))
     shift_tries = tuple(shifts) if shifts else LZ_SHIFTS
-    best = _lz_search(resid, choices, axis, n, gx, gy, tries, shift_tries)[0]
+    blob, combo, sh = _lz_search(resid, choices, axis, n, gx, gy, tries,
+                                 shift_tries)
+    best = _lazy_entry(resid, choices, axis, n, gx, gy,
+                       (blob, combo, sh, (axis, gx, gy)), None)[0]
     if not fallback:
         return best
     return pick_container(data, best, level)[0]

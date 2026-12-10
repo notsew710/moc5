@@ -4408,3 +4408,93 @@ That substitution did not change the bytes: the container is identical, hash for
 (`a19c683b…2a92af23`), to `runs/real_save.moc5s`, which the same page wrote through the real dialog
 at 03:42 on the same input. So the block writer, the verify loop and the format are proven; the
 dialog hand-off is proven by the earlier run, not by this one.
+
+## Part 54 — The ROLZ loop in C, and lazy parsing behind a measurement
+
+Two changes: the range-coded encoder's main loop moved from Python into the C
+file that already owns the coder, and the match parser gained a one-byte
+lookahead that is used only where it measures smaller.
+
+### The loop in C
+
+`encode_lz` ran one Python step per byte, and every match flag, length bit and
+slot index crossed the ctypes boundary: on `text.bin` that was 129 136 `bit`
+calls and 83 189 `literal` calls for a 161 752-byte file. `moc5_lit.c` already
+held the range coder and literal model 3, so the loop moved there as
+`moc5_lz_encode`; Python keeps `encode_lz` as the definition of the format, and
+the C function mirrors it statement for statement.
+
+Byte identity was checked two ways:
+
+- the pure-Python loop (`MOC5_NO_C=1`) against the C loop, on a 20 000-byte
+  slice of `table.csv`, at axis 2 and axis 255 and with combos (3,4,3,8) and
+  (8,4,3,6): four identical streams, four round trips;
+- the old module against the new one on `text.bin`, `table.csv`, `raster.bin`,
+  `volume3d.bin`, `holdout/text2.bin`, `holdout/csv2.csv`: identical containers,
+  sha256 equal.
+
+Per-file time of `lz_best_file` (default grid, top 1, decoding off the critical
+path), one host, and the old module measured in the same session:
+
+| file | bytes | old | new | speed |
+|---|---|---|---|---|
+| text.bin | 161 752 | 19.8 s | 9.9 s | 2.0x |
+| table.csv | 157 372 | 22.5 s | 9.3 s | 2.4x |
+| raster.bin | 262 144 | 40.2 s | 16.8 s | 2.4x |
+| volume3d.bin | 262 144 | 10.8 s | 9.9 s | 1.1x |
+| holdout/text2.bin | 161 752 | 16.9 s | 8.1 s | 2.1x |
+| holdout/csv2.csv | 157 372 | 22.4 s | 8.7 s | 2.6x |
+| **total** | | **132.8 s** | **62.7 s** | **2.1x** |
+
+`volume3d.bin` moves little because 11.4 s of its 16 s was `rank_predictors`,
+the deflate proxy that sweeps geometries before the search starts; the ROLZ
+search is not what costs there. The single-encode figure is larger than the
+end-to-end one: one encode of `text.bin` at (3,4,3,8) took 12.37 s in pure
+Python, 0.29 s through the C loop before any of this part's other work
+(42x), but a normal run pays that only a few times per file.
+
+Decode is unchanged. This part moves bits out of Python; the decoder still runs
+`decode_lz` with the C literal model, and no container byte changed.
+
+### Lazy parsing
+
+When a match is shorter than 32 bytes, the encoder now looks one byte ahead: if
+a longer match starts at i+1, it emits the current byte as a literal and takes
+that match on the next step. That is the textbook lazy parse; here it is only
+the start of one.
+
+Run unconditionally it helped `text.bin` (37 249 -> 37 010) and hurt
+`holdout/csv2.csv` (34 048 -> 34 277, +229 B): greedy is better on that file.
+So the choice is measured per file. `_lazy_entry` encodes both parses of the
+winning candidate — for inputs up to 4 MiB, at full length; above that, a
+64 KiB prefix decides whether the second pass is worth paying for — and keeps
+the smaller container. A file therefore cannot ship larger because of lazy
+parsing: the greedy container is always in hand for the comparison.
+
+| file | before | after | delta |
+|---|---|---|---|
+| text.bin | 37 249 | 37 010 | −0.64 % |
+| table.csv | 15 442 | 15 442 | 0 |
+| raster.bin | 112 853 | 112 853 | 0 |
+| volume3d.bin | 10 513 | 10 089 | −4.03 % |
+| holdout/text2.bin | 34 331 | 34 141 | −0.55 % |
+| holdout/csv2.csv | 34 048 | 34 048 | 0 |
+| **total** | **244 436** | **243 583** | **−0.35 %** |
+
+The parse mode is not in the header. The decoder only reads the flags and
+lengths the encoder wrote, so the writer may choose either parse and nothing
+has to be told to the reader; an old decoder reads the new containers as is.
+
+### What the delivered container did
+
+`ship_best` also tries deflate, Brotli, the delta and column filters and the
+table transform, and on this corpus one of those wins every file except
+`table.csv` (whose column transform shrank by 1 byte, 167 -> 166). Text ships
+Brotli (36 979 B), raster delta+Brotli (111 555 B), volume3d delta+LZMA
+(5 048 B). So the 0.35 % above is a win of the range-coder container — the one
+`compress_lz`, `lzbench` and the search report — and not of the file a visitor
+downloads from the page. Where the range coder does win, as on volume3d under
+the same comparison, the file gets the 4 % too.
+
+`python3 tests.py`: 68 tests, OK. The C and pure-Python encoders still produce
+the same bytes, which is what the lazy rule had to preserve in both places.

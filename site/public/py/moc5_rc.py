@@ -650,6 +650,9 @@ INCOMPRESSIBLE_MIN = 1 << 14   # below this the deflate probe costs more than it
 PROBE_BYTES = 1 << 16          # prefix used to predict the extra candidates
 JOBS = max(1, int(os.environ.get("MOC5_JOBS", "1") or 1))   # parallel search workers
 PARALLEL_MIN = 1 << 17         # break-even measured at ~100 KB: below it the hand-off costs more
+PRUNE_MIN = 1 << 17            # below this the prefix is most of the file: screen nothing
+PRUNE_SLACK = 0.03             # keep candidates within 3 % of the best on the prefix
+SCREEN_COMBO = (3, 2, 4, 6)    # the reference candidate that ranks geometries
 PAR_KEY = ("parallel",)        # spend bucket for the wall time of a parallel grid
 PROBE_KEY = "probe"            # spend key for the probe itself (never a combo)
 
@@ -1770,10 +1773,13 @@ def _lz_search(resid: bytes, choices: bytes, axis: int, n: int, gx: int, gy: int
     Each call starts and shuts down one pool for its own grid: sharing one across
     a file was measured as a wash and reverted (report Part 34).
     """
+    allowed = _screen_keys(resid, axis, n, gx, gy, combos, shift_tries, ctxs, spend)
     specs = []
     for od, sb, lm, mm_len in combos:
         for sh in _shifts_for(lm, shift_tries):
             key = (od, sb, lm, mm_len, sh)
+            if allowed is not None and key not in allowed:
+                continue
             if cache is None or key not in cache:
                 specs.append((key, od, sb, lm, mm_len, sh))
     want = min(JOBS if jobs is None else jobs, len(specs))
@@ -1795,6 +1801,8 @@ def _lz_search(resid: bytes, choices: bytes, axis: int, n: int, gx: int, gy: int
         head = HEADER.pack(MAGIC, 4, axis, od, sb, ctrl + lm * 16 + mm_len, n, gx, gy)
         for sh in _shifts_for(lm, shift_tries):
             key = (od, sb, lm, mm_len, sh)
+            if allowed is not None and key not in allowed:
+                continue
             blob = cache.get(key) if cache is not None else None
             if blob is None:
                 prefix = pack_shifts(sh) if lm >= 2 else b""
@@ -1813,6 +1821,46 @@ def _lz_search(resid: bytes, choices: bytes, axis: int, n: int, gx: int, gy: int
             if best is None or len(blob) < len(best[0]):
                 best = (blob, (od, sb, lm, mm_len), sh)
     return best
+
+
+def _screen_keys(resid, axis, n, gx, gy, combos, shift_tries, ctxs, spend=None):
+    """Candidates worth a full-size encode, or None when the file is too short to screen.
+
+    Every (combo, shift) is encoded on the first PROBE_BYTES of the residual,
+    which costs a quarter of a full encode on a 256 KiB file; only those within
+    PRUNE_SLACK of the best prefix go on to the full encode.  Matches look
+    backwards, so a prefix encodes exactly as it would inside the whole file and
+    the ranking is the full search's ranking on its first 64 KiB.
+    """
+    if len(resid) < PRUNE_MIN:
+        return None
+    keys = [(od, sb, lm, mm, sh) for od, sb, lm, mm in combos
+            for sh in _shifts_for(lm, shift_tries)]
+    if len(keys) <= 3:
+        return None
+    t0 = time.perf_counter()
+    chunk = resid[:PROBE_BYTES]
+    pctx = None if ctxs is None else ctxs[:PROBE_BYTES]
+    size = {k: len(encode_lz(chunk, gx, gy, k[0], k[1], k[2], k[3], k[4],
+                             axis=axis, ctxs=pctx)) for k in keys}
+    best = min(size.values())
+    if spend is not None:
+        spend[PROBE_KEY] = spend.get(PROBE_KEY, 0.0) + time.perf_counter() - t0
+    return {k for k, v in size.items() if v <= best * (1.0 + PRUNE_SLACK)}
+
+
+def _geometry_prefix_size(data: bytes, axis: int, nx, ny) -> int:
+    """Size of the first PROBE_BYTES of `data` under one predictor geometry."""
+    n = len(data)
+    if axis == AXIS_NONE:
+        gx, gy, _ = grid_shape(n)
+        choices, chunk = b"", data[:PROBE_BYTES]
+    else:
+        gx, gy, _ = shape_from(n, nx, ny) if nx else grid_shape(n)
+        choices, chunk = residualise(data[:PROBE_BYTES], axis, gx, gy)
+    ctxs = _contexts(chunk, gx, gy)
+    return len(choices) + len(encode_lz(chunk, gx, gy, *SCREEN_COMBO, LZ_SHIFTS[0],
+                                        axis=axis, ctxs=ctxs))
 
 
 def _probe_extra(resid: bytes, gx: int, gy: int, base, extras, shift_tries,
@@ -2278,6 +2326,15 @@ def lz_best_file(data: bytes, top: int = 1, grids=(LZ_COMBOS, LZ_COMBOS_SIZE),
         ranked = rank_predictors(data)
     geoms = [(axis, gx, gy) for _s, axis, gx, gy in ranked[:top]]
     geoms.append((AXIS_NONE, None, None))
+    if len(data) >= PRUNE_MIN and len(geoms) > 1:
+        # A geometry that loses the first 64 KiB by more than PRUNE_SLACK does not
+        # win the file: drop it before it costs a whole grid of full encodes.
+        t0 = time.perf_counter()
+        sizes = [_geometry_prefix_size(data, a, x, y) for a, x, y in geoms]
+        keep = min(sizes) * (1.0 + PRUNE_SLACK)
+        geoms = [g for g, z in zip(geoms, sizes) if z <= keep]
+        if spend is not None:
+            spend[PROBE_KEY] = spend.get(PROBE_KEY, 0.0) + time.perf_counter() - t0
     best = [None] * len(grids)
     gate: dict = {}             # filled with "keep" by the first geometry probed
     for axis, gx, gy in geoms:

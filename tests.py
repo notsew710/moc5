@@ -736,6 +736,28 @@ class TableAndStoredTests(unittest.TestCase):
         self.assertEqual(R.decompress_lz(R.ship_best(b"", fast=True)[0]), b"")
 
 
+class PruningTests(unittest.TestCase):
+    """Prefix screening drops losing candidates without changing short inputs."""
+
+    def test_short_inputs_are_never_screened(self):
+        resid = TEXT[:20000]
+        self.assertIsNone(R._screen_keys(resid, R.AXIS_NONE, len(resid), 1, 1,
+                                         R.LZ_COMBOS, R.LZ_SHIFTS, None))
+
+    def test_screen_keeps_the_prefix_winner_and_drops_clear_losers(self):
+        if R._lit_c_lib() is None:
+            self.skipTest("moc5_lit.c is not built on this host")
+        data = (TEXT * 40)[:R.PRUNE_MIN + 1000]
+        keep = R._screen_keys(data, R.AXIS_NONE, len(data), 1, 1,
+                              R.LZ_COMBOS, R.LZ_SHIFTS, None)
+        everything = {(od, sb, lm, mm, sh) for od, sb, lm, mm in R.LZ_COMBOS
+                      for sh in R._shifts_for(lm, R.LZ_SHIFTS)}
+        self.assertTrue(keep and keep < everything)
+        sizes = {k: len(R.encode_lz(data[:R.PROBE_BYTES], 1, 1, *k[:4], k[4]))
+                 for k in everything}
+        self.assertIn(min(sizes, key=sizes.get), keep)
+
+
 class HostileInputTests(unittest.TestCase):
     """Forged containers fail with ValueError, quickly, without huge allocations."""
 

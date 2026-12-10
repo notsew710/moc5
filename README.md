@@ -22,6 +22,17 @@ container: 24-byte header + body
 
 Every mode is verified to round-trip: `decompress(compress(x)) == x`.
 
+## Recent changes
+
+- **Literal mode 4** (adaptive-rate counters) is in the default grid: text.bin -6.9 %.
+- **Table transform** (`moc5_tab.py`): rectangular comma-separated text is rewritten as
+  column streams with numeric fields delta-coded before the search (container mode 6).
+  Files that are not plain tables are untouched.
+- **Stored form**: a one-byte tag plus the raw bytes, so incompressible input costs 1 byte.
+- **Search pruning**: on inputs of 128 KiB or more, geometries and candidates are screened on
+  the first 64 KiB and only the near-best go on to a full encode. Sizes on the corpus are
+  unchanged; encode time drops 2-2.5x.
+
 ## Requirements
 
 Python 3.10 or newer. **No third-party packages** — standard library only.

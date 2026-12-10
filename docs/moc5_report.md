@@ -4666,3 +4666,28 @@ drop box now says "about 2.4 s per KB here plus 11 s of setup".
 
 Not checked: another machine, another browser, or a much harder input. The estimate is
 arithmetic from four points on this host, and the page says "about".
+
+## Part 60 — A donation block, waiting for its link
+
+"Support this work" used to say the site asks for no payment. It now has five buttons: $3,
+$5, $10, $25 and "Other amount". They open a Stripe Payment Link in a new tab, so the card
+details and the money stay on Stripe's page; Stripe pays out to the account's bank.
+
+The page holds one constant, `DONATE_URL`, and nothing else. No key, no secret and no
+customer data are in the page. Each button appends `?prefilled_amount=` in cents, which
+Stripe reads as the starting amount the visitor can change.
+
+While `DONATE_URL` is empty the buttons are hidden and the note says "Donations are not
+open yet: no payment link is set." — so the live page makes no promise it cannot keep.
+
+Checked on the preview with a stand-in link (`https://donate.stripe.com/test_abc123`): the
+five buttons opened `?prefilled_amount=300`, `500`, `1000`, `2500` and the bare link, the
+note read "The payment runs on Stripe's page in a new tab. This site stores nothing.", and
+the layout held at 613 px wide. Then the stand-in was removed, the test page deleted
+(live 404), and production redeployed: the block is hidden and the note is the "not open
+yet" line.
+
+Not checked: a real Stripe link, because the account and its bank details belong to the
+owner of the site. Steps: create the Stripe account, add the bank under Settings ->
+Payouts, make a Payment link with the amount set to "Customer chooses", and paste its URL
+into `DONATE_URL`.

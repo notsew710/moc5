@@ -355,3 +355,9 @@ a browser here.
   count-weighted mix is about one percent short of zlib.
 * Full detail, including two real bugs found in the literal model and the numbers behind every
   claim above, is in `docs/moc5_report.md`.
+
+## Donations
+
+The page has a donation block. It opens a Stripe Payment Link; set `DONATE_URL` in
+`site/public/index.html` to that link (amount mode: "Customer chooses what to pay"). With
+no link set, the buttons stay hidden and the page says donations are not open.

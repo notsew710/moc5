@@ -297,6 +297,15 @@ td.fail {
   color: var(--muted);
   font-size: 12px;
 }
+.donate {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 14px 0 6px;
+}
+.donate .btn {
+  min-width: 68px;
+}
 @media(max-width:800px) {
   .grid {
     grid-template-columns: 1fr;
@@ -461,16 +470,22 @@ td.fail {
     measured in your own tab.
   </p>
   <p>
-    One person writes the codec and pays for the test runs. Sponsorship is not
-    open yet. Until it is, the best help is to run the page on your own files
-    and to tell people who need a smaller file that it exists.
+    One person writes the codec and pays for the test runs. If you want to give
+    something, use the buttons below. The payment runs on Stripe's own page: the
+    money goes to the developer's Stripe account, and from there to their bank
+    account. This page only opens that link, so it never sees a card number and
+    stores nothing. The best help stays the same: run the page on your own files
+    and tell people who need a smaller file that it exists.
   </p>
-  <p>
-    This page sends nothing anywhere, so there is nothing here to send us.
-  </p>
-  <div class="savehint">
-    This site asks for no payment and has no sponsor link while GitHub
-    Sponsors is closed.
+  <div class="donate" id="donate">
+    <button class="btn secondary" data-amount="3">$3</button>
+    <button class="btn secondary" data-amount="5">$5</button>
+    <button class="btn secondary" data-amount="10">$10</button>
+    <button class="btn secondary" data-amount="25">$25</button>
+    <button class="btn secondary" data-amount="0">Other amount</button>
+  </div>
+  <div class="savehint" id="donatenote">
+    Donations are not open yet: no payment link is set.
   </div>
   <!-- The repository is private, so a link to it or to its issues would show
        a 404 to a visitor. Add one when the repository is public:
@@ -486,6 +501,30 @@ td.fail {
 import { BLOCK, blockFor, compressBlob, compressToHandle, verifyBlob } from "./stream.js";
 
 const $ = id => document.getElementById(id);
+
+// Donations.  One Stripe Payment Link in "customer chooses what to pay" mode:
+// create a Stripe account, add your bank under Settings -> Payouts, make a
+// Payment link with the amount set to "Customer chooses", then paste its URL
+// below.  The page only opens that link, so no key, no card number and no
+// customer data touch this site.  A button adds ?prefilled_amount= in cents,
+// which Stripe shows as the starting amount the visitor can change.
+const DONATE_URL = "";
+
+$("donate").addEventListener("click", event => {
+  const button = event.target.closest("button[data-amount]");
+  if (!button) return;
+  const cents = Number(button.dataset.amount) * 100;
+  window.open(
+    cents > 0 ? DONATE_URL + "?prefilled_amount=" + cents : DONATE_URL,
+    "_blank", "noopener");
+});
+
+if (!DONATE_URL) {
+  $("donate").style.display = "none";
+} else {
+  $("donatenote").textContent =
+    "The payment runs on Stripe's page in a new tab. This site stores nothing.";
+}
 // The tab holds the original, the container and the download copy, so the
 // page stops well before the browser runs out of room.
 const SOFT_MAX = 512 * 1024 * 1024;

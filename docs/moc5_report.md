@@ -4544,3 +4544,39 @@ but not the browser's own file-input drop path.
 
 Deployed to preview (`2026-12-10T19:11:07Z`) and production
 (`2026-12-10T19:11:42Z`), site `b7c3f1a2-9e64-4c58-8d1f-2e5a7b9c0d31`.
+
+## Part 56 — Above 32 KB the page says what its row is
+
+A visitor dropped a 245 KB PNG: MOC 5.0 stream 237.56 KB, GZIP 237.50 KB,
+DEFLATE 237.49 KB. That is not a regression. Above `ENGINE_LIMIT` (32 KB) the
+page does not run the engine at all: it deflates the bytes with the browser's
+`CompressionStream` and writes them in the MOC5S1 container — 15-byte header,
+5-byte record, 45-byte trailer, 65 bytes in all. A PNG is already deflate
+compressed inside, so the best a deflate can do is what the browser itself does,
+and the container can only add its 65 bytes.
+
+Two changes, both measured in Chromium on the deployed page:
+
+1. **One block up to 4 MiB.** `blockFor` cut every file into 1 MiB blocks, and a
+   match cannot cross a block boundary: 3.00 MB of text read 9.24 KB against
+   GZIP's 9.01 KB, a 235-byte gap that was mostly boundaries. With one block for
+   the whole file it reads 9.06 KB, so the gap is the 65-byte container and
+   nothing else. Above 4 MiB the block stays 1 MiB, above 256 MiB it is 4 MiB,
+   so the one-block-of-memory rule is unchanged.
+2. **The page says which codec won.** When its row is not the smallest it adds
+   "GZIP or DEFLATE is 65 B smaller: above 32.00 KB this page writes the
+   browser's deflate in a container, so it can only tie or lose against them."
+   When it is smaller it says by how much. The note above the result carries the
+   same statement, the PNG case included.
+
+Checked on the preview and the live site: 3.00 MB text 9.06 KB (GZIP 9.01,
+DEFLATE 9.00); PNG 73.97 KB -> 45.50 KB (GZIP 45.45, DEFLATE 45.44); both PASS,
+both printing the new sentence. `node site/check_stream.mjs` passes, and a
+single-block container written by `stream.js` decodes with
+`python3 moc5_stream.py decompress` (157 372 bytes, checksum ok) and `cmp`
+against the input is equal.
+
+Not changed: the engine. Up to 32 KB the page runs it and wins; above that, no
+change to this page can beat deflate, because the page holds no other codec.
+Shipping Brotli or LZMA for medium files would beat it on text and tables, but
+not on a PNG, and it needs Pyodide on every run.

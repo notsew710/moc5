@@ -318,9 +318,11 @@ smaller and three orders of magnitude slower.
 
 `https://omni-s-core-wf0hga.freebuff.site/` ("Omni's Core") is the same lab idea as a Cloudflare site:
 one Worker (`site/worker.js`) returns the static files in `site/public/`. Sites cannot run Python, so
-this page has no `/api/*`. It writes the `MOC5S1` container itself with the browser's deflate, one 1 MiB
-block at a time (`site/public/stream.js`), decodes it again and compares the sha256 trailer with the
-input's hash. The GZIP and Deflate rows use `CompressionStream` on the same bytes. The note on the page
+this page has no `/api/*`. It writes the `MOC5S1` container itself with the browser's deflate (`site/public/stream.js`):
+one block for the whole file up to 4 MiB, 1 MiB blocks above that, 4 MiB above 256 MiB. It
+decodes the container again and compares the sha256 trailer with the input's hash. Above 32 KB that
+row is the browser's own deflate in a 65-byte container, so it can only tie or lose against the
+page's GZIP row — on a PNG it reads 65 bytes larger — and the page now says so. The GZIP and Deflate rows use `CompressionStream` on the same bytes. The note on the page
 says that the search and the Brotli/volume containers are not part of it, and the page stops at 512 MiB
 because the tab holds the file, the container and the download. `node site/check_stream.mjs` checks the
 writer against `node:crypto`, and `python3 moc5_stream.py decompress` rebuilds its containers byte for

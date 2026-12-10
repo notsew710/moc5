@@ -143,9 +143,12 @@ async function inflate(bytes) {
   return out;
 }
 
-// Bigger blocks for bigger files: one MiB is fine up to a point, then the
-// per-block call cost adds up over hundreds of thousands of blocks.
+// One block up to 4 MiB, so a medium file is deflated as one stream and the
+// ratio is the browser's own deflate.  Above that, 1 MiB blocks keep one block
+// of memory in use; above 256 MiB the per-block call cost adds up and the block
+// grows.  A smaller block can only lose matches across its boundary.
 export function blockFor(size) {
+  if (size <= (4 << 20)) return Math.max(1024, size);
   return size > (256 << 20) ? BIG_BLOCK : BLOCK;
 }
 

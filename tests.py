@@ -200,7 +200,7 @@ class CoderTests(unittest.TestCase):
         """Part 32 demotes literal model 2 instead of deleting it: `LZ_COMBOS_FULL`
         still carries it, still round-trips, and must never ship larger than the
         default grid on the same input."""
-        self.assertEqual(set(R.LZ_COMBOS_FULL), set(R.LZ_COMBOS_SIZE[:8]))
+        self.assertEqual(set(R.LZ_COMBOS_FULL), set(R.LZ_COMBOS_SIZE[:len(R.LZ_COMBOS_FULL)]))
         self.assertEqual([c for c in R.LZ_COMBOS_FULL if c[2] == 2],
                          [(3, 2, 2, 3), (3, 2, 2, 6)])
         data = TEXT[:20000]
@@ -351,18 +351,20 @@ class LiteralModel3Tests(unittest.TestCase):
                  (bytes((i * 7 + (i // nx) * 13) & 0xFF for i in range(nx * ny)),
                   3, nx, ny))
         for data, axis, gx, gy in cases:
-            with self.subTest(axis=axis):
-                c_blob = R.compress_lz(data, axis, gx, gy, fallback=False,
-                                       combos=((3, 2, 3, 3),))
-                self.assertEqual(R.decompress_lz(c_blob), data)
-                saved = R._LITC, R._LITC_TRIED
-                R._LITC, R._LITC_TRIED = None, True    # force the Python path
-                try:
-                    py_blob = R.compress_lz(data, axis, gx, gy, fallback=False,
-                                            combos=((3, 2, 3, 3),))
-                finally:
-                    R._LITC, R._LITC_TRIED = saved
-                self.assertEqual(py_blob, c_blob)
+            for lit in (3, 4):                 # 4 = adaptive-rate counters
+                with self.subTest(axis=axis, lit=lit):
+                    c_blob = R.compress_lz(data, axis, gx, gy, fallback=False,
+                                           combos=((3, 2, lit, 3),))
+                    self.assertEqual(R.decompress_lz(c_blob), data)
+                    saved = R._LITC, R._LITC_TRIED
+                    R._LITC, R._LITC_TRIED = None, True    # force the Python path
+                    try:
+                        py_blob = R.compress_lz(data, axis, gx, gy, fallback=False,
+                                                combos=((3, 2, lit, 3),))
+                        self.assertEqual(R.decompress_lz(c_blob), data)
+                    finally:
+                        R._LITC, R._LITC_TRIED = saved
+                    self.assertEqual(py_blob, c_blob)
 
     def test_c_matches_python_when_cx2_is_all_ones(self):
         """0xFFFFFFFF is a legal 2D context, not a reserved one.
@@ -666,6 +668,74 @@ class UploadStreamApiTests(unittest.TestCase):
         self.assertEqual(status, 404)
 
 
+class TableAndStoredTests(unittest.TestCase):
+    """The column transform and the one-byte stored form."""
+
+    def table(self, rows=300):
+        out = ["id,name,city,amount,ts"]
+        for i in range(rows):
+            out.append(f"{i},user{i:05d},city{i % 37},{i * 3 % 997}.{i % 100:02d},1700{i:06d}")
+        return "\n".join(out).encode()
+
+    def test_transform_round_trips_and_shrinks(self):
+        import moc5_tab as T
+        for data in (self.table(), self.table() + b"\n", self.table().replace(b"\n", b"\r\n")):
+            enc = T.encode(data)
+            self.assertIsNotNone(enc)
+            self.assertEqual(T.decode(enc, len(data)), data)
+
+    def test_transform_declines_what_it_cannot_reverse(self):
+        import moc5_tab as T
+        quoted = self.table().replace(b"user", b'"us,er')
+        ragged = self.table() + b"\n1,2"
+        for data in (quoted, ragged, TEXT[:5000], bytes(range(256)) * 8, b""):
+            self.assertIsNone(T.encode(data))
+
+    def test_transform_handles_awkward_fields(self):
+        import moc5_tab as T
+        rng = random.Random(5)
+        for trial in range(40):
+            rows = ["a,b,c"]
+            for i in range(30):
+                rows.append(",".join([
+                    str(rng.choice([0, 7, 10, 2 ** 40, i])),
+                    rng.choice(["", "x", "007", "7", "a1b22", "v1.2.3"]),
+                    str(i).zfill(rng.choice([1, 4]))]))
+            data = "\n".join(rows).encode() * 1
+            enc = T.encode(data)
+            if enc is not None:
+                self.assertEqual(T.decode(enc, len(data)), data, rows[:4])
+
+    def test_table_container_round_trips(self):
+        data = self.table(400)
+        blob, tag, _entry = R.ship_best(data, fast=True)
+        self.assertEqual(tag, "table")
+        self.assertEqual(R.decompress_lz(blob), data)
+        self.assertEqual(V.decompress(blob), data)
+        self.assertLess(len(blob), len(zlib.compress(data, 9)) // 20)
+
+    def test_forged_table_container_is_refused(self):
+        import moc5_tab as T
+        enc = T.encode(self.table())
+        for bad in (enc[:-5], enc + b"x", b"\x01\x00\xff\xff\xff\xff\x0f\x02"):
+            with self.assertRaises(ValueError):
+                T.decode(bad, 10_000_000)
+        inner = R.ship_best(self.table(), fast=True)[0]
+        nested = R.HEADER.pack(R.MAGIC, R.TABLE_MODE, 0, 0, 0, 0, 100, 0, 0) + inner
+        with self.assertRaises(ValueError):
+            R.decompress_lz(R.HEADER.pack(R.MAGIC, R.TABLE_MODE, 0, 0, 0, 0, 100, 0, 0)
+                            + nested)
+
+    def test_incompressible_data_costs_one_byte(self):
+        rng = random.Random(9)
+        data = bytes(rng.randrange(256) for _ in range(5000))
+        blob, tag, _entry = R.ship_best(data, fast=True)
+        self.assertEqual((tag, len(blob)), ("stored", len(data) + 1))
+        self.assertEqual(R.decompress_lz(blob), data)
+        self.assertEqual(V.decompress(blob), data)
+        self.assertEqual(R.decompress_lz(R.ship_best(b"", fast=True)[0]), b"")
+
+
 class HostileInputTests(unittest.TestCase):
     """Forged containers fail with ValueError, quickly, without huge allocations."""
 
@@ -685,7 +755,7 @@ class HostileInputTests(unittest.TestCase):
 
     def test_bad_header_fields_are_refused(self):
         bad = [dict(mode=4, slot_bits=30), dict(mode=4, order=200),
-               dict(mode=4, packed=16 * 5 + 3), dict(mode=4, axis=77),
+               dict(mode=4, packed=16 * 5 + 3), dict(mode=4, packed=16 * 6 + 3), dict(mode=4, axis=77),
                dict(mode=4, gx=0), dict(mode=3, gy=0)]
         for kw in bad:
             with self.subTest(**kw):

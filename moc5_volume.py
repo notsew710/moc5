@@ -380,6 +380,15 @@ def brotli_blob(data: bytes, quality: int = BROTLI_QUALITY) -> bytes | None:
 
 
 PICK_SEARCH, PICK_DEFLATE, PICK_BROTLI = "search", "deflate", "brotli"
+PICK_STORED = "stored"
+
+
+STORED_TAG = 0xFF           # a MOC5 container starts with b"MOC5", never 0xFF
+
+
+def stored_blob(data: bytes) -> bytes:
+    """The raw bytes behind one tag byte: the floor for incompressible input."""
+    return bytes([STORED_TAG]) + data
 
 
 def pick_container(data: bytes, search: bytes | None = None,
@@ -397,6 +406,8 @@ def pick_container(data: bytes, search: bytes | None = None,
     br = brotli_blob(data)
     if br is not None and len(br) < len(best):
         best, tag = br, PICK_BROTLI
+    if len(data) + 1 < len(best):
+        best, tag = stored_blob(data), PICK_STORED
     return best, tag
 
 
@@ -430,6 +441,8 @@ def inflate_bounded(payload: bytes, limit: int) -> bytes:
 
 
 def decompress(blob: bytes) -> bytes:
+    if blob[:1] == bytes([STORED_TAG]):
+        return blob[1:]
     if len(blob) < HEADER.size:
         raise ValueError("truncated container")
     magic, mode, axis, dx, dy, dz, n, gx, gy = HEADER.unpack_from(blob, 0)
@@ -439,7 +452,7 @@ def decompress(blob: bytes) -> bytes:
         raise ValueError(f"container declares {n} bytes, over the {MAX_DECLARED} limit")
     if mode == BROTLI_MODE:
         return brotli_decode(blob[HEADER.size:], n)
-    if mode in (3, 4):                 # the ROLZ container lives in moc5_rc
+    if mode in (3, 4, 6):              # the ROLZ and table containers live in moc5_rc
         from moc5_rc import decompress_lz
         return decompress_lz(blob)
     skip = -(-n // BLOCK) if (mode == 1 and axis == 5) else 0

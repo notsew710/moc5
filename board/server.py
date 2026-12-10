@@ -57,19 +57,16 @@ def _moc5(data: bytes) -> dict:
     import moc5_rc as R
 
     t0 = time.perf_counter()
-    plain = (R.HEADER.pack(R.MAGIC, 2, 0, 0, 0, 0, len(data), 0, 0)
-             + zlib.compress(data, 9))
-    entry = R.lz_best_file(data, 1, (R.LZ_COMBOS,))[0]
+    blob, tag, entry = R.ship_best(data)
     secs = time.perf_counter() - t0
-    if entry is None or len(entry[0]) > len(plain):
-        blob, chosen, engine = plain, None, "deflate"
-    else:
-        blob, (od, sb, lit, mm), sh, (ax, gx, gy) = entry
+    chosen = None
+    if tag == "search" and entry is not None:
+        _, (od, sb, lit, mm), sh, (ax, gx, gy) = entry
         chosen = {"order": od, "slots": 1 << sb, "literal": lit, "min_match": mm,
                   "shifts": list(sh) if lit >= 2 else None,
                   "axis": "raw" if ax == R.AXIS_NONE else R.AXES[ax],
                   "shape": f"{gx}x{gy}"}
-        engine = "rolz"
+    engine = {"search": "rolz", "table": "table+rolz"}.get(tag, tag)
     ok = R.decompress_lz(blob) == data
     return {"bytes": len(blob), "seconds": secs, "engine": engine,
             "config": chosen, "ok": ok}

@@ -16,7 +16,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 DEST = ROOT / "site" / "public" / "py"
-FILES = ("moc5_rc.py", "moc5_volume.py")
+FILES = ("moc5_rc.py", "moc5_volume.py", "moc5_tab.py")
 
 
 def main(argv: list[str]) -> int:

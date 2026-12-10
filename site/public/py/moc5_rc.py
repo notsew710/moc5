@@ -100,6 +100,8 @@ from moc5_volume import (
     pick_container,
     PICK_BROTLI,
     PICK_SEARCH,
+    PICK_STORED,
+    STORED_TAG,
     shape_from,
 )
 
@@ -161,10 +163,11 @@ MAX_LEN = 65535
 # still wins on volume3d there, because that file's residual is nearly all
 # matches.  Both grids carry both models, and the winner is recorded per file.
 LZ_COMBOS_FULL = ((3, 2, 0, 3), (8, 4, 0, 3), (3, 2, 1, 3), (3, 2, 1, 6),
-                  (3, 2, 2, 3), (3, 2, 2, 6), (3, 2, 3, 3), (3, 2, 3, 6))
+                  (3, 2, 2, 3), (3, 2, 2, 6), (3, 2, 3, 3), (3, 2, 3, 6),
+                  (3, 2, 4, 3), (3, 2, 4, 6))
 LZ_COMBOS = tuple(c for c in LZ_COMBOS_FULL if c[2] != 2)
 LZ_COMBOS_SIZE = LZ_COMBOS_FULL + ((8, 4, 2, 3), (8, 4, 2, 6), (8, 4, 3, 3),
-                                   (8, 4, 3, 6))
+                                   (8, 4, 3, 6), (8, 4, 4, 3), (8, 4, 4, 6))
 
 # order-N literal model
 LIT_BITS = 20
@@ -633,6 +636,7 @@ APM2_W = 4                # final blend /4: (pr2 * W + pr1 * (4 - W));
 CTR_SHIFT = 1             # literal counter adaptation (swept; 5 was the residual model's value)
 APM1_SHIFT = 5            # order-1 APM adaptation (swept; 6 was inherited)
 APM2_SHIFT = 4            # order-2 APM adaptation (swept; 6 was inherited)
+LIT_ADAPT = 4           # literal mode 4: model 3 with adaptive-rate counters
 DEFAULT_SHIFTS = (CTR_SHIFT, APM1_SHIFT, APM2_SHIFT, MIX_SHIFT)
 
 # Candidate (counter, apm1, apm2, mix) adaptation sets the encoder tries per
@@ -1001,25 +1005,53 @@ class LiteralModel3:
     """
 
     __slots__ = ("m0", "m1", "m2", "m3", "m4", "m5", "m6", "m7", "m8", "m9",
-                 "wa", "wb", "wc", "wf", "apm", "apm2")
+                 "wa", "wb", "wc", "wf", "apm", "apm2", "adapt")
 
-    def __init__(self):
-        self.m0 = array("H", [2048]) * 256
-        self.m1 = array("H", [2048]) * (1 << 16)
-        self.m2 = array("H", [2048]) * LIT_SIZE
-        self.m3 = array("H", [2048]) * LIT_SIZE
-        self.m4 = array("H", [2048]) * LIT_SIZE
-        self.m5 = array("H", [2048]) * LIT_SIZE
-        self.m6 = array("H", [2048]) * LIT_SIZE
-        self.m7 = array("H", [2048]) * LIT_SIZE
-        self.m8 = array("H", [2048]) * (256 * 257)
-        self.m9 = array("H", [2048]) * (256 * 257)
+    def __init__(self, adapt: bool = False):
+        self.adapt = adapt
+        c0 = ADAPT_INIT if adapt else 2048
+        self.m0 = array("H", [c0]) * 256
+        self.m1 = array("H", [c0]) * (1 << 16)
+        self.m2 = array("H", [c0]) * LIT_SIZE
+        self.m3 = array("H", [c0]) * LIT_SIZE
+        self.m4 = array("H", [c0]) * LIT_SIZE
+        self.m5 = array("H", [c0]) * LIT_SIZE
+        self.m6 = array("H", [c0]) * LIT_SIZE
+        self.m7 = array("H", [c0]) * LIT_SIZE
+        self.m8 = array("H", [c0]) * (256 * 257)
+        self.m9 = array("H", [c0]) * (256 * 257)
         self.wa = array("i", [CM3_W0]) * (256 * CM3_INPUTS)
         self.wb = array("i", [CM3_W0]) * (256 * CM3_INPUTS)
         self.wc = array("i", [CM3_W0]) * (8 * CM3_INPUTS)
         self.wf = array("i", [CM3_WF]) * (256 * 3)
         self.apm = _apm_template(APM_CTX, APM_BINS)
         self.apm2 = _apm_template(APM2_CTX, APM2_BINS)
+
+
+# Adaptive-rate counters (literal mode 4).  A counter slot holds a 12-bit
+# probability in its top bits and a 4-bit hit count in its low bits; the update
+# rate is 1/(count + 1.5), so a context seen once learns fast and a settled one
+# slows down to a floor set by the file's counter shift: limit = min(15, 3 + 2 * shc).
+# moc5_lit.c does the same integer arithmetic, and tests.py checks the bytes agree.
+ADAPT_INIT = 2048 << 4
+ADAPT_RATE = tuple(131072 // (2 * n + 3) for n in range(16))
+
+
+def _adapt(v: int, bit: int, shc: int) -> int:
+    n = v & 15
+    p = v >> 4
+    lim = 3 + 2 * shc
+    if lim > 15:
+        lim = 15
+    if bit:
+        p -= (p * ADAPT_RATE[n]) >> 16
+        if p < 1:
+            p = 1
+    else:
+        p += ((4095 - p) * ADAPT_RATE[n]) >> 16
+        if p > 4094:
+            p = 4094
+    return (p << 4) | (n + 1 if n < lim else lim)
 
 
 def _cm3_hashes(hist: int):
@@ -1058,6 +1090,8 @@ def _lit3_code(lm, coder, hist: int, sh, mp: int, cx2: int, grad: int,
     wa, wb, wc, wf = lm.wa, lm.wb, lm.wc, lm.wf
     apm, apm2 = lm.apm, lm.apm2
     shc, sA1, sA2, shm = sh
+    adapt = lm.adapt
+    rs = 5 if adapt else 0
     prev, h2, h4, h6, sp, wh = _cm3_hashes(hist)
     lim = APM_BINS - 2
     lim2 = APM2_BINS - 2
@@ -1075,16 +1109,16 @@ def _lit3_code(lm, coder, hist: int, sh, mp: int, cx2: int, grad: int,
         i7 = 0 if cx2 < 0 else ((cx2 ^ (node * 0x9E3779B1)) & LIT_MASK)
         i8 = node * 257 + mp
         i9 = node * 257 + grad
-        s0 = STRETCH[m0[i0]]
-        s1 = STRETCH[m1[i1]]
-        s2 = STRETCH[m2[i2]]
-        s3 = STRETCH[m3[i3]]
-        s4 = STRETCH[m4[i4]]
-        s5 = STRETCH[m5[i5]]
-        s6 = STRETCH[m6[i6]]
-        s7 = STRETCH[m7[i7]]
-        s8 = STRETCH[m8[i8]]
-        s9 = STRETCH[m9[i9]]
+        s0 = STRETCH[m0[i0] >> rs]
+        s1 = STRETCH[m1[i1] >> rs]
+        s2 = STRETCH[m2[i2] >> rs]
+        s3 = STRETCH[m3[i3] >> rs]
+        s4 = STRETCH[m4[i4] >> rs]
+        s5 = STRETCH[m5[i5] >> rs]
+        s6 = STRETCH[m6[i6] >> rs]
+        s7 = STRETCH[m7[i7] >> rs]
+        s8 = STRETCH[m8[i8] >> rs]
+        s9 = STRETCH[m9[i9] >> rs]
         a = node * CM3_INPUTS
         da = (wa[a] * s0 + wa[a + 1] * s1 + wa[a + 2] * s2 + wa[a + 3] * s3
               + wa[a + 4] * s4 + wa[a + 5] * s5 + wa[a + 6] * s6 + wa[a + 7] * s7
@@ -1229,26 +1263,38 @@ def _lit3_code(lm, coder, hist: int, sh, mp: int, cx2: int, grad: int,
         apm2[bbase + k0] = 1 if n0 < 1 else (2047 if n0 > 2047 else n0)
         n1 = b1 + ((tgt - b1) >> sA2)
         apm2[bbase + k0 + 1] = 1 if n1 < 1 else (2047 if n1 > 2047 else n1)
-        v = m0[i0]
-        m0[i0] = v + ((2048 - v) >> shc) if not bit else v - (v >> shc)
-        v = m1[i1]
-        m1[i1] = v + ((2048 - v) >> shc) if not bit else v - (v >> shc)
-        v = m2[i2]
-        m2[i2] = v + ((2048 - v) >> shc) if not bit else v - (v >> shc)
-        v = m3[i3]
-        m3[i3] = v + ((2048 - v) >> shc) if not bit else v - (v >> shc)
-        v = m4[i4]
-        m4[i4] = v + ((2048 - v) >> shc) if not bit else v - (v >> shc)
-        v = m5[i5]
-        m5[i5] = v + ((2048 - v) >> shc) if not bit else v - (v >> shc)
-        v = m6[i6]
-        m6[i6] = v + ((2048 - v) >> shc) if not bit else v - (v >> shc)
-        v = m7[i7]
-        m7[i7] = v + ((2048 - v) >> shc) if not bit else v - (v >> shc)
-        v = m8[i8]
-        m8[i8] = v + ((2048 - v) >> shc) if not bit else v - (v >> shc)
-        v = m9[i9]
-        m9[i9] = v + ((2048 - v) >> shc) if not bit else v - (v >> shc)
+        if adapt:
+            m0[i0] = _adapt(m0[i0], bit, shc)
+            m1[i1] = _adapt(m1[i1], bit, shc)
+            m2[i2] = _adapt(m2[i2], bit, shc)
+            m3[i3] = _adapt(m3[i3], bit, shc)
+            m4[i4] = _adapt(m4[i4], bit, shc)
+            m5[i5] = _adapt(m5[i5], bit, shc)
+            m6[i6] = _adapt(m6[i6], bit, shc)
+            m7[i7] = _adapt(m7[i7], bit, shc)
+            m8[i8] = _adapt(m8[i8], bit, shc)
+            m9[i9] = _adapt(m9[i9], bit, shc)
+        else:
+            v = m0[i0]
+            m0[i0] = v + ((2048 - v) >> shc) if not bit else v - (v >> shc)
+            v = m1[i1]
+            m1[i1] = v + ((2048 - v) >> shc) if not bit else v - (v >> shc)
+            v = m2[i2]
+            m2[i2] = v + ((2048 - v) >> shc) if not bit else v - (v >> shc)
+            v = m3[i3]
+            m3[i3] = v + ((2048 - v) >> shc) if not bit else v - (v >> shc)
+            v = m4[i4]
+            m4[i4] = v + ((2048 - v) >> shc) if not bit else v - (v >> shc)
+            v = m5[i5]
+            m5[i5] = v + ((2048 - v) >> shc) if not bit else v - (v >> shc)
+            v = m6[i6]
+            m6[i6] = v + ((2048 - v) >> shc) if not bit else v - (v >> shc)
+            v = m7[i7]
+            m7[i7] = v + ((2048 - v) >> shc) if not bit else v - (v >> shc)
+            v = m8[i8]
+            m8[i8] = v + ((2048 - v) >> shc) if not bit else v - (v >> shc)
+            v = m9[i9]
+            m9[i9] = v + ((2048 - v) >> shc) if not bit else v - (v >> shc)
         out = (out << 1) | bit
         node = (node << 1) | bit
     return out
@@ -1300,6 +1346,7 @@ def _lit_c_lib():
                                 ctypes.POINTER(u16)]
     lib.moc5_shifts.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
                                 ctypes.c_int, ctypes.c_int]
+    lib.moc5_set_adapt.argtypes = [ctypes.c_void_p]
     lib.moc5_bit.restype = ctypes.c_int
     lib.moc5_bit.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
     lib.moc5_lit3.restype = ctypes.c_int
@@ -1342,11 +1389,13 @@ class _CLitEncoder:
 
     __slots__ = ("h", "lib", "_bit", "_lit")
 
-    def __init__(self, shifts):
+    def __init__(self, shifts, adapt=False):
         lib = _lit_c_lib()
         self.lib = lib
         self.h = lib.moc5_new(1)
         _c_tables(lib, self.h, shifts)
+        if adapt:
+            lib.moc5_set_adapt(self.h)
         # Bound once: every call is otherwise a CDLL attribute lookup on top
         # of the call itself, and a literal-heavy file makes millions of them.
         self._bit = lib.moc5_bit
@@ -1395,13 +1444,15 @@ class _CLitDecoder:
 
     __slots__ = ("h", "lib", "data", "_buf", "_bit", "_lit")
 
-    def __init__(self, stream, shifts):
+    def __init__(self, stream, shifts, adapt=False):
         import ctypes
         lib = _lit_c_lib()
         self.lib = lib
         self.data = stream
         self.h = lib.moc5_new(0)
         _c_tables(lib, self.h, shifts)
+        if adapt:
+            lib.moc5_set_adapt(self.h)
         self._bit = lib.moc5_bit
         self._lit = lib.moc5_lit3
         self._buf = (ctypes.c_uint8 * len(stream)).from_buffer_copy(stream)
@@ -1490,11 +1541,14 @@ def encode_lz(resid: bytes, nx: int, ny: int, order: int = LZ_ORDER_DEFAULT,
         ctxs = _contexts(resid, nx, ny)
     nslots = 1 << slot_bits
     vbits = slot_bits - 1
+    adapt = lit_mode == LIT_ADAPT           # mode 4 is mode 3 with adaptive-rate counters
+    if adapt:
+        lit_mode = 3
     clit = _lit_c_lib() if lit_mode == 3 else None
-    enc = _CLitEncoder(shifts) if clit else RangeEncoder()
+    enc = _CLitEncoder(shifts, adapt) if clit else RangeEncoder()
     eb = enc.bit
     lit = ResidualModel()
-    lm = ((None if clit else LiteralModel3()) if lit_mode == 3 else
+    lm = ((None if clit else LiteralModel3(adapt)) if lit_mode == 3 else
           LiteralModel2() if lit_mode == 2 else (LiteralModel() if lit_mode else None))
     mm = MatchModel()
     slots = [0] * (LZ_HASH_SIZE * nslots)
@@ -1587,11 +1641,14 @@ def decode_lz(stream: bytes, n: int, nx: int, ny: int,
               min_match: int = MIN_MATCH,
               shifts=DEFAULT_SHIFTS, axis: int = AXIS_NONE) -> bytes:
     nslots = 1 << slot_bits
+    adapt = lit_mode == LIT_ADAPT
+    if adapt:
+        lit_mode = 3
     clit = _lit_c_lib() if lit_mode == 3 else None
-    dec = _CLitDecoder(stream, shifts) if clit else RangeDecoder(stream)
+    dec = _CLitDecoder(stream, shifts, adapt) if clit else RangeDecoder(stream)
     db = dec.bit
     lit = ResidualModel()
-    lm = ((None if clit else LiteralModel3()) if lit_mode == 3 else
+    lm = ((None if clit else LiteralModel3(adapt)) if lit_mode == 3 else
           LiteralModel2() if lit_mode == 2 else (LiteralModel() if lit_mode else None))
     mm = MatchModel()
     slots = [0] * (LZ_HASH_SIZE * nslots)
@@ -1951,7 +2008,38 @@ def compress_lz(data: bytes, axis: int = 4, nx: int | None = None,
     return pick_container(data, best, level)[0]
 
 
+TABLE_MODE = 6       # a MOC5 container of a column-major transform of a CSV (moc5_tab)
+
+
+def ship_best(data: bytes, top: int = 1, grids=None, level: int = 9,
+              fast: bool = False, jobs: int | None = None, **kw):
+    """The container a CLI or page ships for `data`, and how it was chosen.
+
+    Candidates: the search over `data`, deflate, brotli (when installed), the
+    stored form, and, for rectangular comma-separated text, the search over its
+    column-major transform (moc5_tab).  Returns (blob, tag, entry) where `entry`
+    is the search's own entry for `data` (None when it was skipped).
+    """
+    import moc5_tab
+    grids = grids if grids is not None else (LZ_COMBOS,)
+    args = dict(level=level, fast=fast, **kw)
+    if jobs is not None:
+        args["jobs"] = jobs
+    entry = lz_best_file(data, top, grids, **args)[0]
+    blob, tag = pick_container(data, None if entry is None else entry[0], level)
+    t = moc5_tab.encode(data)
+    if t is not None:
+        inner_entry = lz_best_file(t, top, grids, **args)[0]
+        inner, _ = pick_container(t, None if inner_entry is None else inner_entry[0], level)
+        wrapped = HEADER.pack(MAGIC, TABLE_MODE, 0, 0, 0, 0, len(data), 0, 0) + inner
+        if len(wrapped) < len(blob):
+            blob, tag = wrapped, "table"
+    return blob, tag, entry
+
+
 def decompress_lz(blob: bytes) -> bytes:
+    if blob[:1] == bytes([STORED_TAG]):
+        return blob[1:]
     if len(blob) < HEADER.size:
         raise ValueError("truncated container")
     magic, mode, axis, order, slot_bits, packed, n, gx, gy = HEADER.unpack_from(blob, 0)
@@ -1963,6 +2051,12 @@ def decompress_lz(blob: bytes) -> bytes:
         raise ValueError("not a MOC5 container")
     if n > MAX_DECLARED:
         raise ValueError(f"container declares {n} bytes, over the {MAX_DECLARED} limit")
+    if mode == TABLE_MODE:
+        import moc5_tab
+        inner = blob[HEADER.size:]
+        if inner[:4] == MAGIC and inner[4:5] == bytes([TABLE_MODE]):
+            raise ValueError("nested table containers are not allowed")
+        return moc5_tab.decode(decompress_lz(inner), n)
     if mode == 2:
         out = inflate_bounded(blob[HEADER.size:], n)
         if len(out) != n:
@@ -1978,7 +2072,7 @@ def decompress_lz(blob: bytes) -> bytes:
             raise ValueError(f"bad axis {axis} in container header")
         if order > 8:
             raise ValueError(f"bad context order {order} in container header")
-        if mode == 4 and (slot_bits > 8 or lit_mode > 3):
+        if mode == 4 and (slot_bits > 8 or lit_mode > LIT_ADAPT):
             raise ValueError("bad match or literal parameters in container header")
         if gx < 1 or gy < 1:
             raise ValueError("bad geometry in container header")
@@ -2379,12 +2473,14 @@ def main(argv: list[str]) -> int:
     elif args.cmd == "compress":
         data = open(args.src, "rb").read()
         grids = GRIDS[args.grid]
-        entry = lz_best_file(data, args.top, grids, level=args.level,
-                             fast=getattr(args, "fast", False))[0]
-        blob, tag = pick_container(data, None if entry is None else entry[0],
-                                   args.level)
+        blob, tag, entry = ship_best(data, args.top, grids, level=args.level,
+                                     fast=getattr(args, "fast", False))
         if tag == PICK_BROTLI:
             chosen = f"brotli q{BROTLI_QUALITY}"
+        elif tag == "table":
+            chosen = "column transform (moc5_tab) + search"
+        elif tag == PICK_STORED:
+            chosen = "stored"
         elif tag != PICK_SEARCH:
             chosen = "deflate"
         else:

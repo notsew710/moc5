@@ -54,6 +54,7 @@ typedef struct {
     uint16_t squash[4096];
     int16_t stretch[2049];
     int shc, sA1, sA2, shm;   /* counter, APM1, APM2, mixer adaptation shifts */
+    int adapt;                /* literal mode 4: adaptive-rate counters */
 } moc5_t;
 
 /* --- range coder: LZMA SDK layout, matching moc5_rc.RangeEncoder ------------- */
@@ -145,6 +146,30 @@ static inline int32_t *alloc_weights(size_t n, int32_t init)
     if (!p) abort();
     for (i = 0; i < n; i++) p[i] = init;
     return p;
+}
+
+/* One counter update.  Plain mode: p moves by 1/2^shc.  Adaptive mode (literal
+ * mode 4): the slot is a 12-bit probability over a 4-bit count and the rate is
+ * 1/(count + 1.5); mirrors moc5_rc._adapt. */
+static inline void upd(uint16_t *c, int bit, int shc, int adapt)
+{
+    if (!adapt) {
+        if (bit) *c -= *c >> shc; else *c += (2048 - *c) >> shc;
+        return;
+    }
+    {
+        int v = *c, n = v & 15, p = v >> 4;
+        int lim = 3 + 2 * shc, r = 131072 / (2 * n + 3);
+        if (lim > 15) lim = 15;
+        if (bit) {
+            p -= (p * r) >> 16;
+            if (p < 1) p = 1;
+        } else {
+            p += ((4095 - p) * r) >> 16;
+            if (p > 4094) p = 4094;
+        }
+        *c = (uint16_t)((p << 4) | (n < lim ? n + 1 : lim));
+    }
 }
 
 void *moc5_new(int enc)
@@ -247,6 +272,7 @@ int moc5_lit3(void *h, uint64_t hist, int mp, uint32_t cx2, int has2d, int grad,
     uint16_t *apm = m->apm, *apm2 = m->apm2;
     /* shifts: counter, APM1, APM2, mixer -- supplied by the caller */
     int shc = m->shc, sA1 = m->sA1, sA2 = m->sA2, shm = m->shm;
+    const int adapt = m->adapt, rs = adapt ? 5 : 0;
     uint32_t prev, h2, h4, h6, sp, wh;
     uint32_t node = 1;
     int out = 0, i;
@@ -288,11 +314,11 @@ int moc5_lit3(void *h, uint64_t hist, int mp, uint32_t cx2, int has2d, int grad,
         uint32_t i7 = has2d ? (cx2 ^ (node * 0x9E3779B1u)) & LIT_MASK : 0;
         uint32_t i8 = node * 257 + (uint32_t)mp;
         uint32_t i9 = node * 257 + (uint32_t)grad;
-        int32_t s0 = STRETCH[m0[i0]], s1 = STRETCH[m1[i1]];
-        int32_t s2 = STRETCH[m2[i2]], s3 = STRETCH[m3[i3]];
-        int32_t s4 = STRETCH[m4[i4]], s5 = STRETCH[m5[i5]];
-        int32_t s6 = STRETCH[m6[i6]], s7 = STRETCH[m7[i7]];
-        int32_t s8 = STRETCH[m8[i8]], s9 = STRETCH[m9[i9]];
+        int32_t s0 = STRETCH[m0[i0] >> rs], s1 = STRETCH[m1[i1] >> rs];
+        int32_t s2 = STRETCH[m2[i2] >> rs], s3 = STRETCH[m3[i3] >> rs];
+        int32_t s4 = STRETCH[m4[i4] >> rs], s5 = STRETCH[m5[i5] >> rs];
+        int32_t s6 = STRETCH[m6[i6] >> rs], s7 = STRETCH[m7[i7] >> rs];
+        int32_t s8 = STRETCH[m8[i8] >> rs], s9 = STRETCH[m9[i9] >> rs];
         int64_t d;
         int32_t pa, pb, pc, p, pr, pr2, pf, ta, tb, tc, x, x2;
         int j0, k0, frac, frac2, a0, a1, b0, b1, bit, tgt, ea, eb2, ec, ef, v;
@@ -448,34 +474,34 @@ int moc5_lit3(void *h, uint64_t hist, int mp, uint32_t cx2, int has2d, int grad,
         v = b1 + ((tgt - b1) >> sA2);
         apm2[bbase + k0 + 1] = (uint16_t)(v < 1 ? 1 : (v > 2047 ? 2047 : v));
 
-        if (bit) {
-            m0[i0] -= m0[i0] >> shc;
-            m1[i1] -= m1[i1] >> shc;
-            m2[i2] -= m2[i2] >> shc;
-            m3[i3] -= m3[i3] >> shc;
-            m4[i4] -= m4[i4] >> shc;
-            m5[i5] -= m5[i5] >> shc;
-            m6[i6] -= m6[i6] >> shc;
-            m7[i7] -= m7[i7] >> shc;
-            m8[i8] -= m8[i8] >> shc;
-            m9[i9] -= m9[i9] >> shc;
-        } else {
-            m0[i0] += (2048 - m0[i0]) >> shc;
-            m1[i1] += (2048 - m1[i1]) >> shc;
-            m2[i2] += (2048 - m2[i2]) >> shc;
-            m3[i3] += (2048 - m3[i3]) >> shc;
-            m4[i4] += (2048 - m4[i4]) >> shc;
-            m5[i5] += (2048 - m5[i5]) >> shc;
-            m6[i6] += (2048 - m6[i6]) >> shc;
-            m7[i7] += (2048 - m7[i7]) >> shc;
-            m8[i8] += (2048 - m8[i8]) >> shc;
-            m9[i9] += (2048 - m9[i9]) >> shc;
-        }
+        upd(m0 + i0, bit, shc, adapt);
+        upd(m1 + i1, bit, shc, adapt);
+        upd(m2 + i2, bit, shc, adapt);
+        upd(m3 + i3, bit, shc, adapt);
+        upd(m4 + i4, bit, shc, adapt);
+        upd(m5 + i5, bit, shc, adapt);
+        upd(m6 + i6, bit, shc, adapt);
+        upd(m7 + i7, bit, shc, adapt);
+        upd(m8 + i8, bit, shc, adapt);
+        upd(m9 + i9, bit, shc, adapt);
 
         out = (out << 1) | bit;
         node = (node << 1) | bit;
     }
     return out;
+}
+
+/* Switch a fresh model to adaptive-rate counters: every slot starts at p = 0.5, n = 0. */
+void moc5_set_adapt(void *h)
+{
+    moc5_t *m = (moc5_t *)h;
+    uint16_t *t[10] = {m->m0, m->m1, m->m2, m->m3, m->m4, m->m5, m->m6, m->m7, m->m8, m->m9};
+    size_t len[10] = {256, 1u << 16, LIT_SIZE, LIT_SIZE, LIT_SIZE, LIT_SIZE, LIT_SIZE,
+                      LIT_SIZE, 256u * 257u, 256u * 257u};
+    size_t k, i;
+    m->adapt = 1;
+    for (k = 0; k < 10; k++)
+        for (i = 0; i < len[k]; i++) t[k][i] = 2048u << 4;
 }
 
 void moc5_shifts(void *h, int shc, int sA1, int sA2, int shm)

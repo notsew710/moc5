@@ -359,5 +359,11 @@ a browser here.
 ## Donations
 
 The page has a donation block. It opens a Stripe Payment Link; set `DONATE_URL` in
-`site/public/index.html` to that link (amount mode: "Customer chooses what to pay"). With
-no link set, the buttons stay hidden and the page says donations are not open.
+`site/public/index.html` to that link. With no link set, the block stays hidden and the
+page says donations are not open.
+
+A link in fixed amount mode charges its own amount and ignores the `?prefilled_amount`
+parameter, so set `DONATE_FIXED_CENTS` to that amount in cents and the page shows one
+button with that amount. Set it to 0 for a link in "Customer chooses what to pay" mode:
+the $3 / $5 / $10 / $25 buttons then pass the amount. A sandbox link (the URL holds
+`/test_`) takes no money, and the page says so under the button.

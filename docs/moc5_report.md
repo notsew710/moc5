@@ -4691,3 +4691,38 @@ Not checked: a real Stripe link, because the account and its bank details belong
 owner of the site. Steps: create the Stripe account, add the bank under Settings ->
 Payouts, make a Payment link with the amount set to "Customer chooses", and paste its URL
 into `DONATE_URL`.
+
+## Part 61 — The real link, and what it does not do
+
+The owner supplied the Payment Link. It is in `DONATE_URL` and the page is live with it.
+Two things about that link do not match Part 60, and both change the page.
+
+First, the link is a Stripe sandbox link: the URL holds `/test_`, and the checkout page
+says "Sandbox" above the product name. A sandbox link takes no money, so nothing arrives
+in the Stripe account or in the bank. The note under the button now reads "Stripe test
+link: no money is taken yet, and this site stores nothing.", so a visitor does not type a
+card number for a payment that cannot happen. A new constant `DONATE_TEST` sets that line
+when the URL holds `/test_`.
+
+Second, the link is in fixed amount mode: it charges $5.00 and ignores
+`?prefilled_amount`. Measured on the Stripe page: `=500`, `=300` and `=2500` all showed
+"$5.00", and the bare link showed "$5.00" too, with no field to change it. So the five
+amount buttons could not work: $3, $10 and $25 would each have charged $5. That is a
+wrong amount shown to a visitor who trusts the page, so it is not shipped.
+
+The page now holds `DONATE_FIXED_CENTS = 500` for that link. While it is above zero, the
+page keeps the first button, removes the other four and labels it "Donate $5.00", and
+every click opens the bare link with no amount parameter. Set it to 0 when the link is
+in "Customer chooses" mode and the five amount buttons work as in Part 60.
+
+Checked on the deployed preview and again on the live site
+(https://omni-s-core-wf0hga.freebuff.site/): the block is shown, one button reads
+"Donate $5.00", the note is the sandbox line, a click opens
+`https://buy.stripe.com/test_9B6eV7gni7OPgk581w4Rq00` with no query string, and that page
+shows "Sandbox | Omni's core | $5.00 | Compression engine". The page made no console
+error.
+
+Not checked: a live-mode link, and a payment through the form. Both need the owner's
+Stripe account. To get real money the link must be made in live mode; to get the $3 / $5 /
+$10 / $25 buttons the link must be made with the amount set to "Customer chooses what to
+pay", and then `DONATE_FIXED_CENTS` goes back to 0.

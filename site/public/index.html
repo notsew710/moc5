@@ -508,22 +508,40 @@ const $ = id => document.getElementById(id);
 // below.  The page only opens that link, so no key, no card number and no
 // customer data touch this site.  A button adds ?prefilled_amount= in cents,
 // which Stripe shows as the starting amount the visitor can change.
-const DONATE_URL = "";
+const DONATE_URL = "https://buy.stripe.com/test_9B6eV7gni7OPgk581w4Rq00";
+// A Payment Link in "fixed amount" mode charges that amount and ignores
+// ?prefilled_amount.  Measured on this link: prefilled_amount=300 and =2500
+// both showed $5.00.  While this holds the amount in cents, the page shows one
+// button with that amount, so no visitor is asked for $3 and charged $5.
+// Set it to 0 for a "Customer chooses" link and the five amount buttons work.
+const DONATE_FIXED_CENTS = 500;
+// A Stripe sandbox link (the URL holds /test_) takes no money.  The note says
+// so, so nobody types a card number for a payment that cannot happen.
+const DONATE_TEST = DONATE_URL.includes("/test_");
 
 $("donate").addEventListener("click", event => {
   const button = event.target.closest("button[data-amount]");
   if (!button) return;
   const cents = Number(button.dataset.amount) * 100;
   window.open(
-    cents > 0 ? DONATE_URL + "?prefilled_amount=" + cents : DONATE_URL,
+    DONATE_FIXED_CENTS > 0 || cents <= 0
+      ? DONATE_URL
+      : DONATE_URL + "?prefilled_amount=" + cents,
     "_blank", "noopener");
 });
 
 if (!DONATE_URL) {
   $("donate").style.display = "none";
 } else {
-  $("donatenote").textContent =
-    "The payment runs on Stripe's page in a new tab. This site stores nothing.";
+  if (DONATE_FIXED_CENTS > 0) {
+    const buttons = $("donate").querySelectorAll("button[data-amount]");
+    for (let i = 1; i < buttons.length; i++) buttons[i].remove();
+    buttons[0].textContent =
+      "Donate $" + (DONATE_FIXED_CENTS / 100).toFixed(2);
+  }
+  $("donatenote").textContent = DONATE_TEST
+    ? "Stripe test link: no money is taken yet, and this site stores nothing."
+    : "The payment runs on Stripe's page in a new tab. This site stores nothing.";
 }
 // The tab holds the original, the container and the download copy, so the
 // page stops well before the browser runs out of room.

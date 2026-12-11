@@ -220,3 +220,36 @@ python3 opt_bench.py --dir . --compare runs/baseline --repeat 1 --json runs/opt_
     bug: _refine proposed order 9 on an order-8 winner; decompress_lz refuses
     order > 8, so that stream would not have been readable.  Capped at 8.
     tests: python3 tests.py -> 68 tests, OK
+
+PART 62: SPEED.  IS THE CACHE THE PROBLEM, AND DO THE CORES HELP?
+-------------------------------------------------------------------
+  host: Ryzen 7 3800X, 4 vCPU, L1d 64 KiB, L2 1 MiB, L3 16 MiB (shared VM)
+
+  one C encode of corpus/text.bin (moc5_lz_encode, 6/4/order-3/mm-8), best of 5:
+    no prefetch        0.111 s   1.457 MB/s
+    prefetch next bit  0.098 s   1.651 MB/s   (+12 %)
+    prefetch, -O3      0.098 s   1.651 MB/s
+    model share of a single encode: 85 %  (literal loop measured on its own)
+    -> a nibble-bucket table layout can hide no more latency than the prefetch already
+       hides, so the 2-3x it was expected to give is not there.  Not implemented.
+
+  default grid, same container bytes, 4 vCPUs:
+    file          jobs=1   jobs=2   jobs=4
+    text.bin       8.82 s   7.61 s   7.76 s
+    table.csv      9.04 s   8.38 s   8.23 s
+    raster.bin    17.06 s  14.17 s  12.85 s
+    sizes identical at every job count (candidate parallelism moves the encode only)
+
+  where text.bin's 8.67 s of search goes (spend buckets):
+    probe (extra-candidate screening, 64 KiB prefix)  2.61 s
+    refine                                           1.15 s
+    candidate encode (3,2,4,6)                        0.40 s
+    outside every bucket                              4.52 s
+    -> the encodes are not the wall time; block splitting would parallelise them,
+       at 1-2 % larger output and a format change, and does nothing for the page
+       (Pyodide: no threads, no compiler).
+
+  changed: moc5_lit.c prefetches the next bit's six table lines when encoding.
+    bytes unchanged (text.bin 37 010 B, default grid, before and after)
+    python3 tests.py -> 68 tests, OK
+  not measured: more than 4 vCPUs, block splitting, SIMD mixers, a C decoder.

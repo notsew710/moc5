@@ -34,6 +34,17 @@
 #define WF 85
 #define CM3_NONE 256
 
+/* The six hashed counter tables are 2 MB each, so each bit takes six lookups
+ * that miss L1 and usually L2.  The encoder knows the byte it is coding, so it
+ * knows the next node before that bit exists: ask for its lines now and let the
+ * mixers cover the wait.  The decoder cannot do this (its next bit is the thing
+ * it is waiting for), so it pays full latency and is unchanged. */
+#if defined(__GNUC__) || defined(__clang__)
+#define PREFETCH(p) __builtin_prefetch((p), 0, 1)
+#else
+#define PREFETCH(p) ((void)0)
+#endif
+
 typedef struct {
     uint64_t low;      /* one bit wider than the range: the carry lives here */
     uint32_t range, cache;
@@ -389,6 +400,17 @@ int moc5_lit3(void *h, uint64_t hist, int mp, uint32_t cx2, int has2d, int grad,
         } else {
             bit = rc_bit_dec(&m->rc, pf);
         }
+        if (m->rc.enc) {          /* the next node is known here; fetch its lines */
+            uint32_t n2 = (node << 1) | (uint32_t)bit;
+            PREFETCH(m1 + ((prev << 8) | n2));
+            PREFETCH(m2 + ((h2 ^ (n2 * 0x9E3779B9u)) & LIT_MASK));
+            PREFETCH(m3 + ((h4 ^ (n2 * 0x85EBCA6Bu)) & LIT_MASK));
+            PREFETCH(m4 + ((h6 ^ (n2 * 0xC2B2AE35u)) & LIT_MASK));
+            PREFETCH(m5 + ((sp ^ (n2 * 0x27D4EB2Fu)) & LIT_MASK));
+            PREFETCH(m6 + ((wh ^ (n2 * 0x165667B1u)) & LIT_MASK));
+            if (has2d) PREFETCH(m7 + ((cx2 ^ (n2 * 0x9E3779B1u)) & LIT_MASK));
+        }
+
         tgt = (1 - bit) << 11;
 
         ef = tgt - p;

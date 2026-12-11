@@ -4726,3 +4726,54 @@ Not checked: a live-mode link, and a payment through the form. Both need the own
 Stripe account. To get real money the link must be made in live mode; to get the $3 / $5 /
 $10 / $25 buttons the link must be made with the amount set to "Customer chooses what to
 pay", and then `DONATE_FIXED_CENTS` goes back to 0.
+
+## Part 62 — Speed: what the cache is worth, and what the cores are worth
+
+The plan for faster encoding had two steps: make the literal model's tables cache-friendly, then
+split the input across cores. Both were measured first, on `text.bin`, and the first result
+changes the plan.
+
+**The cache is worth about 12 %.** The model reads six counter tables of 2 MB each, once per
+bit, at a hash of the context. On this host (Ryzen 7 3800X, 64 KiB L1d, 1 MiB L2, 16 MiB L3) all
+six fit in L3, so a miss costs about 46 cycles. To find the *ceiling* of any table restructure,
+`moc5_lit3` now prefetches the next bit's six lines while the current bit's four mixers run: in an
+encoder the byte is known, so the next node is known before it is coded. That hides the latency
+of the same six lookups a nibble-bucket layout would also hide, so its gain is the most such a
+layout could buy.
+
+  one `moc5_lz_encode` of corpus/text.bin, 6/4/order-3/min_match-8, best of 5 runs, C only
+      no prefetch          0.111 s   1.457 MB/s
+      prefetch, 1 bit     0.098 s   1.651 MB/s   (+12 %)
+      prefetch, -O3       0.098 s   1.651 MB/s   (-O3 buys nothing over -O2)
+
+The literal model is about 85 % of that time. Measured on its own, coding one literal per byte,
+it takes 0.164 s; the encoder codes 83 189 literals in 161 752 bytes, so its share of the 0.098 s
+is about 0.084 s. The model is therefore arithmetic-bound, not miss-bound: about 3800 cycles per
+literal, which the 120 multiplies per bit and their clamped updates explain without any misses. A nibble-bucket rewrite with checksums and
+a replacement policy would change every container byte (the Python model has to move with it) and
+could not win more than this 12 %. It is not done. The prefetch is kept: it changes no bytes,
+`tests.py` 68/68, and `text.bin` still measures 37 010 B on the default grid.
+
+**The cores are worth 1.2-1.3x, not 2x.** Candidate encodes already go to a `ProcessPoolExecutor`
+(`--jobs`, default 1). Four vCPUs, default grid, same sizes:
+
+  file            jobs=1    jobs=2    jobs=4
+  text.bin         8.82 s    7.61 s    7.76 s
+  table.csv        9.04 s    8.38 s    8.23 s
+  raster.bin      17.06 s   14.17 s   12.85 s
+
+The reason is in `spend`, the per-bucket timer the search already keeps. On text.bin the 8.67 s
+falls into: screening extra candidates on a 64 KiB prefix 2.61 s, refinement 1.15 s, the one
+candidate encode that runs 0.40 s, and 4.52 s outside every bucket. Six candidate encodes are not
+the wall time, so spreading them over four workers cannot be. Block splitting would parallelise
+the encodes themselves and give close to 4x on this host, but it is a format change (each block
+starts without context, about 1-2 % larger output) and it does not help the page, where the engine
+runs in Pyodide with no threads and no compiler.
+
+Next, in the order the numbers point to: (1) the unbucketed 4.5 s of search bookkeeping is the
+biggest single item on text.bin; (2) a C decode loop, since `decode_lz` is pure Python at
+0.24 MB/s and the page pays it on every run; (3) int16 SIMD dot products in the mixers, which is
+exact (10 terms of int16 x int16 fit in int32) and attacks the arithmetic the model actually
+spends its time on.
+
+Not measured: any of those three; a host with more than 4 vCPUs; the page, which is unchanged.

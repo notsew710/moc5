@@ -253,3 +253,25 @@ PART 62: SPEED.  IS THE CACHE THE PROBLEM, AND DO THE CORES HELP?
     bytes unchanged (text.bin 37 010 B, default grid, before and after)
     python3 tests.py -> 68 tests, OK
   not measured: more than 4 vCPUs, block splitting, SIMD mixers, a C decoder.
+
+PART 63: THE 4.5 s OUTSIDE THE BUCKETS IS rank_predictors
+---------------------------------------------------------
+  text.bin search 8.67 s -> 7.11 s, same 37 010 B; raster.bin 16.83 -> 14.54 s, same 112 853 B
+  the 4.52 s was: rank_predictors 4.16 s (12 shapes x 6 axes = 72 whole-file predictor
+  filters + zlib) plus ~0.4 s of contexts/residuals.  Unbucketed now 3.20 s (-1.32 s, 29 %).
+
+  per-shape on text.bin, before -> after:
+    adaptive_encode   0.164 -> 0.075 s  (2.2x)
+    delta axis 0      0.018 -> 0.009 s  (2.1x)
+    delta axis 1      0.022 -> 0.009 s  (2.5x)
+    delta axis 3      0.053 -> 0.045 s  (1.2x)
+    med_encode        0.058 -> 0.039 s  (1.5x)
+
+  exactness (not sampled): 58 shapes over the 5 corpus files, all 4 delta axes + med + adaptive
+    byte-identical to Part 62 code; the 72-entry ranking sorts identically on all 5 files.
+  rank_predictors: text 4.16 -> 2.77 s, table 4.38 -> 2.91, raster 6.35 -> 5.11,
+                   volume3d 7.13 -> 4.86, noise 4.88 -> 3.09
+  what is left of the 3.20 s: ranking 2.77 (adaptive 0.90, delta3 0.54, med 0.47,
+    other deltas 0.32, zlib 0.54) + ~0.4 s contexts/residuals
+  tests: python3 tests.py -> 68, OK; site/public/py re-synced (--check passes)
+  not measured: large files; the page itself

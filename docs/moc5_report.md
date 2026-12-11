@@ -4777,3 +4777,51 @@ exact (10 terms of int16 x int16 fit in int32) and attacks the arithmetic the mo
 spends its time on.
 
 Not measured: any of those three; a host with more than 4 vCPUs; the page, which is unchanged.
+
+## Part 63 — The 4.5 s outside the spend buckets is the geometry ranking
+
+Part 62 left one number open: on `text.bin`, 4.52 s of the 8.67 s search was outside every
+`spend` bucket. A `cProfile` run of `lz_best_file` names it: `rank_predictors`, which is 6.59 s of
+11.37 s under the profiler and 4.16 s unprofiled. It is the first thing a search does, it is not
+charged to any candidate, and it is the largest single item in the search.
+
+`rank_predictors` tries twelve `candidate_shapes` against six axes: 72 copies of the whole file
+through `moc5_volume.compress`, each one a pure-Python predictor filter followed by
+`zlib.compress`. Sorted, those 72 sizes pick the geometry the search then spends its time on. The
+sums, per shape on `text.bin` before this Part: adaptive predictor 0.164 s, median predictor
+0.058 s, 3D average 0.053 s, the three single-neighbour deltas 0.018 + 0.022 + 0.014 s. Twelve of
+those plus twelve deflates is the 4.16 s.
+
+Three of those filters were written as a loop over every byte with `i % nx` and `(i // nx) % ny`
+inside it, and the adaptive one scored its four candidate axes in four separate passes and then
+wrote a fifth. They now do the same arithmetic with less per-byte work: the three single-neighbour
+deltas subtract two slices in one `zip` and put the row starts back with a slice assignment; the
+median predictor inlines its own predictor and counts x and y instead of dividing; the adaptive
+predictor scores all four axes in one pass and writes the winner in a second. Every value is the
+same on every input, which matters more here than elsewhere: these sizes go into a sort, so one
+changed byte would reorder the geometries and change what ships.
+
+  per shape on text.bin            before    after
+  adaptive_encode                   0.164 s   0.075 s   2.2x
+  delta_encode axis 0               0.018 s   0.009 s   2.1x
+  delta_encode axis 1               0.022 s   0.009 s   2.5x
+  med_encode                        0.058 s   0.039 s   1.5x
+  delta_encode axis 3               0.053 s   0.045 s   1.2x
+
+Checked, not assumed: for all five corpus files and every one of their candidate shapes (58
+shapes), the four `delta_encode` axes, `med_encode` and `adaptive_encode` return byte-identical
+output to the Part 62 code, and the full 72-entry ranking sorts identically on every file. The
+search now costs 7.11 s on `text.bin` instead of 8.67 s and still emits 37 010 B; `raster.bin`
+goes 16.83 to 14.54 s at 112 853 B. `tests.py` 68/68, and `site/public/py` re-synced so the page
+runs the same code.
+
+**How much of the gap it closes: 1.32 s of the 4.52 s, 29 %.** The rest is unchanged and measured:
+3.20 s outside the buckets, of which the ranking is 2.77 s (adaptive 0.90 s, 3D average 0.54 s,
+median 0.47 s, the other deltas 0.32 s, and 0.54 s of `zlib.compress`), plus about 0.4 s of
+context and residual building. The remaining filters are still one Python pass per byte, and the
+deflate part cannot be skipped without changing the ranking. Spreading the twelve shapes over
+worker processes would cut it further, but it changes no bytes only if every worker returns the
+same length, and it buys nothing on the page, where Pyodide has no threads; it is not done.
+
+Not measured: the ranking on files bigger than the corpus, and the page, whose code is identical
+but was not re-run.

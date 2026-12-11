@@ -55,6 +55,11 @@ typedef struct {
     int16_t stretch[2049];
     int shc, sA1, sA2, shm;   /* counter, APM1, APM2, mixer adaptation shifts */
     int adapt;                /* literal mode 4: adaptive-rate counters */
+    /* EXPERIMENT: extra contexts, chosen by MOC5_X (comma list of ids) */
+    int nextra, xid[12];
+    uint16_t *mx[12];
+    int32_t *wax, *wbx, *wcx;
+    uint32_t xa, xb, xc, xd, col, above, above2, indent;   /* side channel from the loop */
 } moc5_t;
 
 /* --- range coder: LZMA SDK layout, matching moc5_rc.RangeEncoder ------------- */
@@ -151,6 +156,8 @@ static inline int32_t *alloc_weights(size_t n, int32_t init)
 /* One counter update.  Plain mode: p moves by 1/2^shc.  Adaptive mode (literal
  * mode 4): the slot is a 12-bit probability over a 4-bit count and the rate is
  * 1/(count + 1.5); mirrors moc5_rc._adapt. */
+static int ADRATE[16];
+static int ADLIM_BASE = 3, ADLIM_MUL = 2;
 static inline void upd(uint16_t *c, int bit, int shc, int adapt)
 {
     if (!adapt) {
@@ -159,7 +166,7 @@ static inline void upd(uint16_t *c, int bit, int shc, int adapt)
     }
     {
         int v = *c, n = v & 15, p = v >> 4;
-        int lim = 3 + 2 * shc, r = 131072 / (2 * n + 3);
+        int lim = ADLIM_BASE + ADLIM_MUL * shc, r = ADRATE[n];
         if (lim > 15) lim = 15;
         if (bit) {
             p -= (p * r) >> 16;
@@ -259,10 +266,147 @@ const uint8_t *moc5_finish(void *h, size_t *len)
 /* has2d is a flag, not a reserved cx2 value: cx2 is a 32-bit hash of four
  * neighbour bytes times an odd constant, so every 32-bit value including
  * 0xFFFFFFFF is a legal context and none may double as a sentinel. */
+/* ---- EXPERIMENT: generic model with extra contexts ----------------------- */
+static uint32_t xctx(moc5_t *m, int id, uint64_t hist, int mp, uint32_t prev)
+{
+    switch (id) {
+    case 0:  return h64(hist & 0xFFFFFFu, 0xA24BAED4963EE407ULL);          /* order 3 */
+    case 1:  return h64(hist & 0xFFFFFFFFFFULL, 0x9FB21C651E98DF25ULL);    /* order 5 */
+    case 2:  return h64(hist, 0xD1B54A32D192ED03ULL);                      /* order 8 */
+    case 3:  return h64((hist >> 8) & 0xFFFFu, 0xB492B66FBE98F273ULL);     /* bytes 1,2 */
+    case 4:  return h64((hist & 0xFFu) | (((hist >> 16) & 0xFFu) << 8), 0xC6A4A7935BD1E995ULL);
+    case 5:  return h64((uint64_t)mp << 8 | prev, 0xE7037ED1A0B428DBULL);  /* match byte + order 1 */
+    case 6:  return h64((uint64_t)mp << 16 | (hist & 0xFFFFu), 0x8EBC6AF09C88C6E3ULL);
+    case 7:  return h64(((uint64_t)(m->xa >> 2) << 8) | (m->xb >> 2), 0x589965CC75374CC3ULL);   /* coarse W,N */
+    case 8:  return h64(((uint64_t)m->xa << 8) | m->xb, 0x1D8E4E27C47D124FULL);                /* W,N exact */
+    case 9:  return h64(((uint64_t)m->xa << 16) | (m->xb << 8) | m->xc, 0x2545F4914F6CDD1DULL);/* W,N,NW */
+    case 10: return h64(((uint64_t)m->above << 8) | prev, 0x94D049BB133111EBULL);               /* char above + prev */
+    case 11: return h64(((uint64_t)(m->col < 255 ? m->col : 255) << 8) | m->above, 0xBF58476D1CE4E5B9ULL);
+    case 12: return h64(((uint64_t)m->indent << 16) | (hist & 0xFFFFu), 0x6C8E9CF570932BD5ULL); /* indent + order 2 */
+    case 13: return h64(((uint64_t)m->xa << 16) | (m->xd << 8) | m->xb, 0xFF51AFD7ED558CCDULL);/* W,NE,N */
+    case 14: return h64(((uint64_t)((m->xa + m->xb) >> 1) << 8) | (m->xc), 0xC4CEB9FE1A85EC53ULL);
+    default: return 0;
+    }
+}
+
+static int lit3x(moc5_t *m, uint64_t hist, int mp, uint32_t cx2, int has2d, int grad, int byte)
+{
+    const uint16_t *SQUASH = m->squash;
+    const int16_t *STRETCH = m->stretch;
+    int32_t *wa = m->wax, *wb = m->wbx, *wc = m->wcx, *wf = m->wf;
+    uint16_t *apm = m->apm, *apm2 = m->apm2;
+    int shc = m->shc, sA1 = m->sA1, sA2 = m->sA2, shm = m->shm;
+    const int adapt = m->adapt, rs = adapt ? 5 : 0;
+    const int NI = 10 + m->nextra, ST = 16;
+    uint16_t *tab[26];
+    uint32_t hx[26], idx[26];
+    int32_t s[26];
+    uint32_t prev, h2, h4, h6, sp, wh, node = 1;
+    int out = 0, i, k;
+    const int lim = APM_BINS - 2, lim2 = APM2_BINS - 2;
+
+    prev = (uint32_t)(hist & 0xFF);
+    h2 = h64(hist & 0xFFFFu, 0x9E3779B97F4A7C15ULL);
+    h4 = h64(hist & 0xFFFFFFFFu, 0xC2B2AE3D27D4EB4FULL);
+    h6 = h64(hist & 0xFFFFFFFFFFFFULL, 0xD6E8FEB86659FD93ULL);
+    sp = (uint32_t)((((uint64_t)(((hist >> 8) & 0xFF) << 8) |
+                      ((hist >> 24) & 0xFF)) * 0x9E3779B1ULL) & LIT_MASK);
+    {
+        uint64_t w = 0; int kk = 0, sh;
+        for (sh = 0; sh < 48; sh += 8) {
+            uint32_t b = (uint32_t)((hist >> sh) & 0xFF);
+            if (b >= 65 && b <= 90) { w = w * 37 + b + 32; kk++; }
+            else if (b >= 97 && b <= 122) { w = w * 37 + b; kk++; }
+            else break;
+        }
+        wh = (uint32_t)(((w * 0x85EBCA6BULL) ^ ((uint64_t)kk * 0x9E3779B1ULL) ^
+                         ((uint64_t)prev * 0xC2B2AE35ULL)) & LIT_MASK);
+    }
+    tab[0]=m->m0; tab[1]=m->m1; tab[2]=m->m2; tab[3]=m->m3; tab[4]=m->m4; tab[5]=m->m5;
+    tab[6]=m->m6; tab[7]=m->m7; tab[8]=m->m8; tab[9]=m->m9;
+    for (k = 0; k < m->nextra; k++) {
+        tab[10 + k] = m->mx[k];
+        hx[10 + k] = xctx(m, m->xid[k], hist, mp, prev);
+    }
+    for (i = 7; i >= 0; i--) {
+        int32_t pa, pb, pc, p, pr, pr2, pf, ta, tb, tc, x, x2;
+        int j0, k0, frac, frac2, a0, a1, b0, b1, bit, tgt, ea, eb2, ec, ef, v;
+        int64_t d;
+        uint32_t a, b, c, abase, bbase;
+        int f;
+        idx[0] = node;
+        idx[1] = (prev << 8) | node;
+        idx[2] = (h2 ^ (node * 0x9E3779B9u)) & LIT_MASK;
+        idx[3] = (h4 ^ (node * 0x85EBCA6Bu)) & LIT_MASK;
+        idx[4] = (h6 ^ (node * 0xC2B2AE35u)) & LIT_MASK;
+        idx[5] = (sp ^ (node * 0x27D4EB2Fu)) & LIT_MASK;
+        idx[6] = (wh ^ (node * 0x165667B1u)) & LIT_MASK;
+        idx[7] = has2d ? (cx2 ^ (node * 0x9E3779B1u)) & LIT_MASK : 0;
+        idx[8] = node * 257 + (uint32_t)mp;
+        idx[9] = node * 257 + (uint32_t)grad;
+        for (k = 10; k < NI; k++) idx[k] = (hx[k] ^ (node * (0x7FEB352Du + 2u * (uint32_t)k))) & LIT_MASK;
+        for (k = 0; k < NI; k++) s[k] = STRETCH[tab[k][idx[k]] >> rs];
+
+        a = node * ST;
+        d = 0; for (k = 0; k < NI; k++) d += (int64_t)wa[a + k] * s[k];
+        d >>= 8; if (d < -2047) d = -2047; else if (d > 2047) d = 2047;
+        pa = SQUASH[d + 2047];
+        b = prev * ST;
+        d = 0; for (k = 0; k < NI; k++) d += (int64_t)wb[b + k] * s[k];
+        d >>= 8; if (d < -2047) d = -2047; else if (d > 2047) d = 2047;
+        pb = SQUASH[d + 2047];
+        c = (node >> 5) * ST;
+        d = 0; for (k = 0; k < NI; k++) d += (int64_t)wc[c + k] * s[k];
+        d >>= 8; if (d < -2047) d = -2047; else if (d > 2047) d = 2047;
+        pc = SQUASH[d + 2047];
+
+        ta = STRETCH[pa]; tb = STRETCH[pb]; tc = STRETCH[pc];
+        f = (int)(node * 3);
+        d = (int64_t)wf[f] * ta + (int64_t)wf[f + 1] * tb + (int64_t)wf[f + 2] * tc;
+        d >>= 8; if (d < -2047) d = -2047; else if (d > 2047) d = 2047;
+        p = SQUASH[d + 2047];
+
+        abase = (((prev << 4) | (node >> 4)) & (APM_CTX - 1)) * APM_BINS;
+        x = STRETCH[p] + 2047; j0 = x >> 7; if (j0 > lim) j0 = lim; frac = x & 127;
+        a0 = apm[abase + j0]; a1 = apm[abase + j0 + 1];
+        pr = (a0 * (128 - frac) + a1 * frac) >> 7;
+        bbase = ((h2 ^ ((node >> 3) * 0x9E3779B1u)) & (APM2_CTX - 1)) * APM2_BINS;
+        x2 = STRETCH[pr] + 2047; k0 = x2 >> 7; if (k0 > lim2) k0 = lim2; frac2 = x2 & 127;
+        b0 = apm2[bbase + k0]; b1 = apm2[bbase + k0 + 1];
+        pr2 = (b0 * (128 - frac2) + b1 * frac2) >> 7;
+        pf = (pr2 * APM2_W + pr * (4 - APM2_W)) >> 2;
+        if (pf < 1) pf = 1; else if (pf > 2047) pf = 2047;
+
+        if (m->rc.enc) { bit = (byte >> i) & 1; rc_bit(&m->rc, pf, bit); }
+        else bit = rc_bit_dec(&m->rc, pf);
+        tgt = (1 - bit) << 11;
+
+        ef = tgt - p;
+        v = wf[f] + ((ef * ta) >> shm); wf[f] = v > MIX_CLAMP ? MIX_CLAMP : (v < -MIX_CLAMP ? -MIX_CLAMP : v);
+        v = wf[f + 1] + ((ef * tb) >> shm); wf[f + 1] = v > MIX_CLAMP ? MIX_CLAMP : (v < -MIX_CLAMP ? -MIX_CLAMP : v);
+        v = wf[f + 2] + ((ef * tc) >> shm); wf[f + 2] = v > MIX_CLAMP ? MIX_CLAMP : (v < -MIX_CLAMP ? -MIX_CLAMP : v);
+        ea = tgt - pa; eb2 = tgt - pb; ec = tgt - pc;
+        for (k = 0; k < NI; k++) {
+            v = wa[a + k] + ((ea * s[k]) >> shm); wa[a + k] = v > MIX_CLAMP ? MIX_CLAMP : (v < -MIX_CLAMP ? -MIX_CLAMP : v);
+            v = wb[b + k] + ((eb2 * s[k]) >> shm); wb[b + k] = v > MIX_CLAMP ? MIX_CLAMP : (v < -MIX_CLAMP ? -MIX_CLAMP : v);
+            v = wc[c + k] + ((ec * s[k]) >> shm); wc[c + k] = v > MIX_CLAMP ? MIX_CLAMP : (v < -MIX_CLAMP ? -MIX_CLAMP : v);
+        }
+        v = a0 + ((tgt - a0) >> sA1); apm[abase + j0] = (uint16_t)(v < 1 ? 1 : (v > 2047 ? 2047 : v));
+        v = a1 + ((tgt - a1) >> sA1); apm[abase + j0 + 1] = (uint16_t)(v < 1 ? 1 : (v > 2047 ? 2047 : v));
+        v = b0 + ((tgt - b0) >> sA2); apm2[bbase + k0] = (uint16_t)(v < 1 ? 1 : (v > 2047 ? 2047 : v));
+        v = b1 + ((tgt - b1) >> sA2); apm2[bbase + k0 + 1] = (uint16_t)(v < 1 ? 1 : (v > 2047 ? 2047 : v));
+        for (k = 0; k < NI; k++) upd(tab[k] + idx[k], bit, shc, adapt);
+        out = (out << 1) | bit;
+        node = (node << 1) | bit;
+    }
+    return out;
+}
+
 int moc5_lit3(void *h, uint64_t hist, int mp, uint32_t cx2, int has2d, int grad,
               int byte)
 {
     moc5_t *m = (moc5_t *)h;
+    if (m->nextra >= 0 && m->wax) return lit3x(m, hist, mp, cx2, has2d, grad, byte);
     const uint16_t *SQUASH = m->squash;
     const int16_t *STRETCH = m->stretch;
     uint16_t *m0 = m->m0, *m1 = m->m1, *m2 = m->m2, *m3 = m->m3;
@@ -500,6 +644,31 @@ void moc5_set_adapt(void *h)
                       LIT_SIZE, 256u * 257u, 256u * 257u};
     size_t k, i;
     m->adapt = 1;
+    {
+        const char *r = getenv("MOC5_ROFF");
+        int off = r ? atoi(r) : 150, q;
+        const char *lb = getenv("MOC5_LB"), *lm = getenv("MOC5_LM");
+        ADLIM_BASE = lb ? atoi(lb) : 3; ADLIM_MUL = lm ? atoi(lm) : 2;
+        for (q = 0; q < 16; q++) ADRATE[q] = (int)(6553600L / (q * 100 + off));
+    }
+    {
+        const char *e = getenv("MOC5_X");
+        int j;
+        m->nextra = 0;
+        if (e && *e) {
+            char *dup = strdup(e), *tok = strtok(dup, ",");
+            while (tok && m->nextra < 12) { m->xid[m->nextra++] = atoi(tok); tok = strtok(NULL, ","); }
+            free(dup);
+        }
+        for (j = 0; j < m->nextra; j++) {
+            size_t q;
+            m->mx[j] = (uint16_t *)malloc(sizeof(uint16_t) * LIT_SIZE);
+            for (q = 0; q < LIT_SIZE; q++) m->mx[j][q] = 2048u << 4;
+        }
+        m->wax = alloc_weights(256 * 16, W0);
+        m->wbx = alloc_weights(256 * 16, W0);
+        m->wcx = alloc_weights(8 * 16, W0);
+    }
     for (k = 0; k < 10; k++)
         for (i = 0; i < len[k]; i++) t[k][i] = 2048u << 4;
 }
@@ -587,6 +756,9 @@ int moc5_lz_encode(void *h, const uint8_t *resid, size_t n, int nx, int ny,
     uint64_t hist = 0;
     size_t i;
     int tag = 0, k;
+    size_t scan = 0, ls = 0, pls = 0;
+    uint32_t pind = 0, cur_ind = 0;
+    int in_lead = 1;
 
     if (order < 1 || order > 8 || slot_bits < 1 || slot_bits > 8) return 1;
     if (n == 0) return 0;
@@ -657,6 +829,21 @@ int moc5_lz_encode(void *h, const uint8_t *resid, size_t n, int nx, int ny,
                 cx2 = (uint32_t)(((a << 24) | (b << 16) | (c2 << 8) | d) * 0x9E3779B1u);
                 has2d = 1;
                 grad = g < 0 ? 0 : (g > 255 ? 255 : g);
+            }
+            if (m->wax) {
+                for (; scan < i; scan++) {
+                    uint8_t ch = resid[scan];
+                    if (ch == 10) { pls = ls; ls = scan + 1; pind = cur_ind; cur_ind = 0; in_lead = 1; }
+                    else if (ch == 32 && in_lead) cur_ind++;
+                    else in_lead = 0;
+                }
+                m->xa = i ? resid[i - 1] : 0; m->xb = (nx > 0 && i >= (size_t)nx) ? resid[i - nx] : 0;
+                m->xc = (nx > 0 && i > (size_t)nx) ? resid[i - nx - 1] : 0;
+                m->xd = (nx > 0 && i >= (size_t)nx) ? resid[i - nx + 1] : 0;
+                /* line context for text */
+                m->col = (uint32_t)(i - ls);
+                m->above = (pls + m->col < ls) ? resid[pls + m->col] : 0;
+                m->indent = pind;
             }
             moc5_lit3(m, hist, mp, cx2, has2d, grad, resid[i]);
             if (i >= (size_t)order) {

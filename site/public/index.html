@@ -557,12 +557,13 @@ const ENGINE_LIMIT = 32 * 1024;
 // The full engine keeps the whole file in the tab and in Pyodide's memory, so
 // it has a ceiling of its own; above it the block stream is the only path.
 const ENGINE_MAX = 8 * 1024 * 1024;
-// Engine time in the tab, measured in Chromium on the live page on this host:
-// 8 KB 27.4 s, 16 KB 50.0 s, 32 KB 88.3 s, 39 KB 99.0 s.  A fit over those
-// four points gives 10.9 s + 2.33 s per KB, so the estimate has a fixed part
-// (the candidate encoders over the whole file) and a part that grows with the
-// search.  The old 1.4 s/KB promised 55 s for a 39 KB file that took 99 s.
-const ENGINE_SECONDS_FIXED = 11;
+// Engine time in the tab, measured in Chromium on the live page on this host
+// before Part 66: 8 KB 27.4 s, 16 KB 50.0 s, 32 KB 88.3 s, 39 KB 99.0 s, a fit
+// of 10.9 s + 2.33 s per KB.  That was the search running on every file.  Since
+// Part 66 the cheap codecs answer first and the search runs only when they
+// leave more than 5 % of the file behind, so a normal file takes a second or
+// two and the estimate below is what a file that still gets searched costs.
+const ENGINE_SECONDS_FIXED = 2;
 const ENGINE_SECONDS_PER_KB = 2.4;
 
 function engineEstimate(bytes) {
@@ -898,16 +899,17 @@ async function engineRun(file) {
       "Brotli, LZMA and the filters still try; this takes seconds.", 3);
   } else {
     setStatus(
-      "MOC 5.0: about " + (estimate > 300
-        ? Math.round(estimate / 60) + " min" : estimate + " s") +
-      " of search for " + fmt(input.length) +
-      ". The first run also loads the engine, about 10 MB, once.", 3);
+      "MOC 5.0: Brotli, LZMA, the filters and the table transform run first," +
+      " and the search runs only if they leave more than 5 % of the file" +
+      " behind. This takes a second or two; the first run also loads the" +
+      " engine, about 10 MB, once.", 3);
   }
   const ticker = packed ? null : setInterval(() => {
     const secs = Math.round((performance.now() - started) / 1000);
     setStatus(
-      "MOC 5.0 is searching — " + secs + " s so far, about " + estimate +
-      " s expected", Math.min(60, 5 + 55 * secs / estimate));
+      "MOC 5.0 is working — " + secs + " s so far" +
+      (secs > 3 ? " (a file that needs the search takes about " + estimate +
+        " s)" : ""), Math.min(90, 5 + 10 * secs));
   }, 1000);
   let reply;
   try {
@@ -1185,9 +1187,11 @@ $("reset").addEventListener("click", () => {
 $("enginenote").textContent =
   "Up to " + fmt(ENGINE_LIMIT) + " this page runs the MOC 5.0 engine itself: " +
   "the same Python modules as the lab server, in WebAssembly through " +
-  "Pyodide, so the sizes match it byte for byte. The search is about " +
-  "" + ENGINE_SECONDS_PER_KB + " s per KB here plus " + ENGINE_SECONDS_FIXED +
-  " s of setup, and the first run also loads the engine, about 10 MB. " +
+  "Pyodide, so the sizes match it byte for byte. The cheap codecs answer in " +
+  "a second or two; the search runs only when they leave more than 5 % of " +
+  "the file on the table, and then it costs about " +
+  "" + ENGINE_SECONDS_PER_KB + " s per KB here. The first run also loads the " +
+  "engine, about 10 MB. " +
   "Above " + fmt(ENGINE_LIMIT) + " the search is too " +
   "slow, and the page writes the MOC5S1 block stream with the browser's " +
   "deflate, one block at a time. Tick Full engine above " + fmt(ENGINE_LIMIT) +

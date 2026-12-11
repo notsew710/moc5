@@ -4904,3 +4904,49 @@ What would make the page faster, in the order the numbers point:
 
 Not measured: Pyodide's speed relative to this host; whether a wasm build of `moc5_lit.c` loads and
 runs in Pyodide 0.26.4; the corpus-wide cost of a "skip the search" rule.
+
+## Part 66 — The page asks the cheap codecs first
+
+Part 65 measured the page's engine call and found it spent 18.6 s on an 8 KiB text slice to
+confirm a Brotli answer that cost 0.01 s. This Part changes that: `ship_best` has a `cheap_first`
+mode, `moc5_rc.cheap_best` builds the best container that needs no search (deflate, Brotli, stored,
+the delta and column filters, the table transform), and the search runs only when that container
+left more than `CHEAP_GAIN` (5 %) of the file behind. `site/public/py/engine.py` passes
+`cheap_first=True`; the CLI default is unchanged, because the search is the point of `lzbench` and
+of the size comparisons.
+
+**What it costs in bytes**, full search against cheap-first, same grids, native C core (the C core
+changes speed only, so these sizes are what the page gets too):
+
+  set                 files   search B   cheap-first B     change
+  corpus + holdouts       7    413 214        413 240      +26 B  (+0.006 %)
+  3D set                  5    692 510        702 334   +9 824 B  (+1.42 %)
+  all                    12  1 105 724      1 115 574   +9 850 B  (+0.89 %)
+
+On the corpus and the holdouts one file moves: `table.csv` 166 → 192 B, because the 26 bytes the
+search found in the column-major transform are the only bytes it ever found there; `text.bin`,
+`raster.bin`, `volume3d.bin`, `noise.bin`, `text2.bin` and `csv2.csv` ship byte-identical. The 3D
+set is where the rule has a price: `mesh.obj` 18 352 → 18 935 (+583 B, +3.2 %), `voxels.bin`
+11 172 → 14 082 (+2 910 B, +26 %), `slices.bin` 296 → 302 KB (+6 331 B, +2.1 %); `cloud.ply` and
+`points.las` are unchanged, both shipping Brotli either way. So the search does win on geometric
+data, and this rule gives it up there. That is the honest trade: a 1.42 % size loss on the 3D set
+for a page that answers in a second.
+
+**What it saves in time**, the page's own call, CPython and no C core:
+
+  file              search        cheap-first        bytes
+  text 8 KiB        20.02 s          0.15 s          same, 2 639 B
+  text 16 KiB       34.64 s          0.21 s          same, 4 849 B
+  text 32 KiB       60.83 s          0.48 s          same, 8 642 B
+  raster 32 KiB    155.11 s          0.49 s          same, 13 913 B
+  voxels 32 KiB      2.75 s          0.13 s          +23 B, 331 → 354 B
+
+Live page, Chromium, 8 192 B of `corpus/text.bin`, from the Run button to the result row: 4.25 s
+including the engine load (the worker's own number is 159 ms of encode; Part 58 measured 25.2 s of
+encode for the same size). The shipped container is 2.58 KB, tag `brotli`, verify PASS. Preview
+page the same run: 5.44 s, 255 ms. The page's status text and estimate now say what happens: the
+cheap codecs first, the search "only if they leave more than 5 % of the file behind".
+
+Not measured: a file on the page that still gets searched (a packed PNG over the client-side gate),
+so the slow path's new wording is unexercised; Pyodide's speed against this host; and the block
+stream path, which this Part does not touch.

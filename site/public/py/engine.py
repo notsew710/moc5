@@ -19,8 +19,12 @@ GRID = M.GRIDS["default"]
 def run(data: bytes, fast: bool = False) -> dict:
     t0 = time.perf_counter()
     # ship_best is the CLI's own choice: the search, deflate, Brotli, the delta
-    # and column filters, and the table transform, smallest wins.
-    blob, tag, entry = M.ship_best(data, 1, GRID, level=9, fast=fast, jobs=1)
+    # and column filters, and the table transform, smallest wins.  cheap_first is
+    # the page's rule (Part 66): the cheap candidates ship alone when they
+    # already took CHEAP_GAIN off the file, and the search runs only when they
+    # did not.  Without the C core a search byte costs about 2.2 s per KiB here.
+    blob, tag, entry = M.ship_best(data, 1, GRID, level=9, fast=fast, jobs=1,
+                                   cheap_first=True)
     enc = time.perf_counter() - t0
     t1 = time.perf_counter()
     out = V.decompress(blob)

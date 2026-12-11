@@ -292,3 +292,22 @@ PART 64: THE ROLZ DECODE LOOP, IN C
     delta+lzma, noise stored); corrupt slot -> rc 3 -> ValueError
   tests: python3 tests.py -> 68, OK; site/public/py re-synced (--check passes)
   not measured: the page; models 0/1/2 (not on this path, unchanged)
+
+PART 66: THE PAGE ASKS THE CHEAP CODECS FIRST (ship_best(cheap_first=True))
+-------------------------------------------------------------------------
+  rule: best container with no search (deflate, brotli, stored, delta/column filters, table
+    transform); the search runs only when that left more than CHEAP_GAIN (5 %) of the file.
+  sizes, full search -> cheap-first, native C core (C changes speed only):
+    corpus + holdouts (7)  413 214 ->   413 240   +26 B (+0.006 %)   only table.csv 166 -> 192
+    3D set (5)             692 510 ->   702 334   +9 824 B (+1.42 %)
+      cloud.ply 227 300 same, points.las 139 829 same
+      mesh.obj 18 352 -> 18 935 (+583), voxels.bin 11 172 -> 14 082 (+2 910),
+      slices.bin 295 857 -> 302 188 (+6 331)
+    all 12               1 105 724 -> 1 115 574   +9 850 B (+0.89 %)
+  time, page path (no C core), one call of ship_best:
+    text 8 KiB   20.02 -> 0.15 s   text 16 KiB 34.64 -> 0.21 s   text 32 KiB 60.83 -> 0.48 s
+    raster 32 KiB 155.11 -> 0.49 s   voxels 32 KiB 2.75 -> 0.13 s (+23 B)
+  live page, 8 192 B text, Run -> result 4.25 s incl. engine load, encode 159 ms,
+    ships brotli 2.58 KB, verify PASS; preview page 5.44 s / 255 ms
+  tests: python3 tests.py -> 68, OK; site/public/py synced; page script node --check OK
+  not measured: a page file that still takes the slow path; Pyodide vs this host

@@ -1,12 +1,14 @@
 """The MOC 5.0 engine, as the site runs it.
 
-Two phases (Part 67).  `cheap` runs every candidate that needs no search and
-answers in a second or two; the page shows that container at once.  `search`
-runs the ROLZ search afterwards, in the background, and its container replaces
-the cheap one only when it is smaller, because every cheap candidate is also a
-candidate of `ship_best`.  The C literal core is left out on purpose: it only
-changes speed, and the container it produces is byte-identical to the pure
-Python one (checked with cmp on corpus/text.bin).
+One method (Part 68): every container is filled by MOC's own codec.  The
+candidates are the search over the bytes, the search over a 1-D delta of them,
+the search over a column-major table transform, and the stored form.  Deflate,
+Brotli and LZMA are not tried, so the page has one row, one size and one file
+to save.
+
+The C literal core is left out on purpose: it only changes speed, and the
+container it produces is byte-identical to the pure Python one (checked with
+cmp on corpus/text.bin).
 """
 
 import json
@@ -34,24 +36,17 @@ def _measure(blob: bytes, tag: str, data: bytes, enc_s: float, phase: str,
     }
 
 
-def cheap(data: bytes) -> dict:
-    """Phase one: the best container that needs no search."""
-    t0 = time.perf_counter()
-    blob, tag = M.cheap_best(data, 9)
-    return _measure(blob, tag, data, time.perf_counter() - t0, "cheap", False)
-
-
 def search(data: bytes, fast: bool = False) -> dict:
-    """Phase two: the search and every candidate, smallest wins.
+    """The engine's one answer: the smallest MOC-only container.
 
-    Never larger than `cheap` on the same bytes, so the page only replaces its
-    cheap answer when this one is smaller.  Without the C core a search byte
-    costs about 2.2 s per KiB here.
+    `fast` keeps the library's gate for already-packed input, which skips the
+    search and ships the stored form.  The tag says which candidate won:
+    `search`, `delta+search`, `table` or `stored`.
     """
     t0 = time.perf_counter()
-    blob, tag, entry = M.ship_best(data, 1, GRID, level=9, fast=fast, jobs=1)
+    blob, tag, entry = M.moc_only(data, 1, GRID, level=9, fast=fast, jobs=1)
     enc = time.perf_counter() - t0
-    return _measure(blob, tag, data, enc, "search", entry is None)
+    return _measure(blob, tag, data, enc, "moc", entry is None)
 
 
 def run(data: bytes, fast: bool = False) -> dict:
@@ -73,13 +68,8 @@ def _write(res: dict, dst: str) -> str:
     })
 
 
-def cheap_file(src: str, dst: str) -> str:
-    """Phase one of `cheap` for a file; return the measurements as JSON."""
-    return _write(cheap(open(src, "rb").read()), dst)
-
-
 def search_file(src: str, dst: str, fast: bool = False) -> str:
-    """Phase two of `search` for a file; return the measurements as JSON."""
+    """`search` for a file; return the measurements as JSON."""
     return _write(search(open(src, "rb").read(), fast), dst)
 
 

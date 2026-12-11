@@ -356,11 +356,6 @@ td.fail {
     <span class="samples-label">Or make a test file here:</span>
     <div class="chips" id="chips"></div>
   </div>
-  <label class="opt">
-    <input type="checkbox" id="fullengine">
-    <span>Full engine above 32.00 KB: the CLI's search, Brotli, LZMA and the
-      table transform. Slow, smallest result.</span>
-  </label>
   <div class="row section">
     <button class="btn" id="run" disabled>
       Run benchmark
@@ -419,22 +414,10 @@ td.fail {
     </thead>
     <tbody id="results">
       <tr>
-        <td>MOC 5.0 stream</td>
+        <td>MOC 5.0</td>
         <td colspan="3">
           Press Run benchmark
         </td>
-      </tr>
-      <tr>
-        <td>GZIP</td>
-        <td>—</td>
-        <td>—</td>
-        <td>Not run</td>
-      </tr>
-      <tr>
-        <td>Deflate</td>
-        <td>—</td>
-        <td>—</td>
-        <td>Not run</td>
       </tr>
     </tbody>
   </table>
@@ -498,8 +481,6 @@ td.fail {
   -->
 </section>
 <script type="module">
-import { BLOCK, blockFor, compressBlob, compressToHandle, verifyBlob } from "./stream.js";
-
 const $ = id => document.getElementById(id);
 
 // Donations.  One Stripe Payment Link in "customer chooses what to pay" mode:
@@ -543,25 +524,14 @@ if (!DONATE_URL) {
     ? "Stripe test link: no money is taken yet, and this site stores nothing."
     : "The payment runs on Stripe's page in a new tab. This site stores nothing.";
 }
-// The tab holds the original, the container and the download copy, so the
-// page stops well before the browser runs out of room.
-const SOFT_MAX = 512 * 1024 * 1024;
-const COMPARE_LIMIT = 64 * 1024 * 1024;
-// Above this, a file goes straight to a file the user picks when the browser
-// can do that, so the tab never holds the container: 200 GB is 200 GB of disk
-// and one block of memory, not three copies of the file.
-const STREAM_MIN = 16 * 1024 * 1024;
-// Up to this size the page runs the real codec in Pyodide; above it the search
-// is too slow and the block stream takes over.
-const ENGINE_LIMIT = 32 * 1024;
-// The full engine keeps the whole file in the tab and in Pyodide's memory, so
-// it has a ceiling of its own; above it the block stream is the only path.
+// The engine keeps the whole file in the tab and in Pyodide's memory, so it has
+// a ceiling; above it the page says so and points at the Python stream CLI.
 const ENGINE_MAX = 8 * 1024 * 1024;
 // Engine time in the tab, measured in Chromium on the live page on this host
 // before Part 66: 8 KB 27.4 s, 16 KB 50.0 s, 32 KB 88.3 s, 39 KB 99.0 s, a fit
-// of 10.9 s + 2.33 s per KB, for the search.  Since Part 67 that search runs in
-// the background after the cheap codecs, so the estimate below is what the
-// background search costs, not what the first result waits for.
+// of 10.9 s + 2.33 s per KB, for the search.  Part 67 made the page show the
+// cheap result first; Part 68 removed the cheap codecs, so the estimate is the
+// whole call again.
 const ENGINE_SECONDS_FIXED = 2;
 const ENGINE_SECONDS_PER_KB = 2.4;
 
@@ -655,54 +625,6 @@ function draw(t) {
   ctx.shadowBlur = 0;
   requestAnimationFrame(draw);
 }
-function equalBytes(a, b) {
-  if (a.length !== b.length) return false;
-  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
-  return true;
-}
-async function streamCompress(bytes, format) {
-  const cs = new CompressionStream(format);
-  const writer = cs.writable.getWriter();
-  const feed = writer.write(bytes).then(() => writer.close());
-  const out = new Uint8Array(await new Response(cs.readable).arrayBuffer());
-  await feed;
-  return out;
-}
-async function streamDecompress(bytes, format) {
-  const ds = new DecompressionStream(format);
-  const writer = ds.writable.getWriter();
-  const feed = writer.write(bytes).then(() => writer.close());
-  const out = new Uint8Array(await new Response(ds.readable).arrayBuffer());
-  await feed;
-  return out;
-}
-const rowHtml = row => {
-  if (row.size === null || row.size === undefined) {
-    return "<tr><td>" + row.name + "</td><td>—</td><td>—</td>" +
-      "<td>" + (row.note || "not run") + "</td></tr>";
-  }
-  return "<tr><td>" + row.name + "</td>" +
-    "<td>" + fmt(row.size) + "</td>" +
-    "<td>" + row.ms.toFixed(0) + " ms</td>" +
-    "<td class=\"" + (row.verify ? "pass" : "fail") + "\">" +
-    (row.verify ? "PASS" : "FAIL") + "</td></tr>";
-};
-
-// One sentence about who won, for any result table that carries GZIP/DEFLATE.
-function verdictFor(rows, packed) {
-  const rivals = rows.slice(1).filter(row => typeof row.size === "number");
-  if (!rivals.length) return "";
-  const best = Math.min(...rivals.map(row => row.size));
-  if (packed > best) {
-    return " GZIP or DEFLATE is " + fmt(packed - best) +
-      " smaller, so this row is not the winner.";
-  }
-  if (packed < best) {
-    return " That is " + fmt(best - packed) + " smaller than GZIP or DEFLATE.";
-  }
-  return " That is the same size as GZIP or DEFLATE.";
-}
-
 function selectFile(file) {
   if (!file) return;
   currentFile = file;
@@ -781,11 +703,8 @@ function makeChips() {
 makeChips();
 
 // Stop: the engine is a worker, and a search cannot be interrupted politely,
-// so the worker is ended.  A cheap result already shown stays on the page and
-// stays saveable, because it is complete; only the search dies.  The next run
-// boots a new worker; the browser has the 10 MB of Pyodide cached.  The block
-// stream checks `stopped` between blocks and throws, so no half-written
-// container is offered for saving.
+// so the worker is ended.  The next run boots a new worker; the browser has
+// the 10 MB of Pyodide cached, so that costs no download.
 function stopRun() {
   stopped = true;
   setStatus("Stopping…", 0);
@@ -808,13 +727,11 @@ $("run").addEventListener("click", async () => {
     setStatus("That file is empty; nothing to compress.", 0);
     return;
   }
-  const canWriteFile = typeof window.showSaveFilePicker === "function";
-  if (file.size > ENGINE_LIMIT && !canWriteFile && file.size > SOFT_MAX) {
+  if (file.size > ENGINE_MAX) {
     setStatus(
-      "This browser cannot write to a file you choose, so the tab must hold " +
-      "the container, and this page stops at " + fmt(SOFT_MAX) + ". Chrome or " +
-      "Edge writes bigger files straight to disk; the Python engine " +
-      "(moc5_stream.py) has no limit.", 0);
+      "This page runs the MOC 5.0 engine on files up to " + fmt(ENGINE_MAX) +
+      ". Above that the search is too slow in a tab. The Python engine " +
+      "(moc5_stream.py) compresses files in blocks of any size.", 0);
     return;
   }
   $("run").disabled = true;
@@ -822,20 +739,7 @@ $("run").addEventListener("click", async () => {
   stopped = false;
   $("resultbox").style.display = "none";
   try {
-    if (file.size <= ENGINE_LIMIT || $("fullengine").checked) {
-      if (file.size > ENGINE_MAX) {
-        setStatus(
-          "The full engine keeps the whole file in this tab, so it stops at " +
-          fmt(ENGINE_MAX) + ". This file takes the block stream instead.", 0);
-        await blockRun(file);
-      } else {
-        await engineRun(file);
-      }
-    } else if (canWriteFile && file.size > STREAM_MIN) {
-      await diskRun(file);
-    } else {
-      await blockRun(file);
-    }
+    await engineRun(file);
   } catch (error) {
     if (error && error.message === "stopped") {
       setStatus("Stopped by you. Nothing was saved.", 0);
@@ -882,14 +786,19 @@ function runEngine(bytes, fast, phase) {
   });
 }
 
-// A file deflate cannot shrink by 10 % is already compressed, so the search has
-// nothing to find.  That is the same gate the CLI's `fast` mode uses.
-async function looksPacked(input) {
-  const packed = await streamCompress(input, "deflate");
-  return packed.length > input.length * 0.9;
-}
+const rowHtml = row => {
+  if (row.size === null || row.size === undefined) {
+    return "<tr><td>" + row.name + "</td><td>—</td><td>—</td>" +
+      "<td>" + (row.note || "not run") + "</td></tr>";
+  }
+  return "<tr><td>" + row.name + "</td>" +
+    "<td>" + fmt(row.size) + "</td>" +
+    "<td>" + row.ms.toFixed(0) + " ms</td>" +
+    "<td class=\"" + (row.verify ? "pass" : "fail") + "\">" +
+    (row.verify ? "PASS" : "FAIL") + "</td></tr>";
+};
 
-// The result table and the three metrics, for whichever container is current.
+// The result table and the three metrics, for the current container.
 function showEngine(meta, rows) {
   $("results").innerHTML = rows.map(rowHtml).join("");
   $("saved").textContent =
@@ -906,293 +815,40 @@ function showEngine(meta, rows) {
 async function engineRun(file) {
   const input = new Uint8Array(await file.arrayBuffer());
   const started = performance.now();
-  const packed = input.length > ENGINE_LIMIT && await looksPacked(input);
   const estimate = engineEstimate(input.length);
-  if (packed) {
-    setStatus(
-      "MOC 5.0: the file is already compressed, so the search would find " +
-      "nothing. Brotli, LZMA and the filters still try; this takes seconds.", 3);
-  } else {
-    setStatus(
-      "MOC 5.0: the cheap codecs run first (Brotli, LZMA, the filters and " +
-      "the table transform). The search runs after them, in the background, " +
-      "and replaces this file only if it is smaller. The first run also " +
-      "loads the engine, about 10 MB, once.", 3);
-  }
+  setStatus(
+    "MOC 5.0 is working: the search, its delta and table transforms, and the " +
+    "stored form. Nothing else is tried. About " + estimate + " s on a file " +
+    "this size; the first run also loads the engine, about 10 MB, once.", 5);
   const ticker = setInterval(() => {
     const secs = Math.round((performance.now() - started) / 1000);
     setStatus(
       "MOC 5.0 is working — " + secs + " s so far" +
-      (secs > 3 && !packed ? " (the search takes about " + estimate +
-        " s on a file this size)" : ""), Math.min(90, 5 + 10 * secs));
+      (secs > 3 ? " (about " + estimate + " s on a file this size)" : ""),
+      Math.min(90, 5 + 10 * secs));
   }, 1000);
   let reply;
   try {
-    reply = await runEngine(input, packed, "cheap");
+    reply = await runEngine(input, false, "moc");
   } finally {
     clearInterval(ticker);
   }
   if (stopped) throw new Error("stopped");
-  const cheap = reply.meta;
-  const rows = [{
-    name: "MOC 5.0 (engine, " + cheap.tag + ")",
-    size: cheap.packed,
-    ms: cheap.enc_s * 1000,
-    verify: cheap.ok
-  }];
-  for (const format of ["gzip", "deflate"]) {
-    if (stopped) throw new Error("stopped");
-    setStatus("Compressing with " + format.toUpperCase(), 60);
-    const start = performance.now();
-    const rival = await streamCompress(input, format);
-    const elapsed = performance.now() - start;
-    const back = await streamDecompress(rival, format);
-    rows.push({
-      name: format.toUpperCase(),
-      size: rival.length,
-      ms: elapsed,
-      verify: equalBytes(input, back)
-    });
-  }
-  // The cheap answer is complete and saveable now, before the search starts.
+  const meta = reply.meta;
   savedBlob = new Blob([reply.blob], { type: "application/octet-stream" });
   savedName = file.name + ".moc5";
-  $("save").textContent = "Save " + savedName + " (" + fmt(cheap.packed) + ")";
+  $("save").textContent = "Save " + savedName + " (" + fmt(meta.packed) + ")";
   $("save").disabled = false;
-  showEngine(cheap, rows);
-  if (packed) {
-    setStatus(
-      "Done: " + fmt(cheap.bytes) + " → " + fmt(cheap.packed) + " in " +
-      cheap.enc_s.toFixed(1) + " s (" + cheap.tag + "). The search is " +
-      "skipped on an already compressed file." +
-      verdictFor(rows, cheap.packed), 100);
-    return;
-  }
+  showEngine(meta, [{
+    name: "MOC 5.0 (engine, " + meta.tag + ")",
+    size: meta.packed,
+    ms: meta.enc_s * 1000,
+    verify: meta.ok
+  }]);
   setStatus(
-    "Cheap result: " + fmt(cheap.bytes) + " → " + fmt(cheap.packed) + " in " +
-    cheap.enc_s.toFixed(1) + " s (" + cheap.tag + "). The search is running " +
-    "in the background; Stop ends it and keeps this file.", 70);
-  const searchStart = performance.now();
-  const searchTicker = setInterval(() => {
-    const secs = Math.round((performance.now() - searchStart) / 1000);
-    setStatus(
-      "Cheap result ready: " + fmt(cheap.packed) + " (" + cheap.tag +
-      "). The search is running — " + secs + " s so far" +
-      (secs > 3 ? " (about " + estimate + " s on a file this size)" : ""),
-      70);
-  }, 1000);
-  let better;
-  try {
-    better = await runEngine(null, packed, "search");
-  } catch (error) {
-    if (stopped) {
-      setStatus(
-        "You stopped the search. The cheap result is still here: " +
-        fmt(cheap.packed) + " (" + cheap.tag + "). Save it if you want it.",
-        100);
-    } else {
-      setStatus(
-        "The search failed: " + error.message + ". The cheap result is " +
-        "unchanged: " + fmt(cheap.packed) + " (" + cheap.tag + ").", 100);
-    }
-    return;
-  } finally {
-    clearInterval(searchTicker);
-  }
-  if (stopped) {
-    setStatus(
-      "You stopped the search. The cheap result stands: " +
-      fmt(cheap.packed) + " (" + cheap.tag + ").", 100);
-    return;
-  }
-  const search = better.meta;
-  if (search.packed < cheap.packed) {
-    rows[0] = {
-      name: "MOC 5.0 (engine, " + search.tag + ")",
-      size: search.packed,
-      ms: search.enc_s * 1000,
-      verify: search.ok
-    };
-    savedBlob = new Blob([better.blob], { type: "application/octet-stream" });
-    $("save").textContent =
-      "Save " + savedName + " (" + fmt(search.packed) + ")";
-    showEngine(search, rows);
-    setStatus(
-      "Done: " + fmt(search.bytes) + " → " + fmt(search.packed) + " in " +
-      search.enc_s.toFixed(1) + " s (" + search.tag + "). The search found " +
-      fmt(cheap.packed - search.packed) + " under the cheap result and " +
-      "replaced it." + verdictFor(rows, search.packed), 100);
-  } else {
-    setStatus(
-      "Done: the search came back at " + fmt(search.packed) + " (" +
-      search.tag + "), not smaller than the cheap " + fmt(cheap.packed) +
-      " (" + cheap.tag + "), so the cheap file stands." +
-      verdictFor(rows, cheap.packed), 100);
-  }
-}
-
-// Above ENGINE_LIMIT: the MOC5S1 block stream with the browser's deflate.
-async function blockRun(file) {
-    setStatus("Compressing " + fmt(file.size) + " in 1 MiB blocks.", 0);
-    const out = await compressBlob(file, {
-      onProgress: (done, total) => {
-        setStatus(
-          "Compressing — " + fmt(done) + " of " + fmt(total) +
-          " (" + Math.round(100 * done / total) + " %)", 70 * done / total);
-        return !stopped;
-      }
-    });
-    if (stopped) throw new Error("stopped");
-    setStatus("Checking the rebuilt bytes against the input.", 80);
-    const check = await verifyBlob(out.blob, out.bytes, out.digest);
-
-    const rows = [{
-      name: "MOC 5.0 stream (browser deflate)",
-      size: out.packed,
-      ms: out.ms,
-      verify: check.ok
-    }];
-    if (file.size <= COMPARE_LIMIT) {
-      const input = new Uint8Array(await file.arrayBuffer());
-      for (const format of ["gzip", "deflate"]) {
-        setStatus("Compressing with " + format.toUpperCase(), 85);
-        const start = performance.now();
-        const packed = await streamCompress(input, format);
-        const elapsed = performance.now() - start;
-        setStatus("Verifying " + format.toUpperCase());
-        const back = await streamDecompress(packed, format);
-        rows.push({
-          name: format.toUpperCase(),
-          size: packed.length,
-          ms: elapsed,
-          verify: equalBytes(input, back)
-        });
-      }
-    } else {
-      rows.push({
-        name: "GZIP / Deflate", size: null,
-        note: "not run: over " + fmt(COMPARE_LIMIT) + ", the tab would hold it twice"
-      });
-    }
-    $("results").innerHTML = rows.map(rowHtml).join("");
-    const ratio = (1 - out.packed / out.bytes) * 100;
-    $("saved").textContent = ratio.toFixed(1) + " %";
-    $("speed").textContent =
-      (out.bytes / 1e6 / Math.max(out.ms / 1000, 0.001)).toFixed(1) + " MB/s";
-    $("verify").textContent = check.ok ? "PASS" : "FAIL";
-    savedBlob = out.blob;
-    savedName = file.name + ".moc5s";
-    $("save").textContent =
-      "Save " + savedName + " (" + fmt(out.packed) + ")";
-    $("save").disabled = false;
-    $("resultbox").style.display = "block";
-    // Say which codec won.  Above ENGINE_LIMIT this row is the browser's own
-    // deflate inside a container, so on an already compressed file it can only
-    // lose, and the page must not imply otherwise.
-    const rivals = rows.slice(1).filter(row => typeof row.size === "number");
-    const best = rivals.length ? Math.min(...rivals.map(row => row.size)) : null;
-    let verdict = " The sha256 of the rebuilt bytes matches the input.";
-    if (best !== null && out.packed > best) {
-      verdict += " GZIP or DEFLATE is " + fmt(out.packed - best) + " smaller: " +
-        "above " + fmt(ENGINE_LIMIT) + " this page writes the browser's " +
-        "deflate in a container, so it can only tie or lose against them.";
-    } else if (best !== null) {
-      verdict += " That is " + fmt(best - out.packed) +
-        " smaller than GZIP or DEFLATE.";
-    }
-    setStatus(
-      "Done: " + fmt(out.bytes) + " → " + fmt(out.packed) + " in " +
-      (out.ms / 1000).toFixed(1) + " s." + verdict, 100);
-}
-
-function clock(secs) {
-  if (!isFinite(secs) || secs <= 0) return "a moment";
-  if (secs < 90) return Math.round(secs) + " s";
-  if (secs < 5400) return Math.round(secs / 60) + " min";
-  return (secs / 3600).toFixed(1) + " h";
-}
-
-// The 200 GB path: the container goes to a file the user picks, one block at a
-// time, and is then decoded back from that file and hashed.  The tab holds one
-// block and one hash state, so the input size stops at the disk, not the heap.
-async function diskRun(file) {
-  let handle;
-  try {
-    handle = await window.showSaveFilePicker(
-      { suggestedName: file.name + ".moc5s" });
-  } catch (error) {
-    if (error.name === "AbortError") {
-      setStatus("Save cancelled: nothing was written.", 0);
-      return;
-    }
-    setStatus("The save dialog is not available here; using the tab instead.",
-      0);
-    await blockRun(file);
-    return;
-  }
-  const block = blockFor(file.size);
-  $("results").innerHTML = rowHtml(
-    { name: "MOC 5.0 stream (browser deflate)", size: null, note: "writing…" });
-  let out;
-  try {
-    out = await compressToHandle(file, handle, {
-      block,
-      onProgress: (done, total, t0) => {
-        const secs = (performance.now() - t0) / 1000;
-        const rate = secs > 0 ? done / secs : 0;
-        const left = rate > 0 ? (total - done) / rate : 0;
-        setStatus(
-          "Writing blocks — " + fmt(done) + " of " + fmt(total) + " (" +
-          Math.round(100 * done / total) + " %), " + fmt(rate) + "/s, " +
-          clock(left) + " left", 60 * done / total);
-        return !stopped;
-      }
-    });
-  } catch (error) {
-    setStatus("Compression failed: " + error.message +
-      ". The part-written file is yours to delete.", 0);
-    return;
-  }
-  setStatus("Written " + fmt(out.packed) + " in " + clock(out.ms / 1000) +
-    ". Decoding it back from disk to check it.", 62);
-  const written = await handle.getFile();
-  const started = performance.now();
-  let check;
-  try {
-    check = await verifyBlob(written, out.bytes, out.digest, {
-      onProgress: (done, total) => setStatus(
-        "Verifying — " + fmt(done) + " of " + fmt(total) + " (" +
-        Math.round(100 * done / total) + " %)", 62 + 33 * done / total)
-    });
-  } catch (error) {
-    $("results").innerHTML = rowHtml({
-      name: "MOC 5.0 stream (browser deflate)", size: out.packed,
-      ms: out.ms, verify: false
-    });
-    setStatus("The check failed: " + error.message +
-      ". Delete the file you chose.", 100);
-    return;
-  }
-  const verifySecs = (performance.now() - started) / 1000;
-  $("results").innerHTML = rowHtml({
-    name: "MOC 5.0 stream (browser deflate)",
-    size: out.packed, ms: out.ms, verify: check.ok
-  });
-  $("saved").textContent =
-    ((1 - out.packed / out.bytes) * 100).toFixed(1) + " %";
-  $("speed").textContent =
-    (out.bytes / 1e6 / Math.max(out.ms / 1000, 0.001)).toFixed(1) + " MB/s";
-  $("verify").textContent = check.ok ? "PASS" : "FAIL";
-  savedBlob = null;
-  $("save").textContent = "Saved to the file you chose";
-  $("save").disabled = true;
-  $("savehint").textContent = "The result is on disk. Verification read it back in " +
-    clock(verifySecs) + ".";
-  $("resultbox").style.display = "block";
-  setStatus(
-    "Done: " + fmt(out.bytes) + " → " + fmt(out.packed) + " in " +
-    clock(out.ms / 1000) + ", written to disk and decoded back with a " +
-    "matching sha256.", 100);
+    "Done: " + fmt(meta.bytes) + " → " + fmt(meta.packed) + " in " +
+    meta.enc_s.toFixed(1) + " s (" + meta.tag + "). " +
+    (meta.ok ? "The bytes read back identical." : "The check FAILED."), 100);
 }
 
 // Save: the file picker writes the container straight to the folder the user
@@ -1257,38 +913,17 @@ $("reset").addEventListener("click", () => {
 });
 
 $("enginenote").textContent =
-  "Up to " + fmt(ENGINE_LIMIT) + " this page runs the MOC 5.0 engine itself: " +
-  "the same Python modules as the lab server, in WebAssembly through " +
-  "Pyodide, so the sizes match it byte for byte. The cheap codecs answer in " +
-  "a second or two, and that file is ready to save; the search then runs in " +
-  "the background, costs about " + ENGINE_SECONDS_PER_KB + " s per KB here, " +
-  "and replaces it only when it is smaller. Stop ends the search and keeps " +
-  "the cheap file. The first run also loads the " +
-  "engine, about 10 MB. " +
-  "Above " + fmt(ENGINE_LIMIT) + " the search is too " +
-  "slow, and the page writes the MOC5S1 block stream with the browser's " +
-  "deflate, one block at a time. Tick Full engine above " + fmt(ENGINE_LIMIT) +
-  " to run that search anyway, up to " + fmt(ENGINE_MAX) + "; a file that is " +
-  "already compressed skips the search, so a PNG finishes in seconds. " +
-  "That stream is the browser's deflate, or " +
-  "the raw bytes when deflate cannot shrink a block, inside a checksummed " +
-  "container of 65 bytes: it is the path for large files, not a ratio win. " +
-  "On a file that is already compressed (a PNG, a JPEG, a ZIP) it cannot be " +
-  "smaller than GZIP and reads about 65 bytes larger. Above " + fmt(STREAM_MIN) + " in Chrome or " +
-  "Edge it first asks where to save, then writes the container straight to " +
-  "that file and reads it back to check it, so the tab holds one block and " +
-  "the file can be as large as your disk" +
-  (window.showSaveFilePicker ? "" : " (this browser cannot do that, so the tab " +
-   "holds the result and stops at " + fmt(SOFT_MAX) + ")") + ".";
-probeEngine();
+  "This page runs the MOC 5.0 engine itself: the same Python modules as the " +
+  "lab server, in WebAssembly through Pyodide, so the sizes match it byte for " +
+  "byte. It is the only method here: the search, a 1-D delta of the bytes, a " +
+  "column-major table transform and the stored form, every one of them filled " +
+  "by MOC's own codec. No deflate, Brotli or LZMA is tried, so there is one " +
+  "row and one size. A run costs about " + ENGINE_SECONDS_PER_KB + " s per KB " +
+  "in this tab; Stop ends it and nothing half-written is offered for saving. " +
+  "The first run also loads the engine, about 10 MB. Files up to " +
+  fmt(ENGINE_MAX) + " are taken; above that the search is too slow in a tab, " +
+  "and the Python engine (moc5_stream.py) writes blocks of any size.";
 draw(0);
-
-function probeEngine() {
-  const pill = $("engine");
-  if (typeof CompressionStream !== "function") {
-    pill.textContent = "THIS BROWSER HAS NO COMPRESSIONSTREAM";
-  }
-}
 </script>
 </body>
 </html>

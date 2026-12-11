@@ -821,7 +821,7 @@ def decompress(blob: bytes) -> bytes:
         return brotli_decode(blob[HEADER.size:], n)
     if mode == FILTER_MODE:
         return filtered_decode(blob)
-    if mode in (3, 4, 6):              # the ROLZ and table containers live in moc5_rc
+    if mode in (3, 4, 6, 8):          # the ROLZ, table and delta containers live in moc5_rc
         from moc5_rc import decompress_lz
         return decompress_lz(blob)
     skip = -(-n // BLOCK) if (mode == 1 and axis == 5) else 0

@@ -936,5 +936,47 @@ class HostileInputTests(unittest.TestCase):
             self.assertEqual(R.decompress_lz(blob), data)
 
 
+class MocOnlyTests(unittest.TestCase):
+    """Part 68: the engine ships MOC's own codec and nothing else."""
+
+    def test_moc_only_never_ships_a_foreign_codec(self):
+        raster = synth_raster(64, 64)
+        for data in (TEXT, raster, b"", bytes(64)):
+            blob, tag, _entry = R.moc_only(data, 1, (R.LZ_COMBOS,))
+            self.assertIn(tag, ("search", "delta+search", "table", "stored"))
+            self.assertEqual(V.decompress(blob), data)
+            if tag == "stored":          # empty and incompressible input
+                self.assertEqual(blob, bytes([V.STORED_TAG]) + data)
+                continue
+            mode = V.HEADER.unpack_from(blob, 0)[1]
+            self.assertNotIn(mode, (2, V.BROTLI_MODE, V.FILTER_MODE))
+            if mode in (R.TABLE_MODE, R.DELTA_MODE):
+                inner = V.HEADER.unpack_from(blob, R.HEADER.size)[1]
+                self.assertNotIn(inner, (2, V.BROTLI_MODE, V.FILTER_MODE))
+
+    def test_delta_container_round_trips(self):
+        data = bytes((i * 7) % 256 for i in range(3000))
+        inner = R.compress_lz(V.delta1_encode(data), fallback=False)
+        blob = R.HEADER.pack(R.MAGIC, R.DELTA_MODE, 0, 0, 0, 0, len(data), 0, 0) + inner
+        self.assertEqual(V.decompress(blob), data)
+        self.assertEqual(R.decompress_lz(blob), data)
+
+    def test_a_nested_delta_container_is_refused(self):
+        data = b"abc" * 20
+        inner = R.HEADER.pack(R.MAGIC, R.DELTA_MODE, 0, 0, 0, 0, len(data), 0, 0)
+        blob = R.HEADER.pack(R.MAGIC, R.DELTA_MODE, 0, 0, 0, 0, len(data), 0, 0) + inner
+        with self.assertRaises(ValueError):
+            R.decompress_lz(blob)
+
+    def test_delta_hint_reads_a_ramp_and_refuses_noise(self):
+        ramp = bytes((i * 3) % 251 for i in range(70000))
+        self.assertTrue(R._delta_hint(ramp))
+        noise = bytes(random.Random(7).randrange(256) for _ in range(65536))
+        self.assertFalse(R._delta_hint(noise))
+
+    def test_the_delta_candidate_starts_at_64_kib(self):
+        self.assertEqual(R.DELTA_MIN, 1 << 16)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2 if "-q" not in sys.argv else 1)

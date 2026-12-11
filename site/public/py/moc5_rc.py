@@ -92,6 +92,8 @@ from moc5_volume import (
     compress as deflate_pipeline,
     delta_decode,
     delta_encode,
+    delta1_decode,
+    delta1_encode,
     grid_shape,
     inflate_bounded,
     MAX_DECLARED,
@@ -103,6 +105,7 @@ from moc5_volume import (
     PICK_STORED,
     STORED_TAG,
     shape_from,
+    stored_blob,
 )
 
 NCTX = 16
@@ -2173,6 +2176,7 @@ def compress_lz(data: bytes, axis: int = 4, nx: int | None = None,
 
 
 TABLE_MODE = 6       # a MOC5 container of a column-major transform of a CSV (moc5_tab)
+DELTA_MODE = 8       # a MOC5 container of a 1-D delta of the data, MOC inside (Part 68)
 
 
 # Cheap first (Part 67): the page's phase one.  Deflate, Brotli, LZMA, the delta
@@ -2181,6 +2185,79 @@ TABLE_MODE = 6       # a MOC5 container of a column-major transform of a CSV (mo
 # runs `ship_best` in the background and keeps whichever is smaller; every cheap
 # candidate is also a candidate of `ship_best`, so the search result can only
 # replace the cheap one when it is smaller.
+DELTA_MIN = 1 << 16     # the delta candidate starts here: below it the pass costs more than it finds
+
+
+def _delta_hint(data: bytes) -> bool:
+    """Is a 1-D delta likely to read better than the raw bytes?
+
+    A byte histogram says nothing about order, so this compares the entropy of
+    the raw bytes and of their deltas on a 64 KiB sample.  Volume and raster
+    data answer "yes" by a wide margin (the delta of a smooth row is small);
+    text answers "no", because neighbouring letters are not near each other.
+    A wrong "no" costs bytes on one file, never speed, and a wrong "yes" costs
+    one candidate's encode.
+    """
+    sample = data[:1 << 16]
+    raw = [0] * 256
+    dif = [0] * 256
+    prev = 0
+    for byte in sample:
+        raw[byte] += 1
+        dif[(byte - prev) & 0xFF] += 1
+        prev = byte
+    n = len(sample)
+
+    def entropy(counts):
+        total = 0.0
+        for c in counts:
+            if c:
+                p = c / n
+                total -= p * math.log2(p)
+        return total
+
+    return entropy(dif) + 0.25 < entropy(raw)
+
+
+def moc_only(data: bytes, top: int = 1, grids=None, level: int = 9,
+             fast: bool = False, jobs: int | None = None, **kw):
+    """The smallest container MOC makes by itself: no deflate, Brotli or LZMA.
+
+    Candidates: the search over the bytes, the search over a narrow 1-D delta
+    of them (only from 64 KiB up, and only when `_delta_hint` says the delta
+    reads better), the search over a column-major table transform, and the
+    stored form.  Every one is a MOC5 container that MOC's own codec fills, so
+    the page has one method to show and one container to save (Part 68).
+    Returns (blob, tag, entry), `entry` being the plain search's own entry.
+    """
+    import moc5_tab
+    grids = grids if grids is not None else (LZ_COMBOS,)
+    args = dict(level=level, fast=fast, **kw)
+    if jobs is not None:
+        args["jobs"] = jobs
+    entry = lz_best_file(data, top, grids, **args)[0]
+    best, tag = stored_blob(data), PICK_STORED
+    if entry is not None and len(entry[0]) < len(best):
+        best, tag = entry[0], PICK_SEARCH
+    if (entry is not None and len(data) >= DELTA_MIN
+            and _delta_hint(data)):
+        delta = delta1_encode(data)
+        inner = lz_best(delta, AXIS_NONE, grids=((entry[1],),), level=level,
+                        jobs=jobs)[0]
+        wrapped = HEADER.pack(MAGIC, DELTA_MODE, 0, 0, 0, 0, len(data), 0, 0) + inner[0]
+        if len(wrapped) < len(best):
+            best, tag = wrapped, "delta+search"
+    t = moc5_tab.encode(data)
+    if t is not None:
+        inner_entry = lz_best_file(t, top, grids, **args)[0]
+        if inner_entry is not None:
+            wrapped = HEADER.pack(MAGIC, TABLE_MODE, 0, 0, 0, 0, len(data), 0,
+                                  0) + inner_entry[0]
+            if len(wrapped) < len(best):
+                best, tag = wrapped, "table"
+    return best, tag, entry
+
+
 def cheap_best(data: bytes, level: int = 9) -> tuple[bytes, str]:
     """The best container that needs no search: every cheap candidate.
 
@@ -2244,6 +2321,14 @@ def decompress_lz(blob: bytes) -> bytes:
         raise ValueError("not a MOC5 container")
     if n > MAX_DECLARED:
         raise ValueError(f"container declares {n} bytes, over the {MAX_DECLARED} limit")
+    if mode == DELTA_MODE:
+        inner = blob[HEADER.size:]
+        if inner[:4] == MAGIC and inner[4:5] == bytes([DELTA_MODE]):
+            raise ValueError("nested delta containers are not allowed")
+        out = delta1_decode(decompress_lz(inner))
+        if len(out) != n:
+            raise ValueError(f"decoded {len(out)} bytes, expected {n}")
+        return out
     if mode == TABLE_MODE:
         import moc5_tab
         inner = blob[HEADER.size:]

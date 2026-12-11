@@ -5013,3 +5013,82 @@ worker pass `node --check`.
 
 Not measured: Pyodide's speed against this host (unchanged from Part 66); the full-engine path
 above 32 KiB on the new flow; whether a phone can hold the worker's search.
+
+## Part 68 — MOC only: the engine drops every other codec, and keeps its own delta
+
+Parts 66 and 67 built the page around a cheap phase that was Brotli and LZMA on the raw or filtered
+bytes, and a search that replaced it. This Part removes the other codecs instead: the engine now
+ships MOC's own containers only, and the page has one row, one size and one file to save.
+
+**What the engine offers now.** `moc5_rc.moc_only` returns the smallest of four candidates, every
+one a MOC5 container that MOC's own codec fills:
+
+- the search over the bytes (`search`);
+- the search over a 1-D delta of them (`delta+search`), a new container mode 8 — the same idea as
+  mode 7's delta filter, with MOC's search behind it instead of Brotli or LZMA;
+- the search over the column-major table transform (`table`, mode 6), as before;
+- the stored form, the floor for input no codec can shrink.
+
+No deflate, Brotli or LZMA container is produced. `ship_best` and `pick_container` stay in the
+library for the CLI and for decoding old files; the engine does not call them.
+
+**What it costs in bytes.** Twelve files, native C core (it changes speed only), the Part 67 sizes
+against MOC only:
+
+  file              Part 67 shipped   MOC only     change
+  text.bin                 36 979      37 010        +31
+  table.csv                   166         166          0
+  raster.bin              111 555     112 154       +599
+  volume3d.bin              5 048       9 012     +3 964
+  noise.bin               200 001     200 001          0
+  text2.bin                34 075      34 141        +66
+  csv2.csv                 25 390      25 827       +437
+  cloud.ply               227 300     230 683     +3 383
+  mesh.obj                 18 352      18 352          0
+  points.las              139 829     152 414    +12 585
+  voxels.bin               11 172      11 172          0
+  slices.bin              295 857     295 857          0
+  all 12                1 105 724   1 126 789    +21 065  (+1.90 %)
+
+Two thirds of the loss is one file: `points.las`, where Brotli reads the point records better than
+MOC's literal and match model does. `volume3d.bin` loses 78 % and `raster.bin` 0.5 %; the six files
+where the search already won ship byte-identical.
+
+**What the delta container buys back.** A full grid on the delta stream, measured on the same
+files, reaches 8 749 B on `volume3d.bin` and 112 154 B on `raster.bin`. Running the winner's own
+combo plus the usual refinement on that stream is nearly as good and costs one candidate, not a
+grid: 9 012 B and 112 154 B. Against the plain search that is 1 077 B and 699 B, and it is why the
+delta candidate is in the engine at all. It is gated twice, because a second pass is not free:
+from 64 KiB up, and only when a byte-histogram test (`_delta_hint`) says the delta's entropy is
+lower than the raw bytes'. On the twelve files the test answers yes for `raster.bin`,
+`volume3d.bin` and `voxels.bin` and no for the other nine, which matches where the delta wins;
+`voxels.bin` keeps the plain container because the delta's is larger there.
+
+**What the page shows.** One row, `MOC 5.0 (engine, <tag>)`, its size, its time and PASS or FAIL,
+then the three metrics and a working Save button. GZIP and DEFLATE are gone from the table, and so
+are the `verdictFor` sentences and the cheap/search pair of statuses. The MOC5S1 block stream left
+the page as well: it wrote the browser's deflate in a container, which is the one thing this Part
+removes. Files up to 8 MiB go to the engine; above that the page says so and names
+`moc5_stream.py`, which writes blocks of any size.
+
+**What the page costs.** Chromium on the deployed preview, 32 KiB of `corpus3d/voxels.bin`: one row
+at 7.1 s from the click (the engine's own number is 4.4 s, the rest is the worker boot), 331 B,
+tag `search`, PASS. Stop 2 s into a 32 KiB text file: "Stopped by you. Nothing was saved.", no row,
+no Save button, Run enabled again. On this host with the site's modules and no C core the same
+slice is 2.91 s and 331 B.
+
+**What was tried and refused: a smaller grid for speed.** Part 68 also measured whether the page
+can run fewer candidates. Dropping the two literal-model-1 combos reproduces every size except
+`cloud.ply`, where it costs 10 108 B (+4.4 %), because that file's winner is (1, 2, 1, 6);
+dropping literal model 0 costs `volume3d.bin` 1 077 B. The page path on 32 KiB was 3.55 s -> 2.55 s
+on the voxels slice and 4.17 s -> 2.56 s on text for those bytes, which is not a trade this Part
+takes. So the grid is unchanged, and no speed claim is made.
+
+**Tests.** `python3 tests.py`: 73, OK. New in `MocOnlyTests`: every `moc_only` container is a MOC5
+mode and never deflate, Brotli or a filter mode; mode 8 round-trips; a nested mode 8 is refused;
+`_delta_hint` reads a ramp and refuses noise; the 64 KiB floor holds. `site/sync_py.py --check`
+passes and `node --check` passes on the page module and the worker.
+
+**Not measured.** Pyodide's speed against this host (unchanged from Part 66), the 8 MiB ceiling on
+the page, and the delta pass on a file between 64 KiB and 128 KiB, where the screening threshold
+does not apply.

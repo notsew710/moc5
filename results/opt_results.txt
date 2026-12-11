@@ -334,3 +334,17 @@ PART 67: THE PAGE SHOWS THE CHEAP RESULT, THEN THE SEARCH REPLACES IT IF SMALLER
       row, saved blob and Save stay enabled, Run re-enabled
   tests: python3 tests.py -> 68, OK; site/public/py synced (--check passes); node --check OK
   not measured: Pyodide vs this host; the full-engine path over 32 KiB on the new flow
+PART 68 - the engine ships MOC only
+  removed: deflate, Brotli and LZMA as engine candidates (moc5_rc.moc_only); the page's GZIP and
+    DEFLATE rows, the block stream and the 200 GB disk path
+  added: mode 8 (1-D delta + MOC5 search), gated at >= 64 KiB and by a byte-histogram entropy test
+  sizes, 12 files, native C: Part 67 1 105 724 B -> MOC only 1 126 789 B (+21 065, +1.90 %)
+    points.las +12 585, volume3d +3 964, cloud.ply +3 383, raster +599, csv2 +437, text2 +66,
+    text +31; table.csv, noise.bin, mesh.obj, voxels.bin and slices.bin unchanged
+  delta candidate vs the plain search: volume3d 10 089 -> 9 012 (-1 077), raster 112 853 -> 112 154
+    (-699); a full grid on the delta stream would give 8 749 on volume3d, not taken (a second search)
+  page, Chromium on the preview: vox 32 KiB 331 B, tag search, one row, PASS, 7.1 s from the click
+    (engine 4.4 s); Stop 2 s into text 32 KiB -> "Stopped by you. Nothing was saved.", Run again
+    enabled; host path without C: 2.91 s, 331 B
+  refused: dropping the literal-model-1 combos (cloud.ply +10 108 B) and model 0 (volume3d +1 077 B)
+  tests: python3 tests.py -> 73, OK; sync_py --check OK; node --check OK on page and worker

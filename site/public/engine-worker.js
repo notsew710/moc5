@@ -11,10 +11,10 @@ let booting = null;
 async function boot() {
   importScripts(PYODIDE + "pyodide.js");
   const py = await loadPyodide({ indexURL: PYODIDE });
-  // lzma is unvendored from the stdlib and moc5_rc imports it; brotli is the
-  // decoder for the mode-5 containers older files carry.  Neither is a
-  // candidate of the engine any more (Part 68).
-  await py.loadPackage(["brotli", "lzma"]);
+  // lzma is unvendored from the stdlib and moc5_rc imports it.  The brotli
+  // package is not loaded: the engine never builds a mode-5 container, and
+  // its own containers decode without it.
+  await py.loadPackage(["lzma"]);
   py.FS.mkdirTree("/moc5");
   for (const name of ["moc5_rc.py", "moc5_volume.py", "moc5_tab.py", "engine.py"]) {
     const response = await fetch("py/" + name);

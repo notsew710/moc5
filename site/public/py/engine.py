@@ -8,7 +8,8 @@ to save.
 
 The C literal core is left out on purpose: it only changes speed, and the
 container it produces is byte-identical to the pure Python one (checked with
-cmp on corpus/text.bin).
+cmp on corpus/text.bin).  `engine.search_file` is the only entry point the
+worker calls; Part 69 removed the `run`/`run_file` aliases it no longer used.
 """
 
 import json
@@ -49,11 +50,6 @@ def search(data: bytes, fast: bool = False) -> dict:
     return _measure(blob, tag, data, enc, "moc", entry is None)
 
 
-def run(data: bytes, fast: bool = False) -> dict:
-    """Both phases together: the full answer, no early result."""
-    return search(data, fast)
-
-
 def _write(res: dict, dst: str) -> str:
     open(dst, "wb").write(res["blob"])
     return json.dumps({
@@ -71,8 +67,3 @@ def _write(res: dict, dst: str) -> str:
 def search_file(src: str, dst: str, fast: bool = False) -> str:
     """`search` for a file; return the measurements as JSON."""
     return _write(search(open(src, "rb").read(), fast), dst)
-
-
-def run_file(src: str, dst: str, fast: bool = False) -> str:
-    """Compress `src` into `dst` in one go; return the measurements as JSON."""
-    return search_file(src, dst, fast)

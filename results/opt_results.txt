@@ -348,3 +348,31 @@ PART 68 - the engine ships MOC only
     enabled; host path without C: 2.91 s, 331 B
   refused: dropping the literal-model-1 combos (cloud.ply +10 108 B) and model 0 (volume3d +1 077 B)
   tests: python3 tests.py -> 73, OK; sync_py --check OK; node --check OK on page and worker
+PART 69 - full speed test, dead weight out, launcher
+  runs/speed_full.py: 12 files, 2 rounds, native C core (build/moc5_lit.so), jobs=1, level 9;
+    every container decoded and compared with its input; faster round kept.
+    Linux 7.0.0, CPython 3.12.3, 4 vCPU.
+    text.bin    161752 ->  37010 search        7.32 s enc  0.22 s dec   21.6 KB/s
+    table.csv   157372 ->    166 table         8.85       0.04        17.4
+    raster.bin  262144 -> 112154 delta+search 17.50       0.38        14.6
+    volume3d    262144 ->   9012 delta+search  9.65       0.23        26.5
+    noise.bin   200000 -> 200001 stored        0.00       0.00        none (no encode)
+    text2.bin   161752 ->  34141 search        6.71       0.16        23.5
+    csv2.csv    161087 ->  25827 table        17.63       0.11         8.9
+    cloud.ply   252119 -> 230683 search       47.31       3.84         5.2   (dec 0.07 MB/s)
+    mesh.obj    192363 ->  18352 search        5.91       0.20        31.8
+    points.las  249227 -> 152414 search       29.07       0.45         8.4
+    voxels.bin  262144 ->  11172 search        5.97       0.16        42.9
+    slices.bin  884736 -> 295857 search       50.76       1.50        17.0
+    all 12     3206840 ->1126789             206.68       7.29        15.2   encode, 0.44 MB/s decode
+  runs/speed_page.py, MOC5_NO_C=1 (the Pyodide path), 32 KiB slices:
+    vox32k.bin  32768 -> 331   2.75 s enc (11.6 KB/s)  0.09 s dec
+    text32k.bin 32768 -> 9016 59.34 s enc ( 0.54 KB/s)  2.91 s dec (0.011 MB/s)
+    C core worth 3.8x (voxels) to 40x (text); Pyodide cannot load it.
+  page ceiling: 8 MiB -> 64 KiB (8 MiB of text at 0.54 KB/s = 4.3 h in a tab)
+  removed: site/public/stream.js 11471 B, site/check_stream.mjs 2557 B, engine.run/run_file
+    (10 lines), the unused `phase` field, the a.btn CSS rule, README's stale page paragraph,
+    and the brotli package load in the worker (saving not measured)
+  launcher: launch.py (sample 7840 B -> 75 B search 0.48 s PASS; corpus3d/mesh.obj 192363 -> 18352
+    5.96 s PASS) and .github/workflows/launch.yml (manual run, summary + artifact) - not yet run
+  checks: python3 tests.py -> 73, OK (39.0 s); sync_py --check OK; node --check OK (page, worker)

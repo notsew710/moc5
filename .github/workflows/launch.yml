@@ -1,0 +1,27 @@
+name: Launch MOC 5.0
+on:
+  workflow_dispatch:
+    inputs:
+      text:
+        description: "Text to compress (leave empty for the sample)"
+        required: false
+        default: ""
+jobs:
+  launch:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Check the site copies are current
+        run: python3 site/sync_py.py --check
+      - name: Compress
+        env:
+          TEXT: ${{ inputs.text }}
+        run: python3 launch.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: moc5-container
+          path: out/
+          if-no-files-found: error

@@ -150,10 +150,6 @@ body {
   background: #1a2b40;
   color: var(--text);
 }
-a.btn {
-  display: inline-block;
-  text-decoration: none;
-}
 .support p {
   color: var(--muted);
   max-width: 78ch;
@@ -526,12 +522,17 @@ if (!DONATE_URL) {
 }
 // The engine keeps the whole file in the tab and in Pyodide's memory, so it has
 // a ceiling; above it the page says so and points at the Python stream CLI.
-const ENGINE_MAX = 8 * 1024 * 1024;
+// Part 69: the ceiling was 8 MiB, which the estimate turned into about five
+// hours on a slow file; 64 KiB is about two minutes of text and six seconds of
+// a voxel slice on this host.
+const ENGINE_MAX = 64 * 1024;
 // Engine time in the tab, measured in Chromium on the live page on this host
 // before Part 66: 8 KB 27.4 s, 16 KB 50.0 s, 32 KB 88.3 s, 39 KB 99.0 s, a fit
 // of 10.9 s + 2.33 s per KB, for the search.  Part 67 made the page show the
 // cheap result first; Part 68 removed the cheap codecs, so the estimate is the
-// whole call again.
+// whole call again.  Part 69 measured the same path on this host without the C
+// core: 32 KiB of a voxel slice 2.75 s, 32 KiB of text 59.3 s; the estimate
+// follows the text case, so it warns high for data the search finds quickly.
 const ENGINE_SECONDS_FIXED = 2;
 const ENGINE_SECONDS_PER_KB = 2.4;
 
@@ -778,11 +779,11 @@ function engine() {
   return engineWorker;
 }
 
-function runEngine(bytes, fast, phase) {
+function runEngine(bytes, fast) {
   return new Promise((resolve, reject) => {
     const id = ++engineSeq;
     enginePending.set(id, { resolve, reject });
-    engine().postMessage({ id, bytes, fast: Boolean(fast), phase });
+    engine().postMessage({ id, bytes, fast: Boolean(fast) });
   });
 }
 
@@ -829,7 +830,7 @@ async function engineRun(file) {
   }, 1000);
   let reply;
   try {
-    reply = await runEngine(input, false, "moc");
+    reply = await runEngine(input, false);
   } finally {
     clearInterval(ticker);
   }

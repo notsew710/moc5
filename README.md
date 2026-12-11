@@ -1,5 +1,10 @@
 # MOC 5.0 — 3D volumetric lossless compression engine
 
+[**Launch Omni's Core →**](https://omni-s-core-wf0hga.freebuff.site/) — the page runs this codec in
+ your browser. From GitHub: **Actions → "Launch MOC 5.0" → Run workflow** runs `launch.py`, which
+ writes the numbers to the run summary and uploads the container. `python3 launch.py myfile.bin`
+ does the same on your own machine.
+
 A research codec. Bytes are laid out as a 3D volume, transformed by a volumetric predictor
 (differencing along x / y / z, a median predictor, or a per-block chosen axis), and then coded
 either by DEFLATE or by an adaptive binary range coder with three model layers:
@@ -24,6 +29,13 @@ Every mode is verified to round-trip: `decompress(compress(x)) == x`.
 
 ## Recent changes
 
+- **Full speed test, dead weight out, launcher** (Part 69): all twelve files, twice, decode checked:
+  3 206 840 B → 1 126 789 B at 15.2 KB/s encode and 0.44 MB/s decode (C core, 4 vCPU); the page
+  path without C is 11.6 KB/s on a voxel slice and 0.54 KB/s on text. Removed `site/public/stream.js`
+  (11 471 B) and its check, the dead `run`/`run_file` aliases, the unused `phase` field, a dead CSS
+  rule and the `brotli` package load. The page ceiling came down from 8 MiB to 64 KiB, because 8 MiB
+  of text would take about 4.3 hours in a tab. `python3 launch.py` compresses a file or the sample;
+  the "Launch MOC 5.0" workflow does the same from the GitHub Actions tab.
 - **C ROLZ loop**: the whole range-coded encode now runs in `moc5_lit.c`, so the match flags,
   lengths and slot indices no longer cross ctypes one at a time. `lz_best_file` over six files
   fell 132.8 s -> 62.7 s (2.1x) with byte-identical containers (Part 54).
@@ -334,25 +346,17 @@ smaller and three orders of magnitude slower.
 
 ## The published page
 
-`https://omni-s-core-wf0hga.freebuff.site/` ("Omni's Core") is the same lab idea as a Cloudflare site:
-one Worker (`site/worker.js`) returns the static files in `site/public/`. Sites cannot run Python, so
-this page has no `/api/*`. It writes the `MOC5S1` container itself with the browser's deflate (`site/public/stream.js`):
-one block for the whole file up to 4 MiB, 1 MiB blocks above that, 4 MiB above 256 MiB. It
-decodes the container again and compares the sha256 trailer with the input's hash. Above 32 KB that
-row is the browser's own deflate in a 65-byte container, so it can only tie or lose against the
-page's GZIP row — on a PNG it reads 65 bytes larger — and the page now says so. The GZIP and Deflate rows use `CompressionStream` on the same bytes. The note on the page
-says that the search and the Brotli/volume containers are not part of it, and the page stops at 512 MiB
-because the tab holds the file, the container and the download. `node site/check_stream.mjs` checks the
-writer against `node:crypto`, and `python3 moc5_stream.py decompress` rebuilds its containers byte for
-byte. Up to 32 KB the page runs the engine itself: Pyodide (CPython in WebAssembly) loads the same
-`moc5_rc.py` and `moc5_volume.py` in a worker, so the container is byte-identical to the engine's, and
-above that the block stream takes over because the search is slow. A checkbox, "Full engine above
-32.00 KB", runs the engine on any file up to 8 MiB instead: it calls `moc5_rc.ship_best`, the CLI's own
-choice, so the search, Brotli, LZMA, the filters and the table transform all compete. A file deflate
-cannot shrink by 10 % skips the search and finishes in a second; a compressible one really runs it,
-and 39 KB of text took 97 s in the tab for 10.00 KB against GZIP's 11.49 KB (report Part 57). A Save button writes
-the container through the browser's save dialog, or falls back to a plain download where the dialog is
-not available. Report Parts 45 and 46.
+`https://omni-s-core-wf0hga.freebuff.site/` ("Omni's Core") is a Cloudflare site: one Worker
+(`site/worker.js`) returns the static files in `site/public/`. Sites cannot run Python, so the page
+has no `/api/*`. It runs the codec itself: Pyodide (CPython in WebAssembly) loads `moc5_rc.py`,
+`moc5_volume.py` and `moc5_tab.py` in a worker and calls `engine.search_file`, so the container is
+byte-identical to the engine's. Since Part 68 the engine has one method — the search, a 1-D delta,
+the column-major table transform and the stored form, all filled by MOC's own codec — so the page
+shows one row and one size. Part 69 removed the last block-stream code (`site/public/stream.js` and
+its check), which the page stopped importing in Part 68, and set the ceiling to 64 KB: the page path
+runs at 0.5 KB/s on text here, so a larger file would run for hours. Stop ends the worker, so no
+half-written container is offered. The Save button writes through the browser's save dialog, or
+falls back to a plain download where the dialog is not available. Report Parts 45, 46, 68 and 69.
 
 ## The 3D lab
 

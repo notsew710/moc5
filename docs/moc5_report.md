@@ -5092,3 +5092,78 @@ passes and `node --check` passes on the page module and the worker.
 **Not measured.** Pyodide's speed against this host (unchanged from Part 66), the 8 MiB ceiling on
 the page, and the delta pass on a file between 64 KiB and 128 KiB, where the screening threshold
 does not apply.
+
+## Part 69 — A full speed test, the dead weight out, and a launcher
+
+**The full speed test.** Part 68 measured sizes, and only one timing per file, from a script that
+printed the encode time and nothing else. `runs/speed_full.py` times all twelve files twice through
+`moc5_rc.moc_only` (native C core, `jobs=1`, level 9), decodes every container and compares it with
+the input, and keeps the faster round. Host: Linux 7.0.0, CPython 3.12.3, 4 vCPU.
+
+| file | bytes | packed | tag | enc s | dec s | enc KB/s | dec MB/s |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| corpus/text.bin | 161 752 | 37 010 | search | 7.32 | 0.22 | 21.6 | 0.73 |
+| corpus/table.csv | 157 372 | 166 | table | 8.85 | 0.04 | 17.4 | 4.42 |
+| corpus/raster.bin | 262 144 | 112 154 | delta+search | 17.50 | 0.38 | 14.6 | 0.69 |
+| corpus/volume3d.bin | 262 144 | 9 012 | delta+search | 9.65 | 0.23 | 26.5 | 1.12 |
+| corpus/noise.bin | 200 000 | 200 001 | stored | 0.00 | 0.00 | — | — |
+| holdout/text2.bin | 161 752 | 34 141 | search | 6.71 | 0.16 | 23.5 | 0.99 |
+| holdout/csv2.csv | 161 087 | 25 827 | table | 17.63 | 0.11 | 8.9 | 1.44 |
+| corpus3d/cloud.ply | 252 119 | 230 683 | search | 47.31 | 3.84 | 5.2 | 0.07 |
+| corpus3d/mesh.obj | 192 363 | 18 352 | search | 5.91 | 0.20 | 31.8 | 0.97 |
+| corpus3d/points.las | 249 227 | 152 414 | search | 29.07 | 0.45 | 8.4 | 0.55 |
+| corpus3d/voxels.bin | 262 144 | 11 172 | search | 5.97 | 0.16 | 42.9 | 1.68 |
+| corpus3d/slices.bin | 884 736 | 295 857 | search | 50.76 | 1.50 | 17.0 | 0.59 |
+| **all 12** | **3 206 840** | **1 126 789** | | **206.68** | **7.29** | **15.2** | **0.44** |
+
+Every decode returned the input, so the sizes are the Part 68 sizes and the times are new. Encode is
+15.2 KB/s over the set and decode 0.44 MB/s, a 28x gap; the search does the work, the decoder reads a
+byte stream. `corpus/noise.bin` is the stored form: no encode at all, so its throughput line is
+meaningless and is left out. `corpus3d/cloud.ply` decodes at 0.07 MB/s, 20x slower than any other
+file, because its container is the literal-model-heavy mode 4 and its matches are long; the same
+file also costs the most encode time per byte (5.2 KB/s). The slowest file by wall clock is
+`corpus3d/slices.bin` at 50.8 s, because it is 884 736 B.
+
+**The page path, measured the same way.** `runs/speed_page.py` runs the site's modules with
+`MOC5_NO_C=1`, which is the path Pyodide takes, on the two 32 KiB slices:
+
+| slice | bytes | packed | enc s | dec s | enc KB/s | dec MB/s |
+| --- | --- | --- | --- | --- | --- | --- |
+| runs/vox32k.bin | 32 768 | 331 | 2.75 | 0.09 | 11.6 | 0.37 |
+| runs/text32k.bin | 32 768 | 9 016 | 59.34 | 2.91 | 0.54 | 0.011 |
+
+The C core is worth 3.8x on the voxel slice (43.9 KB/s against 11.6) and 40x on text (21.6 against
+0.54). Pyodide cannot load it, so the tab pays the slow number.
+
+**The ceiling came down from 8 MiB to 64 KiB.** At 0.54 KB/s on text an 8 MiB file would run for
+about 4.3 hours in a tab, and the page's own estimate would say so (19 661 s) while still offering
+the Run button. 64 KiB is about 2 minutes of text and 6 seconds of a voxel slice on this host. Files
+above 64 KB are still handled by `python3 moc5_stream.py`, which the page names.
+
+**What fresh eyes took out.** Each item is dead code, not a behaviour change, and the sizes are exact:
+
+| item | bytes |
+| --- | --- |
+| `site/public/stream.js`, the block-stream writer the page stopped importing in Part 68 | 11 471 |
+| `site/check_stream.mjs`, which only tested that file | 2 557 |
+| `run` / `run_file` aliases in `site/public/py/engine.py` (the worker calls `search_file`) | 10 lines |
+| the `phase` field the page sent and the worker never read | 2 lines |
+| the `a.btn` CSS rule, dead since the GitHub links were commented out | 4 lines |
+| the README paragraph that still described the GZIP rows, the block stream and the checkbox | 1 paragraph |
+
+The worker also stopped loading the `brotli` Pyodide package: the engine never builds a mode-5
+container and its own containers decode without it. That should save one download and some memory
+in the tab, but the saving is not measured, so no number is claimed.
+
+**The launcher.** `launch.py` is the one entry point. `python3 launch.py` compresses a built-in
+sample and prints the live page; `python3 launch.py myfile.bin` writes `myfile.bin.moc5` next to it.
+On GitHub, `.github/workflows/launch.yml` runs it from the Actions tab ("Launch MOC 5.0" → Run
+workflow, with an optional text input), writes the numbers to the run summary and uploads the
+container as the artifact `moc5-container`. The README links both.
+
+**Checks.** `python3 tests.py`: 73, OK, in 39.0 s. `site/sync_py.py --check` passes. `node --check`
+passes on the page module and the worker. `python3 launch.py`: 7 840 B → 75 B, tag `search`, 0.48 s,
+PASS. `python3 launch.py corpus3d/mesh.obj`: 192 363 B → 18 352 B, 5.96 s, PASS, the Part 68 size.
+
+**Not measured.** Pyodide against this host (the same gap as Parts 66–68). The GitHub workflow has
+not been run: this machine cannot start an Actions job, so its first real run is the owner's.

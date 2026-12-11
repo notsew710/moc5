@@ -2175,22 +2175,19 @@ def compress_lz(data: bytes, axis: int = 4, nx: int | None = None,
 TABLE_MODE = 6       # a MOC5 container of a column-major transform of a CSV (moc5_tab)
 
 
-# Cheap first (Part 66): the page's rule.  Run deflate, Brotli, LZMA, the delta and
-# column filters and the table transform, and search only if they left more than
-# this fraction of the file behind.  On the corpus and the holdouts the search's
-# container loses to one of the cheap ones on every file, so the rule costs
-# nothing there; it keeps the search for the packed files, where the literal
-# model has still found 1-2 % that LZ cannot (Part 40).
-CHEAP_GAIN = 0.05
-
-
+# Cheap first (Part 67): the page's phase one.  Deflate, Brotli, LZMA, the delta
+# and column filters and the table transform all need no search, so they answer
+# in about a second even on 32 KiB.  The page shows this container at once, then
+# runs `ship_best` in the background and keeps whichever is smaller; every cheap
+# candidate is also a candidate of `ship_best`, so the search result can only
+# replace the cheap one when it is smaller.
 def cheap_best(data: bytes, level: int = 9) -> tuple[bytes, str]:
     """The best container that needs no search: every cheap candidate.
 
     Same candidates `pick_container` offers (deflate, Brotli, stored, the delta
     and column filters) plus the column-major table transform, which also runs
-    without the search here.  This is what `ship_best(cheap_first=True)` decides
-    with, and what the measurement in Part 66 compares against the full search.
+    without the search here.  The page shows this result first, then replaces it
+    with the search's container when that one is smaller (Part 67).
     """
     import moc5_tab
     blob, tag = pick_container(data, None, level)
@@ -2204,8 +2201,7 @@ def cheap_best(data: bytes, level: int = 9) -> tuple[bytes, str]:
 
 
 def ship_best(data: bytes, top: int = 1, grids=None, level: int = 9,
-              fast: bool = False, jobs: int | None = None,
-              cheap_first: bool = False, **kw):
+              fast: bool = False, jobs: int | None = None, **kw):
     """The container a CLI or page ships for `data`, and how it was chosen.
 
     Candidates: the search over `data`, deflate, brotli (when installed), the
@@ -2213,19 +2209,15 @@ def ship_best(data: bytes, top: int = 1, grids=None, level: int = 9,
     column-major transform (moc5_tab).  Returns (blob, tag, entry) where `entry`
     is the search's own entry for `data` (None when it was skipped).
 
-    With `cheap_first`, `cheap_best` runs before the search and the answer ships
-    alone when it already took CHEAP_GAIN off the file: the page's rule, so a
-    text upload does not wait for a search that loses to Brotli anyway.
+    Every candidate of `cheap_best` is one of these, so this container is never
+    larger than the cheap one; the page runs `cheap_best` first for speed and
+    replaces its answer only when this is smaller (Part 67).
     """
     import moc5_tab
     grids = grids if grids is not None else (LZ_COMBOS,)
     args = dict(level=level, fast=fast, **kw)
     if jobs is not None:
         args["jobs"] = jobs
-    if cheap_first:
-        cheap, cheap_tag = cheap_best(data, level)
-        if len(cheap) <= len(data) * (1.0 - CHEAP_GAIN):
-            return cheap, cheap_tag, None
     entry = lz_best_file(data, top, grids, **args)[0]
     blob, tag = pick_container(data, None if entry is None else entry[0], level)
     t = moc5_tab.encode(data)

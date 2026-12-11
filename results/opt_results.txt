@@ -311,3 +311,26 @@ PART 66: THE PAGE ASKS THE CHEAP CODECS FIRST (ship_best(cheap_first=True))
     ships brotli 2.58 KB, verify PASS; preview page 5.44 s / 255 ms
   tests: python3 tests.py -> 68, OK; site/public/py synced; page script node --check OK
   not measured: a page file that still takes the slow path; Pyodide vs this host
+
+PART 67: THE PAGE SHOWS THE CHEAP RESULT, THEN THE SEARCH REPLACES IT IF SMALLER
+------------------------------------------------------------------------------
+  rule: engine.cheap (every container with no search) runs first and is shown and saveable;
+    engine.search then runs in the worker on the same input and replaces the file only when
+    smaller.  ship_best lost its cheap_first early return; the worker keeps /moc5/in.bin
+    between the two phases, so the input is sent once.
+  sizes, cheap -> search, native C core (C changes speed only):
+    corpus + holdouts (7)  413 240 -> 413 214   -26 B   (table.csv 192 -> 166)
+    3D set (5)             702 334 -> 692 510  -9 824 B (mesh.obj -583, voxels -2 910,
+                                                      slices -6 331)
+    all 12               1 115 574 -> 1 105 724 -9 850 B  = the full-search total of Part 66
+  time, page path (no C core), the site's modules:
+    vox 32 KiB    0.16 s 354 B   ->  3.24 s 331 B
+    text 8 KiB    0.13 s 2 639 B -> 19.13 s 2 639 B (no change)
+  Chromium, preview deploy:
+    vox 32 KiB, Run -> replaced: cheap row at 5.9 s (engine 0.3 s, load the rest),
+      final 10.2 s, 331 B, save label 354 -> 331 B
+    text 32 KiB, full search: cheap row 4.1 s 8.44 KB, search 99 s, same 8.44 KB, cheap kept
+    text 32 KiB, Stop at 0.9 s: "You stopped the search. The cheap result is still here",
+      row, saved blob and Save stay enabled, Run re-enabled
+  tests: python3 tests.py -> 68, OK; site/public/py synced (--check passes); node --check OK
+  not measured: Pyodide vs this host; the full-engine path over 32 KiB on the new flow

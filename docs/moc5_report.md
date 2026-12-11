@@ -4950,3 +4950,66 @@ cheap codecs first, the search "only if they leave more than 5 % of the file beh
 Not measured: a file on the page that still gets searched (a packed PNG over the client-side gate),
 so the slow path's new wording is unexercised; Pyodide's speed against this host; and the block
 stream path, which this Part does not touch.
+
+## Part 67 — Show the cheap result, then replace it when the search wins
+
+Part 66's rule gave up the search on files where the cheap codecs already took 5 % or more, and
+that cost 9 850 B (0.89 %) over the twelve files, `voxels.bin` alone 2 910 B (26 %). This Part
+keeps the page's speed and gives those bytes back: the page shows the cheap container as soon as
+it exists, then runs the search in the background on the same input and replaces the file only
+when the search's container is smaller.
+
+**How it is built.** `moc5_rc.ship_best` no longer has the early `cheap_first` return; it is the
+full search and every candidate, as for the CLI. `site/public/py/engine.py` now has two phases,
+`cheap(data)` and `search(data)`, and the worker keeps the input in `/moc5/in.bin` between them,
+so the bytes are sent once. The page shows the cheap table, the metrics and a working Save button
+before the search starts; when the search returns, it replaces the row, the saved blob and the
+Save label only if it is smaller. That can only ever shrink the file, because every candidate of
+`cheap_best` is also a candidate of `ship_best`.
+
+**What it costs in bytes: nothing.** Same twelve files, native C core (it changes speed only):
+
+  file              cheap B   search B    saved by the search
+  text.bin           36 979     36 979           0
+  table.csv             192        166         −26
+  raster.bin        111 555    111 555           0
+  volume3d.bin        5 048      5 048           0
+  noise.bin         200 001    200 001           0
+  text2.bin          34 075     34 075           0
+  csv2.csv           25 390     25 390           0
+  cloud.ply         227 300    227 300           0
+  mesh.obj           18 935     18 352        −583
+  points.las        139 829    139 829           0
+  voxels.bin         14 082     11 172      −2 910
+  slices.bin        302 188    295 857      −6 331
+  all 12          1 115 574  1 105 724      −9 850
+
+The last row is Part 66's full-search total to the byte: the page ships the search's container on
+every file, so the 1.42 % it lost on the 3D set is back, and the corpus and the holdouts lose
+nothing.
+
+**What the page waits for**, its own path (CPython, no C core) with the site's modules:
+
+  file              cheap                    search
+  vox 32 KiB        0.16 s, 354 B            3.24 s, 331 B    −23 B
+  text 8 KiB        0.13 s, 2 639 B         19.13 s, 2 639 B   0
+
+In Chromium on the deployed preview:
+
+  run                                   cheap row       search result
+  32 KiB voxels slice, Run → replace     5.9 s, 354 B    10.2 s, 331 B (4.0 s of search)
+  32 KiB text slice, full search         4.1 s, 8.44 KB  103.5 s, same 8.44 KB, kept
+  32 KiB text slice, Stop pressed        0.9 s, 8.44 KB  stopped, the cheap file kept
+
+The cheap row appears in under a second once Pyodide is loaded; the 5.9 s of the first run is the
+one-time engine load (the worker's own encode was 0.3 s). On the file where the search cannot win,
+the page now spends 99 s more than the cheap answer took — but it does not wait *for* it: the
+result is on screen, verified and saveable from the first second. Stop ends the worker and the
+page says "You stopped the search. The cheap result is still here: 8.44 KB (brotli). Save it if
+you want it."; the row, the saved blob and the Save button stay.
+
+Tests: `python3 tests.py` — 68, OK. `site/sync_py.py --check` passes; the page script and the
+worker pass `node --check`.
+
+Not measured: Pyodide's speed against this host (unchanged from Part 66); the full-engine path
+above 32 KiB on the new flow; whether a phone can hold the worker's search.

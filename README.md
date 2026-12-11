@@ -268,6 +268,10 @@ pre-C code; Parts 15–28 of `docs/moc5_report.md` have the earlier tables (two 
 the host moves ±40 % between runs), Part 30 has the literal core, and Part 31 §7 has run 7.
 `raster.bin` is still most of the encode cost — 7.5 s of the 13 s — and the 200 000-byte random file
 costs nothing at all, because the gates in Part 24 skip it outright.
+Part 67 removes the Part 66 page rule: the page now shows the cheap container at once, then runs
+the search in the background and replaces the file only when it is smaller, so the 9 850 B come
+back at no size cost, and Stop keeps the cheap result. On a 32 KiB voxel slice in Chromium the
+result was 354 B at 5.9 s, then 331 B at 10.2 s.
 Part 54 then moved the loop itself into C: `moc5_lz_encode` runs a whole range-coded encode, and
 `lz_best_file` over `text.bin`, `table.csv`, `raster.bin`, `volume3d.bin` and the two holdouts fell
 132.8 s -> 62.7 s (2.1x), every container byte-identical. `volume3d.bin` gains only 1.1x because

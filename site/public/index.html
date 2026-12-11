@@ -559,10 +559,9 @@ const ENGINE_LIMIT = 32 * 1024;
 const ENGINE_MAX = 8 * 1024 * 1024;
 // Engine time in the tab, measured in Chromium on the live page on this host
 // before Part 66: 8 KB 27.4 s, 16 KB 50.0 s, 32 KB 88.3 s, 39 KB 99.0 s, a fit
-// of 10.9 s + 2.33 s per KB.  That was the search running on every file.  Since
-// Part 66 the cheap codecs answer first and the search runs only when they
-// leave more than 5 % of the file behind, so a normal file takes a second or
-// two and the estimate below is what a file that still gets searched costs.
+// of 10.9 s + 2.33 s per KB, for the search.  Since Part 67 that search runs in
+// the background after the cheap codecs, so the estimate below is what the
+// background search costs, not what the first result waits for.
 const ENGINE_SECONDS_FIXED = 2;
 const ENGINE_SECONDS_PER_KB = 2.4;
 
@@ -782,9 +781,11 @@ function makeChips() {
 makeChips();
 
 // Stop: the engine is a worker, and a search cannot be interrupted politely,
-// so the worker is ended.  The next run boots a new one; the browser has the
-// 10 MB of Pyodide cached.  The block stream checks `stopped` between blocks and
-// throws, so no half-written container is offered for saving.
+// so the worker is ended.  A cheap result already shown stays on the page and
+// stays saveable, because it is complete; only the search dies.  The next run
+// boots a new worker; the browser has the 10 MB of Pyodide cached.  The block
+// stream checks `stopped` between blocks and throws, so no half-written
+// container is offered for saving.
 function stopRun() {
   stopped = true;
   setStatus("Stopping…", 0);
@@ -873,11 +874,11 @@ function engine() {
   return engineWorker;
 }
 
-function runEngine(bytes, fast) {
+function runEngine(bytes, fast, phase) {
   return new Promise((resolve, reject) => {
     const id = ++engineSeq;
     enginePending.set(id, { resolve, reject });
-    engine().postMessage({ id, bytes, fast: Boolean(fast) });
+    engine().postMessage({ id, bytes, fast: Boolean(fast), phase });
   });
 }
 
@@ -888,57 +889,8 @@ async function looksPacked(input) {
   return packed.length > input.length * 0.9;
 }
 
-async function engineRun(file) {
-  const input = new Uint8Array(await file.arrayBuffer());
-  const started = performance.now();
-  const packed = input.length > ENGINE_LIMIT && await looksPacked(input);
-  const estimate = engineEstimate(input.length);
-  if (packed) {
-    setStatus(
-      "MOC 5.0: the file is already compressed, so the search is skipped. " +
-      "Brotli, LZMA and the filters still try; this takes seconds.", 3);
-  } else {
-    setStatus(
-      "MOC 5.0: Brotli, LZMA, the filters and the table transform run first," +
-      " and the search runs only if they leave more than 5 % of the file" +
-      " behind. This takes a second or two; the first run also loads the" +
-      " engine, about 10 MB, once.", 3);
-  }
-  const ticker = packed ? null : setInterval(() => {
-    const secs = Math.round((performance.now() - started) / 1000);
-    setStatus(
-      "MOC 5.0 is working — " + secs + " s so far" +
-      (secs > 3 ? " (a file that needs the search takes about " + estimate +
-        " s)" : ""), Math.min(90, 5 + 10 * secs));
-  }, 1000);
-  let reply;
-  try {
-    reply = await runEngine(input, packed);
-  } finally {
-    if (ticker) clearInterval(ticker);
-  }
-  if (stopped) throw new Error("stopped");
-  const meta = reply.meta;
-  const rows = [{
-    name: "MOC 5.0 (engine, " + meta.tag + ")",
-    size: meta.packed,
-    ms: meta.enc_s * 1000,
-    verify: meta.ok
-  }];
-  for (const format of ["gzip", "deflate"]) {
-    if (stopped) throw new Error("stopped");
-    setStatus("Compressing with " + format.toUpperCase(), 85);
-    const start = performance.now();
-    const packed = await streamCompress(input, format);
-    const elapsed = performance.now() - start;
-    const back = await streamDecompress(packed, format);
-    rows.push({
-      name: format.toUpperCase(),
-      size: packed.length,
-      ms: elapsed,
-      verify: equalBytes(input, back)
-    });
-  }
+// The result table and the three metrics, for whichever container is current.
+function showEngine(meta, rows) {
   $("results").innerHTML = rows.map(rowHtml).join("");
   $("saved").textContent =
     ((1 - meta.packed / meta.bytes) * 100).toFixed(1) + " %";
@@ -948,15 +900,135 @@ async function engineRun(file) {
     ? mbs.toFixed(1) + " MB/s"
     : (meta.bytes / 1024 / Math.max(meta.enc_s, 0.001)).toFixed(1) + " KB/s";
   $("verify").textContent = meta.ok ? "PASS" : "FAIL";
+  $("resultbox").style.display = "block";
+}
+
+async function engineRun(file) {
+  const input = new Uint8Array(await file.arrayBuffer());
+  const started = performance.now();
+  const packed = input.length > ENGINE_LIMIT && await looksPacked(input);
+  const estimate = engineEstimate(input.length);
+  if (packed) {
+    setStatus(
+      "MOC 5.0: the file is already compressed, so the search would find " +
+      "nothing. Brotli, LZMA and the filters still try; this takes seconds.", 3);
+  } else {
+    setStatus(
+      "MOC 5.0: the cheap codecs run first (Brotli, LZMA, the filters and " +
+      "the table transform). The search runs after them, in the background, " +
+      "and replaces this file only if it is smaller. The first run also " +
+      "loads the engine, about 10 MB, once.", 3);
+  }
+  const ticker = setInterval(() => {
+    const secs = Math.round((performance.now() - started) / 1000);
+    setStatus(
+      "MOC 5.0 is working — " + secs + " s so far" +
+      (secs > 3 && !packed ? " (the search takes about " + estimate +
+        " s on a file this size)" : ""), Math.min(90, 5 + 10 * secs));
+  }, 1000);
+  let reply;
+  try {
+    reply = await runEngine(input, packed, "cheap");
+  } finally {
+    clearInterval(ticker);
+  }
+  if (stopped) throw new Error("stopped");
+  const cheap = reply.meta;
+  const rows = [{
+    name: "MOC 5.0 (engine, " + cheap.tag + ")",
+    size: cheap.packed,
+    ms: cheap.enc_s * 1000,
+    verify: cheap.ok
+  }];
+  for (const format of ["gzip", "deflate"]) {
+    if (stopped) throw new Error("stopped");
+    setStatus("Compressing with " + format.toUpperCase(), 60);
+    const start = performance.now();
+    const rival = await streamCompress(input, format);
+    const elapsed = performance.now() - start;
+    const back = await streamDecompress(rival, format);
+    rows.push({
+      name: format.toUpperCase(),
+      size: rival.length,
+      ms: elapsed,
+      verify: equalBytes(input, back)
+    });
+  }
+  // The cheap answer is complete and saveable now, before the search starts.
   savedBlob = new Blob([reply.blob], { type: "application/octet-stream" });
   savedName = file.name + ".moc5";
-  $("save").textContent = "Save " + savedName + " (" + fmt(meta.packed) + ")";
+  $("save").textContent = "Save " + savedName + " (" + fmt(cheap.packed) + ")";
   $("save").disabled = false;
-  $("resultbox").style.display = "block";
+  showEngine(cheap, rows);
+  if (packed) {
+    setStatus(
+      "Done: " + fmt(cheap.bytes) + " → " + fmt(cheap.packed) + " in " +
+      cheap.enc_s.toFixed(1) + " s (" + cheap.tag + "). The search is " +
+      "skipped on an already compressed file." +
+      verdictFor(rows, cheap.packed), 100);
+    return;
+  }
   setStatus(
-    "Done: " + fmt(meta.bytes) + " → " + fmt(meta.packed) + " in " +
-    meta.enc_s.toFixed(1) + " s (" + meta.tag + ")." +
-    verdictFor(rows, meta.packed), 100);
+    "Cheap result: " + fmt(cheap.bytes) + " → " + fmt(cheap.packed) + " in " +
+    cheap.enc_s.toFixed(1) + " s (" + cheap.tag + "). The search is running " +
+    "in the background; Stop ends it and keeps this file.", 70);
+  const searchStart = performance.now();
+  const searchTicker = setInterval(() => {
+    const secs = Math.round((performance.now() - searchStart) / 1000);
+    setStatus(
+      "Cheap result ready: " + fmt(cheap.packed) + " (" + cheap.tag +
+      "). The search is running — " + secs + " s so far" +
+      (secs > 3 ? " (about " + estimate + " s on a file this size)" : ""),
+      70);
+  }, 1000);
+  let better;
+  try {
+    better = await runEngine(null, packed, "search");
+  } catch (error) {
+    if (stopped) {
+      setStatus(
+        "You stopped the search. The cheap result is still here: " +
+        fmt(cheap.packed) + " (" + cheap.tag + "). Save it if you want it.",
+        100);
+    } else {
+      setStatus(
+        "The search failed: " + error.message + ". The cheap result is " +
+        "unchanged: " + fmt(cheap.packed) + " (" + cheap.tag + ").", 100);
+    }
+    return;
+  } finally {
+    clearInterval(searchTicker);
+  }
+  if (stopped) {
+    setStatus(
+      "You stopped the search. The cheap result stands: " +
+      fmt(cheap.packed) + " (" + cheap.tag + ").", 100);
+    return;
+  }
+  const search = better.meta;
+  if (search.packed < cheap.packed) {
+    rows[0] = {
+      name: "MOC 5.0 (engine, " + search.tag + ")",
+      size: search.packed,
+      ms: search.enc_s * 1000,
+      verify: search.ok
+    };
+    savedBlob = new Blob([better.blob], { type: "application/octet-stream" });
+    $("save").textContent =
+      "Save " + savedName + " (" + fmt(search.packed) + ")";
+    showEngine(search, rows);
+    setStatus(
+      "Done: " + fmt(search.bytes) + " → " + fmt(search.packed) + " in " +
+      search.enc_s.toFixed(1) + " s (" + search.tag + "). The search found " +
+      fmt(cheap.packed - search.packed) + " under the cheap result and " +
+      "replaced it." + verdictFor(rows, search.packed), 100);
+  } else {
+    setStatus(
+      "Done: the search came back at " + fmt(search.packed) + " (" +
+      search.tag + "), not smaller than the cheap " + fmt(cheap.packed) +
+      " (" + cheap.tag + "), so the cheap file stands." +
+      verdictFor(rows, cheap.packed), 100);
+  }
 }
 
 // Above ENGINE_LIMIT: the MOC5S1 block stream with the browser's deflate.
@@ -1188,9 +1260,10 @@ $("enginenote").textContent =
   "Up to " + fmt(ENGINE_LIMIT) + " this page runs the MOC 5.0 engine itself: " +
   "the same Python modules as the lab server, in WebAssembly through " +
   "Pyodide, so the sizes match it byte for byte. The cheap codecs answer in " +
-  "a second or two; the search runs only when they leave more than 5 % of " +
-  "the file on the table, and then it costs about " +
-  "" + ENGINE_SECONDS_PER_KB + " s per KB here. The first run also loads the " +
+  "a second or two, and that file is ready to save; the search then runs in " +
+  "the background, costs about " + ENGINE_SECONDS_PER_KB + " s per KB here, " +
+  "and replaces it only when it is smaller. Stop ends the search and keeps " +
+  "the cheap file. The first run also loads the " +
   "engine, about 10 MB. " +
   "Above " + fmt(ENGINE_LIMIT) + " the search is too " +
   "slow, and the page writes the MOC5S1 block stream with the browser's " +

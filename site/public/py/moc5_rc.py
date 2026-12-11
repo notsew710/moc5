@@ -1375,6 +1375,15 @@ def _lit_c_lib():
             ctypes.c_int]
     except AttributeError:
         pass
+    # the whole ROLZ decode loop in C (Part 64); also guarded for stale builds
+    try:
+        lib.moc5_lz_decode.restype = ctypes.c_int
+        lib.moc5_lz_decode.argtypes = [
+            ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint8), ctypes.c_size_t,
+            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+            ctypes.c_int, ctypes.c_int]
+    except AttributeError:
+        pass
     _LITC = lib
     return lib
 
@@ -1500,6 +1509,19 @@ class _CLitDecoder:
     def literal(self, hist, mp, cx2, grad):
         return self._lit(self.h, hist, mp, cx2 & 0xFFFFFFFF,
                          0 if cx2 < 0 else 1, grad, 0)
+
+    def rolz_decode(self, n, nx, ny, order, slot_bits, min_match, axis):
+        """Run the whole ROLZ loop in C and return the decoded residual."""
+        import ctypes
+        out = (ctypes.c_uint8 * n)()      # zeroed, like the bytearray the loop uses
+        rc = self.lib.moc5_lz_decode(self.h, out, n, nx, ny, order, slot_bits,
+                                     min_match, axis)
+        if rc:
+            self.close()
+            raise ValueError(f"C ROLZ decoder failed ({rc})")
+        data = ctypes.string_at(out, n)
+        self.close()
+        return data
 
     def close(self):
         if self.h is not None:
@@ -1693,6 +1715,10 @@ def decode_lz(stream: bytes, n: int, nx: int, ny: int,
     if adapt:
         lit_mode = 3
     clit = _lit_c_lib() if lit_mode == 3 else None
+    if clit is not None and n and hasattr(clit, "moc5_lz_decode"):
+        # The whole loop in C: same bytes, and no ctypes call per literal.
+        return _CLitDecoder(stream, shifts, adapt).rolz_decode(
+            n, nx, ny, order, slot_bits, min_match, axis)
     dec = _CLitDecoder(stream, shifts, adapt) if clit else RangeDecoder(stream)
     db = dec.bit
     lit = ResidualModel()

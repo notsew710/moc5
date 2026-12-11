@@ -542,6 +542,14 @@ void moc5_shifts(void *h, int shc, int sA1, int sA2, int shm)
  * the ctypes boundary, and a text file makes about 130 000 such crossings.
  */
 
+/* --- the ROLZ decode loop, in C --------------------------------------------
+ * decode_lz in moc5_rc.py is the definition; this mirrors it statement for
+ * statement for literal model 3 (and 4, which is 3 with adaptive counters), the
+ * only modes that use the C literal core.  Without it the decoder does one
+ * Python step per byte and one ctypes call per literal; the stream is the same
+ * either way, so tests.py round-trips both against each other.
+ */
+
 #define LZ_HASH_BITS 18
 #define LZ_HASH_SIZE (1u << LZ_HASH_BITS)
 #define LZ_HASH_MUL 0x9E3779B97F4A7C15ULL
@@ -594,6 +602,148 @@ static inline void find_match(const uint8_t *resid, size_t n, size_t i,
     }
     *best = b;
     *bestj = bj;
+}
+
+#define NCTX_C 16
+
+static inline uint32_t mag_c(uint8_t v)
+{
+    return v < 128 ? v : (uint32_t)(256 - v);
+}
+
+/* context_of in moc5_rc.py: local residual activity, from bytes both sides know. */
+static inline int ctx_of_c(const uint8_t *b, size_t i, int nx, int ny)
+{
+    uint32_t s = 0;
+    if (i % (size_t)nx) s += mag_c(b[i - 1]);
+    if ((i / (size_t)nx) % (size_t)ny) s += mag_c(b[i - (size_t)nx]);
+    return s < NCTX_C - 2 ? (int)s : NCTX_C - 1;
+}
+
+static inline int dec_bit_upd(moc5_t *m, uint16_t *p)
+{
+    int bit = rc_bit_dec(&m->rc, *p);
+    if (bit) *p = (uint16_t)(*p - (*p >> 5));
+    else *p = (uint16_t)(*p + ((2048 - *p) >> 5));
+    return bit;
+}
+
+/* mirrors moc5_rc._decode_len */
+static int dec_len(moc5_t *m, uint16_t *un, uint16_t *lb, int tag, int min_match)
+{
+    int nb = 0, v = 0, j, bbase;
+    while (nb < 17 && dec_bit_upd(m, &un[tag * 17 + nb])) nb++;
+    bbase = (tag * 17 + nb) * 16;
+    for (j = 0; j < nb; j++) v = (v << 1) | dec_bit_upd(m, &lb[bbase + j]);
+    return v + min_match;
+}
+
+/* Returns 0 on success, 1 on bad parameters, 2 when memory ran out, 3 when the
+ * stream names a match that is not behind the cursor (a corrupt container). */
+int moc5_lz_decode(void *h, uint8_t *out, size_t n, int nx, int ny,
+                   int order, int slot_bits, int min_match, int axis)
+{
+    moc5_t *m = (moc5_t *)h;
+    const int nslots = 1 << slot_bits;
+    const uint64_t hmask = order >= 8 ? ~0ULL : ((1ULL << (8 * order)) - 1ULL);
+    const uint32_t pmask = (uint32_t)(nslots - 1);
+    uint32_t *slots, *ptr;
+    uint16_t flag[8], unary[2 * 17], lbits[2 * 17 * 16], idx[32];
+    uint64_t hist = 0;
+    size_t i = 0;
+    int tag = 0, k;
+
+    if (order < 1 || order > 8 || slot_bits < 1 || slot_bits > 8) return 1;
+    if (n == 0) return 0;
+    slots = (uint32_t *)calloc((size_t)LZ_HASH_SIZE * (size_t)nslots,
+                               sizeof(uint32_t));
+    ptr = (uint32_t *)calloc(LZ_HASH_SIZE, sizeof(uint32_t));
+    if (!slots || !ptr) {
+        free(slots);
+        free(ptr);
+        return 2;
+    }
+    memset(out, 0, n);          /* the Python decoder starts from bytearray(n) */
+    for (k = 0; k < 8; k++) flag[k] = 1024;
+    for (k = 0; k < 2 * 17; k++) unary[k] = 1024;
+    for (k = 0; k < 2 * 17 * 16; k++) lbits[k] = 1024;
+    for (k = 0; k < 32; k++) idx[k] = 1024;
+
+    while (i < n) {
+        int ctx = ctx_of_c(out, i, nx, ny);
+        int matched = 0;
+        uint32_t h = 0, base = 0;
+
+        if (i >= (size_t)order) {
+            h = (uint32_t)(((hist & hmask) * LZ_HASH_MUL) >> (64 - LZ_HASH_BITS));
+            base = h * (uint32_t)nslots;
+            matched = dec_bit_upd(m, &flag[(tag << 2) | (ctx < 3 ? ctx : 3)]);
+        }
+        if (matched) {
+            int L = dec_len(m, unary, lbits, tag, min_match);
+            int j = 0, b;
+            size_t c, end, p;
+            for (b = 0; b < slot_bits; b++)
+                j = (j << 1) | dec_bit_upd(m, &idx[tag * slot_bits + b]);
+            if (slots[base + (uint32_t)j] == 0) {
+                free(slots);
+                free(ptr);
+                return 3;
+            }
+            c = (size_t)slots[base + (uint32_t)j] - 1;
+            if (c >= i) {
+                free(slots);
+                free(ptr);
+                return 3;
+            }
+            end = i + (size_t)L;
+            if (end > n) end = n;
+            for (p = i; p < end; p++) {
+                out[p] = out[c + (p - i)];
+                if (p >= (size_t)order) {
+                    uint32_t hh = (uint32_t)(((hist & hmask) * LZ_HASH_MUL)
+                                             >> (64 - LZ_HASH_BITS));
+                    uint32_t s = ptr[hh];
+                    slots[(size_t)hh * nslots + s] = (uint32_t)(p + 1);
+                    ptr[hh] = (s + 1) & pmask;
+                }
+                hist = (hist << 8) | out[p];
+            }
+            i = end;
+            tag = 1;
+        } else {
+            int mp = CM3_NONE, grad = CM3_NONE, has2d = 0;
+            uint32_t cx2 = 0;
+            if (i >= (size_t)order) {
+                uint32_t v = slots[(size_t)h * nslots +
+                                   ((ptr[h] + pmask) & pmask)];
+                if (v) {
+                    size_t c = (size_t)v - 1;
+                    if (c < i) mp = out[c];
+                }
+            }
+            if (axis != AXIS_NONE_C && nx > 1 && i > (size_t)nx) {
+                uint32_t a = out[i - 1], b2 = out[i - (size_t)nx];
+                uint32_t c2 = out[i - (size_t)nx - 1], d2 = out[i - (size_t)nx + 1];
+                int g = (int)a + (int)b2 - (int)c2;
+                cx2 = (uint32_t)(((a << 24) | (b2 << 16) | (c2 << 8) | d2) * 0x9E3779B1u);
+                has2d = 1;
+                grad = g < 0 ? 0 : (g > 255 ? 255 : g);
+            }
+            out[i] = (uint8_t)moc5_lit3(m, hist, mp, cx2, has2d, grad, 0);
+            if (i >= (size_t)order) {
+                uint32_t s = ptr[h];
+                slots[(size_t)h * nslots + s] = (uint32_t)(i + 1);
+                ptr[h] = (s + 1) & pmask;
+            }
+            hist = (hist << 8) | out[i];
+            i++;
+            tag = 0;
+        }
+    }
+    free(slots);
+    free(ptr);
+    return 0;
 }
 
 int moc5_lz_encode(void *h, const uint8_t *resid, size_t n, int nx, int ny,

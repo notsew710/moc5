@@ -251,7 +251,10 @@ MOC5 at 0.296 MB/s encoding and 0.374 decoding** over the four compressible file
 0.064 with the Python mode-2 model. That is **1.28× slower than lpaq1 (2007) to encode and parity on
 decode**, and 66× / 79× faster than paq8px instead of 11× / 12×. Per file the decode of the shipped
 container is 0.24 MB/s on `text.bin`, 0.20 on `table.csv`, 0.15 on `raster.bin`, 1.05 on
-`volume3d.bin`, because the literal model runs in C and the ROLZ loop joined it in Part 54. That
+`volume3d.bin`, because the literal model runs in C and the ROLZ loop joined it in Part 54. Part 64
+moved the decode side of that loop into C too: `text.bin` now decodes at 0.768 MB/s with literal
+model 3 (was 0.218) and at 0.863 with model 4 (was 0.220), `table.csv` at 0.608 (was 0.172), and
+the bytes are unchanged, so the 0.24 / 0.20 / 0.15 figures above are run 7 and predate it. That
 run predates Part 54, which moved the whole encode loop into C: the default grid's candidate
 encoding on the corpus is **13 s** now (was 136 s in Part 32, 534 s before it) and size mode is
 138 s (was 402 s). The 0.296 MB/s encode figure is run 7 and has not been re-measured since. `results/opt_results.txt` has the profile, the grid

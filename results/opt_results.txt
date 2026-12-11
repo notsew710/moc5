@@ -275,3 +275,20 @@ PART 63: THE 4.5 s OUTSIDE THE BUCKETS IS rank_predictors
     other deltas 0.32, zlib 0.54) + ~0.4 s contexts/residuals
   tests: python3 tests.py -> 68, OK; site/public/py re-synced (--check passes)
   not measured: large files; the page itself
+
+PART 64: THE ROLZ DECODE LOOP, IN C
+-----------------------------------
+  moc5_lit.c: moc5_lz_decode (literal models 3 and 4), used by decode_lz when present
+  decode of one stream, best of 3, output identical:
+    text.bin   model 3, order 8, 4 slots   0.218 -> 0.768 MB/s  (3.5x)
+    text.bin   model 4 adaptive, order 3   0.220 -> 0.863 MB/s  (3.9x)
+    table.csv  model 3, order 8, 4 slots   0.172 -> 0.608 MB/s  (3.5x)
+    table.csv  model 4 adaptive, order 3   0.207 -> 0.725 MB/s  (3.5x)
+
+  exactness: 60 streams (4 corpus files x 3 geometries x 5 candidates, model 4 included) were
+    decoded by the Part 63 Python loop from a snapshot and by the new C loop; both give the input
+    residual back and agree with each other on all 60.
+  ship_best containers still round-trip (text brotli, table, raster delta+brotli, volume3d
+    delta+lzma, noise stored); corrupt slot -> rc 3 -> ValueError
+  tests: python3 tests.py -> 68, OK; site/public/py re-synced (--check passes)
+  not measured: the page; models 0/1/2 (not on this path, unchanged)

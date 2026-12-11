@@ -4825,3 +4825,34 @@ same length, and it buys nothing on the page, where Pyodide has no threads; it i
 
 Not measured: the ranking on files bigger than the corpus, and the page, whose code is identical
 but was not re-run.
+
+## Part 64 — The decode loop, in C
+
+Encoding has run in C since Part 54 (`moc5_lz_encode`); decoding still ran `decode_lz` one Python
+step per byte, with a ctypes call per literal on top. That is the 0.24 MB/s the README measured, and
+it is the number the page pays every time it verifies a file.
+
+`moc5_lit.c` now has `moc5_lz_decode`, the same loop read backwards: same range decoder, same
+`moc5_lit3`, same flag, length and slot arrays, same hash and slot ring, same match copy and the
+same position updates. It covers literal models 3 and 4, which are the only modes that use the C
+literal core; models 0, 1 and 2 keep the Python loop. `decode_lz` stays the definition of the
+format and is still the reference the tests compare against; it uses the C loop when the symbol is
+in the loaded library, so an old build still decodes.
+
+  decode of one stream, best of 3, same bytes            before      after
+  text.bin   literal model 3, order 8, 4 slots         0.218 MB/s  0.768 MB/s   3.5x
+  text.bin   literal model 4 (adaptive), order 3       0.220 MB/s  0.863 MB/s   3.9x
+  table.csv  literal model 3, order 8, 4 slots         0.172 MB/s  0.608 MB/s   3.5x
+  table.csv  literal model 4 (adaptive), order 3       0.207 MB/s  0.725 MB/s   3.5x
+
+Checked: 60 streams — four corpus files, three geometries (raw, z axis, x axis) and five
+candidates including model 4 — were encoded once and decoded twice, by the Part 63 Python loop (run
+from a snapshot of the previous commit) and by the new C loop. Both return the residual that went
+in, and the two outputs are equal to each other on all 60. The five shipped `ship_best` containers
+still round-trip, and `tests.py` is 68/68. A corrupt stream that names a slot ahead of the cursor
+is still refused: the C loop returns 3 and `rolz_decode` raises ValueError, where the Python loop
+raised "corrupt match reference".
+
+Not measured: the page. Its Python is the same file (`site/public/py` was re-synced) and it decodes
+through the same `decompress_lz`, but it was not re-run, so its new timings are unknown. Also not
+measured: decode speed for literal models 0, 1 and 2, which do not use this loop and are unchanged.

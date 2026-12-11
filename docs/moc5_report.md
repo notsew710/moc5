@@ -4856,3 +4856,51 @@ raised "corrupt match reference".
 Not measured: the page. Its Python is the same file (`site/public/py` was re-synced) and it decodes
 through the same `decompress_lz`, but it was not re-run, so its new timings are unknown. Also not
 measured: decode speed for literal models 0, 1 and 2, which do not use this loop and are unchanged.
+
+## Part 65 — Where the page's time goes, and which lever moves it
+
+Part 64 left the page unmeasured. This Part measures the page's own call — `ship_best(data, 1,
+GRIDS["default"], level=9, jobs=1)` from `site/public/py/engine.py`, then `V.decompress` — on
+8 KiB and 16 KiB slices of `corpus/text.bin`, twice: from the site copy (no C core, which is what
+Pyodide gets) and from the repository modules (native C core loaded). Times are CPython on this
+host; Pyodide is expected to be slower by its own factor, which is not measured here.
+
+  bytes   page path (no C)   with C core   MOC5 candidate   brotli-11   what ships
+  8 192       18.56 s           1.25 s        2 862 B        2 621 B    brotli, 2 639 B
+  16 384      35.46 s           1.86 s        5 132 B        4 831 B    brotli, 4 849 B
+
+Two findings, and the second one matters more than the first.
+
+**The missing C core is the engine's bottleneck.** Of the page's 18.56 s at 8 KiB, 16.71 s is the
+six candidate encodes, which is the pure-Python literal model; ranking is 0.15 s and refinement
+0.00 s. The same call with the native core is 15x faster (19x at 16 KiB). Part 62 said this codec is
+arithmetic-bound, so this is the 120 multiplies per bit being done in Python instead of C, not a
+memory problem.
+
+**But on text the search's answer is thrown away.** Both sizes ship a brotli container: MOC5 comes
+in 241 bytes larger on 8 KiB and 301 bytes larger on 16 KiB, and `ship_best` keeps the smaller. The
+brotli answer costs 0.01 s and 0.02 s to produce, and the page already runs it. So on ordinary text
+the page spends 18.6 s to confirm a decision that 0.01 s had already made. The search is not wasted
+on the files MOC5 wins (it is 24 % under brotli on the raster and 67 % on the volume), but it is
+wasted on text, and text is the common upload.
+
+What would make the page faster, in the order the numbers point:
+
+1. **Try the cheap candidates first and skip the search when one of them is enough.** Deflate-9,
+   brotli-11 and lzma-9 take 0.00 / 0.01 / 0.02 s at 8 KiB and 0.00 / 0.04 / 0.03 s at 32 KiB. If
+   the page asks brotli first, and searches only when the file is one the search can win, the text
+   case goes from 18.6 s to about 0.1 s. This is a policy change, not an optimisation: the rule has
+   to be conservative or it costs bytes on the files MOC5 wins, and picking the rule needs a
+   corpus measurement, which is not done here.
+2. **Ship the C core as a WebAssembly module.** Pyodide can load a wasm32 shared library and ctypes
+   can call it, which is the same interface `_lit_c_lib()` already uses; the engine's remaining work
+   would then run 15-19x faster, as the table shows for the native build. This needs a wasm
+   toolchain at build time (emcc or zig), which this host does not have, so it is not attempted and
+   not claimed.
+3. **Search fewer candidates on the page.** The page runs the six-candidate default grid and each
+   candidate is a full encode, so one candidate instead of six is about 6x less time, at whatever
+   size cost the grid's own numbers give on the file. This is the only option that needs no new
+   build step, and it is worse than options 1 and 2.
+
+Not measured: Pyodide's speed relative to this host; whether a wasm build of `moc5_lit.c` loads and
+runs in Pyodide 0.26.4; the corpus-wide cost of a "skip the search" rule.

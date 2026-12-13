@@ -29,6 +29,16 @@ Every mode is verified to round-trip: `decompress(compress(x)) == x`.
 
 ## Recent changes
 
+- **The page's byte limit is now a measured probe** (Part 70): above 64 KB the page times one
+  candidate over every byte of the file (`engine.probe_file`) and shows it as a probe row, then runs
+  the search only when 4x that time (6x when the table transform runs) fits 120 s. A small slice
+  could not predict the search: a 64 KiB prefix of `corpus/volume3d.bin` took 70.5 s while its whole
+  search took 15.0 s, and a prefix of `corpus3d/voxels.bin` took 0.3 s while its whole file took
+  53.8 s. Measured over seven files, one candidate costs 1.34x to 5.97x less than the full search. On
+  the live page a 256 KB voxel file probed in 22.7 s and searched in 29.6 s to 8 802 B, PASS, where
+  Part 69 refused it; a 158 KB text file was refused after a 65.4 s probe (search estimated 262 s).
+  Removed the `ENGINE_MAX` ceiling and the seconds-per-KB estimate; the page now caps by memory
+  (64 MB), not by bytes.
 - **Full speed test, dead weight out, launcher** (Part 69): all twelve files, twice, decode checked:
   3 206 840 B → 1 126 789 B at 15.2 KB/s encode and 0.44 MB/s decode (C core, 4 vCPU); the page
   path without C is 11.6 KB/s on a voxel slice and 0.54 KB/s on text. Removed `site/public/stream.js`
@@ -353,10 +363,19 @@ has no `/api/*`. It runs the codec itself: Pyodide (CPython in WebAssembly) load
 byte-identical to the engine's. Since Part 68 the engine has one method — the search, a 1-D delta,
 the column-major table transform and the stored form, all filled by MOC's own codec — so the page
 shows one row and one size. Part 69 removed the last block-stream code (`site/public/stream.js` and
-its check), which the page stopped importing in Part 68, and set the ceiling to 64 KB: the page path
-runs at 0.5 KB/s on text here, so a larger file would run for hours. Stop ends the worker, so no
-half-written container is offered. The Save button writes through the browser's save dialog, or
-falls back to a plain download where the dialog is not available. Report Parts 45, 46, 68 and 69.
+its check), which the page stopped importing in Part 68.
+
+Part 70 replaced the fixed 64 KB ceiling with a measured gate. Above 64 KB the page first times one
+candidate over every byte of the file (`engine.probe_file`), shows that probe as its own row with its
+bytes and milliseconds, and runs the search only when 4× the probe time fits 120 s. A small prefix
+probe could not do this job: a 64 KiB prefix of `corpus/volume3d.bin` took 70.5 s here while the whole
+file's search took 15.0 s, and a prefix of `corpus3d/voxels.bin` took 0.3 s while its whole file took
+53.8 s. So the file's own speed decides, not its size. Live on this page: 256 KB of `volume3d.bin`
+probed in 23.0 s and searched in 30.4 s to 8.80 KB, PASS; 158 KB of text was refused after a 65.4 s
+probe, because its search would need about 262 s. The whole file still sits in the tab's memory, so
+the page takes files up to 64 MB. Stop ends the worker, so no half-written container is offered. The
+Save button writes through the browser's save dialog, or falls back to a plain download where the
+dialog is not available. Report Parts 45, 46, 68, 69 and 70.
 
 ## The 3D lab
 

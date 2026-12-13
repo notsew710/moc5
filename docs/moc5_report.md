@@ -5167,3 +5167,95 @@ PASS. `python3 launch.py corpus3d/mesh.obj`: 192 363 B → 18 352 B, 5.96 s, PAS
 
 **Not measured.** Pyodide against this host (the same gap as Parts 66–68). The GitHub workflow has
 not been run: this machine cannot start an Actions job, so its first real run is the owner's.
+
+## Part 70 — the page's 64 KiB limit becomes a measured probe
+
+**The limit was in the wrong unit.** Part 69 stopped the page at 64 KiB because the search is slow in a
+tab. Size is one input to that cost, not the cost itself. On the preview page, with the Part 68 engine
+in Pyodide, a 256 KB voxel file probed in 22.7 s and then finished the whole search in 29.6 s to
+8 802 B, byte-identical. Part 69's page refused it before it started. At the same time the page would
+have started a 64 KB text file that needs about 140 s here. Part 70 removes the ceiling and plans each
+run from a measurement of the file.
+
+**A small slice of the file does not predict the search.** Three probes were measured on this host
+with the page's path (`MOC5_NO_C=1`, `jobs=1`, level 9), against the full `moc_only` run:
+
+| probe | volume3d.bin | voxels.bin | text.bin | cloud.ply |
+| --- | --- | --- | --- | --- |
+| 8 KiB prefix (`runs/probe_scale.py`) | 338 s predicted for a 15 s file (0.04x) | 6.8 s for a 47 s file (6.9x) | 239 s for a 130 s file (0.55x) | 597 s for a 411 s file (0.69x) |
+| 8 KiB in 16-32 chunks spread through the file (`runs/probe_kind.py`) | 295-363 s for 15 s (0.04-0.05x) | 96-134 s for 48 s (0.36-0.50x) | 231-275 s for 134 s (0.47-0.58x) | 625-691 s for 436 s (0.63-0.70x) |
+| 64 KiB prefix (`runs/probe64.py`) | 281 s for 15 s (0.05x) | 164 s for 51 s (0.31x) | not run | not run |
+
+The spread runs both ways by two orders of magnitude, so no slice size and no constant repairs it. The
+reason is in the data: `voxels.bin` starts flat, so its first 16 KiB packs to 33 B and the search learns
+nothing, while the whole file is noisy and costs 53.8 s. `volume3d.bin` goes the other way: its first
+64 KiB is the hard part (70.5 s), and the whole file chooses the delta candidate and finishes in 15.0 s.
+
+**The probe that reads every byte once.** `engine.probe_file` ranks the geometry the search would rank
+(`rank_predictors`) and encodes that geometry's screen candidate once over the whole file
+(`lz_best` with `SCREEN_COMBO`, no refinement). It returns the seconds it took, the bytes that one
+container came to, and whether the search will also run the column-major table transform
+(`moc5_tab.encode`, 28 ms on `table.csv`). Because it reads all the bytes, its seconds follow the
+data's own rate and size. `runs/probe_one.py`, one process at a time:
+
+| file | bytes | rank s | one candidate s | probe s | full search s | factor | full tag |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| corpus/volume3d.bin | 262 144 | 3.94 | 8.44 | 12.37 | 16.60 | 1.34 | delta+search |
+| corpus3d/voxels.bin | 262 144 | 3.01 | 10.75 | 13.76 | 53.78 | 3.91 | search |
+| corpus3d/mesh.obj | 192 363 | 2.55 | 44.33 | 46.88 | 157.96 | 3.37 | search |
+| corpus/raster.bin | 262 144 | 3.45 | 153.24 | 156.69 | 505.08 | 3.22 | delta+search |
+| corpus3d/cloud.ply | 252 119 | 2.38 | 113.94 | 116.31 | 330.36 | 2.84 | search |
+| corpus/table.csv | 157 372 | 2.16 | 36.87 | 39.03 | 233.07 | 5.97 | table |
+| corpus/text.bin | 161 752 | 2.16 | 41.67 | 43.83 | 258.52 | 5.90 | search |
+
+The factor is 1.34-3.91 for the five files without the table transform and 5.90-5.97 for the two that
+run two searches (the table one, and text in this run; text measured 3.0x in two other runs, see below).
+The page uses 4 and 6, the measured maxima rounded up, and never a larger one: a larger factor refuses
+files that fit, and that is the failure the owner reported.
+
+**The rule on the page.** Up to 64 KiB the page runs the search directly. Above it, it times the probe,
+shows it as the first table row (its bytes, its milliseconds, "measured"), and estimates the search at
+`PROBE_FACTOR` times the probe (4, or 6 when the probe reports the table transform). It runs the search
+only when that estimate is at most 120 s. A refused file keeps the probe row on screen and the status
+line gives the three numbers: the bytes read and packed by the probe, its seconds, and the estimated
+seconds for the search. The probe is not counted against the 120 s, because it is the measurement, not
+the job; the run button and Stop work exactly as before, and Stop ends the worker mid-probe.
+
+**What the probe costs.** It is not free, and it is not meant to be: on the measurements above it is
+17 % (`table.csv`) to 75 % (`volume3d.bin`) of the search. A file that will be refused pays that probe
+first — 65.4 s for `text.bin`, 32.0 s for the 64.03 KB CSV on the live page. That cost is the price of
+a number that comes from the file instead of a guess by size.
+
+**Live page, Chromium, on the preview (Part 70 deploys `70-prev-probe-04`).** `?v=` was changed on
+each navigation so nothing came from the cache:
+
+| file | bytes | probe | result | wall from the click |
+| --- | --- | --- | --- | --- |
+| runs/vox32k.bin | 32 768 | none (at or below 64 KiB) | 331 B in 3.3 s, PASS, one row | 5 s |
+| sample.bin (random, page chip) | 2 097 152 | 2.00 MB in 50 ms | stored 2.00 MB in 0.05 s, PASS | 1 s |
+| corpus/volume3d.bin | 262 144 | 12.14 KB in 22.7 s | 8 802 B in 29.6 s, delta+search, PASS | 56 s |
+| corpus/text.bin | 161 752 | 36.61 KB in 65.4 s | refused: search estimated 262 s | 68 s |
+| runs/table70k.csv | 65 565 | 8.04 KB in 32.0 s | refused: 6 x 32.0 = 192 s, table transform | 35 s |
+
+The 256 KB run is the owner's case: the page took the file and finished it in 56 s. Its status line
+promised "about 91 s" for the search (4 x 22.7 s) and the search took 29.6 s, so the estimate errs high,
+as the rounded-up factor intends. The console had one message, a 404 for `favicon.ico`; Pyodide logged
+`Loading lzma` and `Loaded lzma`.
+
+**What was removed, and what the remaining cap is.** The 64 KiB ceiling (`ENGINE_MAX`), the
+`ENGINE_SECONDS_FIXED` / `ENGINE_SECONDS_PER_KB` fit and `engineEstimate` are gone; the probe replaced
+them with a measurement. The page still needs the whole file in the tab and in Pyodide's memory, so a
+64 MB cap (`MEMORY_MAX`) replaces the byte ceiling. Its message is about memory, not speed. The page's
+"text, about 3 MB" test chip became "text, 128 KB": with a probe on every byte, a 3 MB sample would
+spend minutes in the probe before it was refused.
+
+**Checks.** `python3 tests.py`: 73, OK, in 26.7 s. `site/sync_py.py --check` passes. `node --check`
+passes on the page module and the worker. The five live runs in the table above, plus the earlier
+256 KB run on deploy `70-prev-probe-03` (probe 23.0 s, search 30.4 s, 8 802 B, PASS).
+
+**Not measured or not steady.** Pyodide is not compared with this host on the whole corpus; the live
+table is the only Pyodide measurement. This box's wall times move between runs on the same file:
+`text.bin`'s full search reads 130.5 s, 134.2 s and 258.5 s in three runs, and its factor was measured
+once, at 5.90x. The factors are trends, and the page's 4 and 6 are the measured maxima. The probe's accuracy on
+a file whose first 64 KiB is unlike the rest of it is not measured beyond `volume3d.bin`, whose probe
+factor (1.34) is the lowest of the seven.

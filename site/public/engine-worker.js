@@ -25,12 +25,19 @@ async function boot() {
   return py;
 }
 
+// A probe asks for the plan, not the answer: one candidate over every byte,
+// no container to save (Part 70).
 onmessage = async (event) => {
-  const { id, bytes, fast } = event.data;
+  const { id, bytes, fast, probe } = event.data;
   try {
     if (!booting) booting = boot();
     const py = await booting;
     py.FS.writeFile("/moc5/in.bin", new Uint8Array(bytes));
+    if (probe) {
+      const meta = JSON.parse(py.runPython("engine.probe_file('/moc5/in.bin')"));
+      postMessage({ id, meta });
+      return;
+    }
     const meta = JSON.parse(py.runPython(
       "engine.search_file('/moc5/in.bin', '/moc5/out.moc5', " +
       (fast ? "True" : "False") + ")"));

@@ -520,26 +520,21 @@ if (!DONATE_URL) {
     ? "Stripe test link: no money is taken yet, and this site stores nothing."
     : "The payment runs on Stripe's page in a new tab. This site stores nothing.";
 }
-// The engine keeps the whole file in the tab and in Pyodide's memory, so it has
-// a ceiling; above it the page says so and points at the Python stream CLI.
-// Part 69: the ceiling was 8 MiB, which the estimate turned into about five
-// hours on a slow file; 64 KiB is about two minutes of text and six seconds of
-// a voxel slice on this host.
-const ENGINE_MAX = 64 * 1024;
-// Engine time in the tab, measured in Chromium on the live page on this host
-// before Part 66: 8 KB 27.4 s, 16 KB 50.0 s, 32 KB 88.3 s, 39 KB 99.0 s, a fit
-// of 10.9 s + 2.33 s per KB, for the search.  Part 67 made the page show the
-// cheap result first; Part 68 removed the cheap codecs, so the estimate is the
-// whole call again.  Part 69 measured the same path on this host without the C
-// core: 32 KiB of a voxel slice 2.75 s, 32 KiB of text 59.3 s; the estimate
-// follows the text case, so it warns high for data the search finds quickly.
-const ENGINE_SECONDS_FIXED = 2;
-const ENGINE_SECONDS_PER_KB = 2.4;
-
-function engineEstimate(bytes) {
-  return Math.max(
-    2, Math.round(ENGINE_SECONDS_FIXED + bytes / 1024 * ENGINE_SECONDS_PER_KB));
-}
+// Part 70: the page plans a run from a measured probe, not from a byte limit.
+// The search's cost is a property of the data: on this host a 32 KiB prefix of
+// corpus/volume3d.bin took 28.8 s while the whole 256 KiB took 15.2 s, and a
+// prefix of corpus3d/voxels.bin took 0.3 s while the whole file took 53.8 s.
+// So the page times one candidate over every byte (engine.probe_file), then
+// estimates the search at a multiple of that.  The multiples are the largest
+// ratios measured on the corpus (Part 70: 1.34 to 3.91 without the table
+// transform, 5.97 on table.csv, which the search runs twice), rounded up.
+const ENGINE_FREE = 64 * 1024;          // at or below this, run without a probe
+const MEMORY_MAX = 64 * 1024 * 1024;    // the whole file sits in the tab's memory
+// The probe is the measurement, so it is reported and not counted here: this
+// is the ceiling on the search itself, which is what the visitor waits for.
+const SEARCH_BUDGET = 120;              // seconds for the full search
+const PROBE_FACTOR = 4;                 // full search / probe, no table transform
+const TABLE_FACTOR = 6;                 // full search / probe, table transform
 
 let currentFile = null;
 let stopped = false;
@@ -679,11 +674,14 @@ function makeChips() {
   const textChip = document.createElement("button");
   textChip.className = "chip";
   textChip.type = "button";
-  textChip.textContent = "text, about 3 MB";
+  // Part 70: the page times one candidate over every byte before it refuses a
+  // file, so a 3 MB sample would spend minutes in the probe.  This one is big
+  // enough to show the probe and the refusal.
+  textChip.textContent = "text, 128 KB";
   textChip.addEventListener("click", () => {
     const line = "Omni's Core keeps one block in memory at a time. ";
     let text = "";
-    while (text.length < 3 * 1024 * 1024) text += line;
+    while (text.length < 128 * 1024) text += line;
     const blob = new Blob([text], { type: "text/plain" });
     selectFile(new File([blob], "sample.txt", { type: "text/plain" }));
   });
@@ -728,10 +726,10 @@ $("run").addEventListener("click", async () => {
     setStatus("That file is empty; nothing to compress.", 0);
     return;
   }
-  if (file.size > ENGINE_MAX) {
+  if (file.size > MEMORY_MAX) {
     setStatus(
-      "This page runs the MOC 5.0 engine on files up to " + fmt(ENGINE_MAX) +
-      ". Above that the search is too slow in a tab. The Python engine " +
+      "This page keeps the whole file in the tab's memory, so it takes files " +
+      "up to " + fmt(MEMORY_MAX) + ". Above that the Python engine " +
       "(moc5_stream.py) compresses files in blocks of any size.", 0);
     return;
   }
@@ -779,11 +777,15 @@ function engine() {
   return engineWorker;
 }
 
-function runEngine(bytes, fast) {
+function runEngine(bytes, fast, probe) {
   return new Promise((resolve, reject) => {
     const id = ++engineSeq;
     enginePending.set(id, { resolve, reject });
-    engine().postMessage({ id, bytes, fast: Boolean(fast) });
+    // The probe keeps its copy: the search sends the same bytes again and the
+    // buffer moves into the worker, so at most two copies are ever in the tab.
+    const move = probe ? undefined : [bytes.buffer];
+    engine().postMessage({ id, bytes, fast: Boolean(fast),
+      probe: Boolean(probe) }, move);
   });
 }
 
@@ -795,13 +797,22 @@ const rowHtml = row => {
   return "<tr><td>" + row.name + "</td>" +
     "<td>" + fmt(row.size) + "</td>" +
     "<td>" + row.ms.toFixed(0) + " ms</td>" +
-    "<td class=\"" + (row.verify ? "pass" : "fail") + "\">" +
-    (row.verify ? "PASS" : "FAIL") + "</td></tr>";
+    "<td class=\"" + (row.note ? "" : row.verify ? "pass" : "fail") + "\">" +
+    (row.note || (row.verify ? "PASS" : "FAIL")) + "</td></tr>";
 };
+const rowsHtml = rows => rows.map(rowHtml).join("");
+
+// The probe is a measurement, not a result: one candidate, no saved file.
+const probeRow = meta => ({
+  name: "probe (one candidate, every byte)",
+  size: meta.packed,
+  ms: meta.secs * 1000,
+  note: "measured"
+});
 
 // The result table and the three metrics, for the current container.
 function showEngine(meta, rows) {
-  $("results").innerHTML = rows.map(rowHtml).join("");
+  $("results").innerHTML = rowsHtml(rows);
   $("saved").textContent =
     ((1 - meta.packed / meta.bytes) * 100).toFixed(1) + " %";
   // The search is slow enough that MB/s rounds to 0.0 on these files.
@@ -814,19 +825,58 @@ function showEngine(meta, rows) {
 }
 
 async function engineRun(file) {
-  const input = new Uint8Array(await file.arrayBuffer());
   const started = performance.now();
-  const estimate = engineEstimate(input.length);
+  setStatus("Reading the file into this tab…", 2);
+  const input = new Uint8Array(await file.arrayBuffer());
+  if (stopped) throw new Error("stopped");
+  let probe = null;
+  let estimate = 0;
+  let estimateNote = "";
+  if (input.length > ENGINE_FREE) {
+    setStatus(
+      "Measuring: one candidate over all " + fmt(input.length) + ". This " +
+      "times the data itself, so the page can plan the search. Nothing is " +
+      "written yet.", 4);
+    probe = (await runEngine(input, false, true)).meta;
+    if (stopped) throw new Error("stopped");
+    if (probe.stored) {
+      setStatus(
+        "The probe found nothing for deflate to take out, so the search " +
+        "ships the stored form; that is quick.", 8);
+    } else {
+      const factor = probe.table ? TABLE_FACTOR : PROBE_FACTOR;
+      const searchS = probe.secs * factor;
+      if (searchS > SEARCH_BUDGET) {
+        $("results").innerHTML = rowsHtml([probeRow(probe)]);
+        $("resultbox").style.display = "none";
+        savedBlob = null;
+        $("save").disabled = true;
+        setStatus(
+          "Refused. The probe read all " + fmt(probe.bytes) + " in " +
+          probe.secs.toFixed(1) + " s and packed it to " + fmt(probe.packed) +
+          " with one candidate. At that rate the full search needs about " +
+          Math.round(searchS) + " s, and this page runs the search only up to " +
+          SEARCH_BUDGET + " s. The Python engine (moc5_stream.py) compresses " +
+          "files of any size in blocks.", 0);
+        return;
+      }
+      estimate = Math.max(1, Math.round(searchS));
+      estimateNote = " (probe " + probe.secs.toFixed(1) + " s" +
+        (probe.table ? ", table transform" : "") + ", search about " +
+        estimate + " s)";
+    }
+  }
   setStatus(
     "MOC 5.0 is working: the search, its delta and table transforms, and the " +
-    "stored form. Nothing else is tried. About " + estimate + " s on a file " +
-    "this size; the first run also loads the engine, about 10 MB, once.", 5);
+    "stored form. Nothing else is tried." +
+    (estimate ? " About " + estimate + " s for the search" + estimateNote +
+      "." : "") +
+    " The first run also loads the engine, about 10 MB, once.", 8);
   const ticker = setInterval(() => {
     const secs = Math.round((performance.now() - started) / 1000);
     setStatus(
-      "MOC 5.0 is working — " + secs + " s so far" +
-      (secs > 3 ? " (about " + estimate + " s on a file this size)" : ""),
-      Math.min(90, 5 + 10 * secs));
+      "MOC 5.0 is working — " + secs + " s so far" + estimateNote,
+      Math.min(90, 8 + 10 * secs));
   }, 1000);
   let reply;
   try {
@@ -840,12 +890,13 @@ async function engineRun(file) {
   savedName = file.name + ".moc5";
   $("save").textContent = "Save " + savedName + " (" + fmt(meta.packed) + ")";
   $("save").disabled = false;
-  showEngine(meta, [{
+  const resultRow = {
     name: "MOC 5.0 (engine, " + meta.tag + ")",
     size: meta.packed,
     ms: meta.enc_s * 1000,
     verify: meta.ok
-  }]);
+  };
+  showEngine(meta, probe ? [probeRow(probe), resultRow] : [resultRow]);
   setStatus(
     "Done: " + fmt(meta.bytes) + " → " + fmt(meta.packed) + " in " +
     meta.enc_s.toFixed(1) + " s (" + meta.tag + "). " +
@@ -918,12 +969,16 @@ $("enginenote").textContent =
   "lab server, in WebAssembly through Pyodide, so the sizes match it byte for " +
   "byte. It is the only method here: the search, a 1-D delta of the bytes, a " +
   "column-major table transform and the stored form, every one of them filled " +
-  "by MOC's own codec. No deflate, Brotli or LZMA is tried, so there is one " +
-  "row and one size. A run costs about " + ENGINE_SECONDS_PER_KB + " s per KB " +
-  "in this tab; Stop ends it and nothing half-written is offered for saving. " +
-  "The first run also loads the engine, about 10 MB. Files up to " +
-  fmt(ENGINE_MAX) + " are taken; above that the search is too slow in a tab, " +
-  "and the Python engine (moc5_stream.py) writes blocks of any size.";
+  "by MOC's own codec. No deflate, Brotli or LZMA is tried, so there are one " +
+  "or two rows and one size. Above " + fmt(ENGINE_FREE) + " the page first " +
+  "times one candidate over every byte of your file, then runs the search " +
+  "only when a search at " + PROBE_FACTOR + " times that time (" +
+  TABLE_FACTOR + " when the search also runs on a table transform) fits " +
+  SEARCH_BUDGET + " s; the probe row shows those bytes and seconds. " +
+  "Stop ends the worker and nothing half-written is offered for saving. The " +
+  "first run also loads the engine, about 10 MB. The whole file sits in the " +
+  "tab's memory, so the page takes up to " + fmt(MEMORY_MAX) + "; the Python " +
+  "engine (moc5_stream.py) writes blocks of any size.";
 draw(0);
 </script>
 </body>

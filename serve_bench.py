@@ -156,7 +156,8 @@ def run(data: bytes, grid: str = "default", top: int = 1, jobs: int = 1,
         "skipped": skipped,
         "ok": out == data,
         "tag": tag,
-        "zlib": rivals["zlib"] + M.HEADER.size,
+        "zlib": (None if rivals["zlib"] is None
+                 else rivals["zlib"] + M.HEADER.size),
         "brotli": (None if rivals["brotli"] is None
                    else rivals["brotli"] + M.HEADER.size),
         "lzma": (None if rivals["lzma"] is None

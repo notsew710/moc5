@@ -690,6 +690,13 @@ def incompressible(data: bytes) -> bool:
     A 32 KiB-window LZ with Huffman coding finding no redundancy is a strong
     signal that the ROLZ search finds none either: it would have to beat
     deflate by the 24 header bytes it costs, on data where nothing compressed.
+
+    Part 72 audited this call.  It is the one outside codec a production path
+    still runs, and it is a ruler, not an encoder: it can only skip the search,
+    never write a deflate byte.  A range-coder gate was measured and rejected:
+    the first 64 KiB of corpus3d/cloud.ply is 102 % under the range coder but
+    92.6 % under deflate -1, so the MOC-only gate would skip a search that
+    saves the file.
     """
     return len(data) >= INCOMPRESSIBLE_MIN and len(zlib.compress(data, 1)) >= len(data)
 
@@ -708,6 +715,8 @@ def not_worth_searching(data: bytes, gain: float = FAST_GAIN) -> bool:
     One zlib pass at level 1, about 30 ms on a 4 MiB file, so it is cheap
     enough to run before every fast-mode search.  Only fast mode calls it: the
     default path still searches every file whose bytes deflate can touch.
+
+    Same audit note as `incompressible` (Part 72): a ruler, not an encoder.
     """
     n = len(data)
     return n >= INCOMPRESSIBLE_MIN and len(zlib.compress(data, 1)) > n * (1.0 - gain)

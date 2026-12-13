@@ -30,6 +30,15 @@ Every mode is verified to round-trip: `decompress(compress(x)) == x`.
 
 ## Recent changes
 
+- **Strict isolation audit** (Part 72): nine production entry points ran on six inputs with the
+  comparison choosers replaced by a stub that raises. Every container came out as MOC's own (modes 3,
+  4, 6, stored, or a MOC record in the block stream), and old files still decoded with the rivals
+  blocked (modes 2, 3, 4, 5, 7, 8 and a deflate block stream). A stricter run, with every external
+  encoder raising, fails in two places only: the size gate and the geometry ranker still use deflate
+  level 1 as a ruler. They cannot write a byte, but they decide whether and where MOC searches. A
+  range-coder gate was measured and rejected: the first 64 KB of `corpus3d/cloud.ply` is 102.1 % of its
+  size under the range coder but 92.6 % under deflate -1, so it would skip a search that saves the file.
+  The audit also found and fixed a `None` crash in `serve_bench.run` when a competitor size is missing.
 - **MOC5 is the only encoder that writes a shipped file** (Part 71): `moc5_rc.production` is the
   single production authority (`moc_only` for the search, the range coder for a large file's blocks),
   and the block stream stores a block MOC cannot shrink instead of handing it to deflate. The stream's

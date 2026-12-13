@@ -982,6 +982,80 @@ class ProductionOnlyTests(unittest.TestCase):
             self.assertIn("M.moc_only", fi.read())
 
 
+class IsolationTests(unittest.TestCase):
+    """Part 72: with the bench switched off, every shipped mode is MOC's.
+
+    The audit (`runs/isolation_audit.py`) runs each path with the comparison
+    choosers replaced by a stub that raises.  This keeps a fast version of it in
+    the suite: a container that comes from deflate, Brotli or LZMA fails here.
+    """
+
+    OK_MODES = {3, 4, R.TABLE_MODE, R.DELTA_MODE}
+
+    def setUp(self):
+        import tempfile
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+
+    def path(self, name):
+        return os.path.join(self.tmp.name, name)
+
+    def assert_moc_only(self, blob):
+        if blob[:1] == bytes([V.STORED_TAG]):
+            return "stored"
+        self.assertEqual(blob[:4], R.MAGIC)
+        mode = V.HEADER.unpack_from(blob, 0)[1]
+        self.assertIn(mode, self.OK_MODES)
+        if mode in (R.TABLE_MODE, R.DELTA_MODE):
+            inner = V.HEADER.unpack_from(blob, R.HEADER.size)[1]
+            self.assertIn(inner, self.OK_MODES)
+        return mode
+
+    def test_every_production_entry_ships_moc_or_stored(self):
+        raster = synth_raster(24, 24)
+        table = b"id,value\n" + b"".join(b"%d,%d\n" % (i, i // 3)
+                                          for i in range(200))
+        rng = random.Random(72)
+        random17 = bytes(rng.randrange(256) for _ in range(17 * 1024))
+        for data in (TEXT, raster, table, random17, b""):
+            with self.subTest(bytes=len(data)):
+                for effort in ("search", "fast"):
+                    with mock.patch.object(V, "pick_container",
+                                           side_effect=RuntimeError("chooser")):
+                        blob, _tag = R.production(data, effort)
+                    self.assertEqual(V.decompress(blob), data)
+                    self.assert_moc_only(blob)
+                blob, _tag, _entry = R.moc_only(data)
+                self.assertEqual(V.decompress(blob), data)
+                self.assert_moc_only(blob)
+
+    def test_the_stream_ships_moc_or_stored(self):
+        src, mid = self.path("a"), self.path("a.moc5s")
+        _write(src, TEXT)
+        with mock.patch.object(V, "pick_container",
+                               side_effect=RuntimeError("chooser")):
+            res = S.compress_stream(src, mid, block=4096)
+        self.assertEqual(res["blocks"][S.TAG_DEFLATE], 0)
+        self.assertEqual(res["blocks"][S.TAG_STORED]
+                         + res["blocks"][S.TAG_MOC5], -(-len(TEXT) // 4096))
+
+    def test_the_bench_ships_moc_while_it_measures_the_rivals(self):
+        import serve_bench
+        boom = RuntimeError("chooser")
+        with mock.patch.object(V, "pick_container", side_effect=boom), \
+                mock.patch.object(R, "pick_container", side_effect=boom):
+            res = serve_bench.run(TEXT[:1500], fast=True)
+        self.assert_moc_only(res["container"])
+        self.assertEqual(R.decompress_lz(res["container"]), TEXT[:1500])
+
+    def test_stored_is_the_answer_when_moc_cannot_shrink(self):
+        rng = random.Random(71)
+        data = bytes(rng.randrange(256) for _ in range(17 * 1024))
+        blob, tag = R.production(data, "search")
+        self.assertEqual(tag, "stored")
+        self.assertEqual(blob, bytes([V.STORED_TAG]) + data)
+
+
 class HostileInputTests(unittest.TestCase):
     """Forged containers fail with ValueError, quickly, without huge allocations."""
 

@@ -5359,6 +5359,74 @@ page downloads the smallest container, and printed a results table as if its def
 current; and the chooser test was described as shared by both CLI paths. Those Parts (42, 48, 43) stay as
 they were written, because each records what was true then; Part 71 is where the change is stated.
 
+## Part 72 — strict isolation audit: the file is MOC's, the rulers are not
+
+**Question.** Part 71 made `moc_only` the production encoder. Can an outside codec still write a shipped
+byte, or decide what MOC ships? `runs/isolation_audit.py` answers it in three modes, each running nine
+production entry points (`production` search/fast, `moc_only`, the `moc5_rc.py compress` command,
+`launch.compress`, `moc5_stream.compress_stream`, `serve_bench.run`, the board's `_moc5`, and the page's
+`engine.search`) on six inputs (text, CSV, 1 KB raster, 4.8 KB volume, 17 KiB random so the size gates
+run, empty). The comparison choosers are always replaced by a stub that raises, because the bench may
+use the rivals; the file may not.
+
+| mode | what it does | result |
+| --- | --- | --- |
+| `count` | wraps zlib, bz2, lzma and brotli's encoders and records the call sites | 2 370 calls, all zlib, 0 brotli, 0 lzma |
+| `block` | choosers off, checks every container's mode | **PASS**: 0 path failures, modes 3, 4, 6, stored and stream-tag 2 only |
+| `strict` | the same, and every external encoder raises | **FAIL**: 42 path/input pairs, every one at `moc5_rc.py:701` (the size gate) or `moc5_volume.py:478` (the geometry ranker) |
+
+The stream's default fast effort passes `strict` because it does not run the gate; `--effort search`
+would go through it.
+
+**The shipped bytes are clean.** In `block` mode all nine paths ran on all six inputs, every container
+decoded byte for byte, and the only modes seen were the range coder (3), ROLZ (4), the table transform
+(6), the stored form, and MOC records in the block stream. No deflate (2), Brotli (5) or filter (7)
+container appeared. Old files still open with the rivals switched off: mode 2, 3, 4, 5, 7, 8 and a block
+stream with a deflate record all rebuilt their input, because decoding uses `zlib.decompress`, not
+`zlib.compress`.
+
+**The rulers are not MOC's yet.** `strict` fails in exactly two places, and neither can write a byte:
+
+| site | calls in the audit | what it decides |
+| --- | --- | --- |
+| `moc5_rc.incompressible` (`moc5_rc.py:701`) | 14 | whether the search runs at all; if not, the stored form ships |
+| `moc5_rc.not_worth_searching` (`moc5_rc.py:722`) | 4 | the same, for fast mode and its 10 % bar |
+| `moc5_volume.compress` (`moc5_volume.py:478`), reached from `rank_predictors` | 2 352 | which geometry and axis the search tries first |
+
+All three run deflate at level 1 as a cheap stand-in for "is there structure here?". They change which
+geometry MOC searches and whether MOC searches, so a file's size can depend on them, but they never
+contribute a byte to the container. Pruning (`_geometry_prefix_size`, 128 KiB and up) already uses MOC's
+own `encode_lz`, so it adds no call; the audit's small inputs do not reach it, and a 158 KB search was
+counted separately: 72 ranker calls, one gate call, and no call from pruning, with the same 37 010 B
+container as before.
+
+**A MOC-only gate was tried and rejected, with numbers.** Replacing `zlib.compress(data, 1)` with a
+64 KiB range-coder probe matched the deflate gate on seven of the eight files it was measured on. It
+failed on `corpus3d/cloud.ply`: the first 64 KiB is 102.1 % of its size under the range coder (102.4 %
+with the median predictor) but 92.6 % under deflate -1, so the MOC-only gate would call the file
+incompressible, skip the search, and ship 252 119 B stored where the search finds a smaller container.
+The deflate gate stays, and the docstrings of both gates now say they are rulers, not encoders.
+
+**One bug found.** `serve_bench.run` did `rivals["zlib"] + HEADER.size` without checking for `None`, so a
+missing competitor crashed the bench page; `brotli` was guarded and `lzma` was not. All three are guarded
+now. The audit found it because its stub returns `None` sizes.
+
+**What this does and does not prove.** No production path can put a rival's bytes in a file, and a file
+MOC cannot shrink is stored (one tag byte, no compression). MOC's choice of geometry and its decision to
+skip a search are still made with deflate as the ruler. The next milestone is a MOC-native ranker and
+gate: it changes which geometry the search picks, so it needs a corpus run before it ships, and the
+numbers above are the baseline it must beat.
+
+**Tests.** Four checks in `IsolationTests` (13.1 s): every production entry ships MOC or stored for five
+kinds of input; the stream has no deflate record; `serve_bench.run` ships a MOC container while it
+measures rivals; and incompressible input ships the stored form. The full suite reads 88 tests, OK, in
+177.1 s. The audit script lives in `runs/`, which
+is not committed, so the suite carries the durable version of the check.
+
+**Not measured.** The audit inputs are small; only the 158 KB count above exercises pruning. The ranking
+comparison between deflate and the range coder is one file (`cloud.ply`) and one prefix. No full corpus
+run was made with a MOC-native ranker, because that would change shipped sizes and needs its own part.
+
 **Not measured.** The stream table is the fast effort only; no large file was encoded with
 `--effort search` beyond the 882 KB `slices.bin` block test. The 5 GiB sparse-file figure in Part 45
 was measured with the deflate stream and is not re-measured under MOC-only, so a large file's encode

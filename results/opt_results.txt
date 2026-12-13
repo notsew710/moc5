@@ -441,3 +441,20 @@ PART 71 - MOC5 is the only encoder that writes a shipped file
     compared with a deflate fallback), README (smallest of search/deflate/Brotli, lab page saved
     the smallest container, results table read as current)
   tests: 84, OK, 169.9 s; 10 new checks in ProductionOnlyTests and StreamTests
+PART 72 - strict isolation audit: the file is MOC's, the rulers are not
+  runs/isolation_audit.py, 9 production paths x 6 inputs, comparison choosers stubbed to raise
+    paths: production search/fast, moc_only, moc5_rc compress, launch, stream, serve_bench.run,
+      board._moc5, page engine.search; inputs: text, csv, raster, volume, 17 KiB random, empty
+  count: 2370 calls, all zlib: 2352 rank_predictors (moc5_volume.py:478), 14 incompressible
+    (moc5_rc.py:701), 4 not_worth_searching (moc5_rc.py:722); 0 brotli, 0 lzma
+  block: PASS, 0 path failures, 0 decode failures; modes seen 3, 4, 6, stored, stream tag 2
+    old files decoded with the bench off: mode 2, 3, 4, 5, 7, 8, stream tag 1 deflate, all rebuilt
+  strict (external encoders raise): FAIL, 42 path/input pairs, all at the size gate or the ranker;
+    production fast and moc5_stream still pass (they do not use the gate)
+  158 KB text search counted separately: 72 ranker calls + 1 gate call, no pruning call,
+    37 010 B (same container as before)
+  MOC-only gate tried and rejected: cloud.ply first 64 KiB 102.1% under rc (102.4% median) vs
+    92.6% under deflate -1, so it would skip a search that saves the 252 119 B file
+  bug found: serve_bench.run did rivals['zlib'] + HEADER.size with no None guard (brotli was
+    guarded, lzma was not); all three guarded now
+  tests: 88, OK, 177.1 s; 4 IsolationTests (13.1 s) cover the shipped-byte rule

@@ -5359,6 +5359,12 @@ page downloads the smallest container, and printed a results table as if its def
 current; and the chooser test was described as shared by both CLI paths. Those Parts (42, 48, 43) stay as
 they were written, because each records what was true then; Part 71 is where the change is stated.
 
+**Not measured.** The stream table is the fast effort only; no large file was encoded with
+`--effort search` beyond the 882 KB `slices.bin` block test. The 5 GiB sparse-file figure in Part 45
+was measured with the deflate stream and is not re-measured under MOC-only, so a large file's encode
+rate with the new default is the corpus rate above (0.17 MB/s), not 230 MB/s. The C core would move
+the fast effort only a little: the range coder is Python in both copies.
+
 ## Part 72 — strict isolation audit: the file is MOC's, the rulers are not
 
 **Question.** Part 71 made `moc_only` the production encoder. Can an outside codec still write a shipped
@@ -5427,8 +5433,23 @@ is not committed, so the suite carries the durable version of the check.
 comparison between deflate and the range coder is one file (`cloud.ply`) and one prefix. No full corpus
 run was made with a MOC-native ranker, because that would change shipped sizes and needs its own part.
 
-**Not measured.** The stream table is the fast effort only; no large file was encoded with
-`--effort search` beyond the 882 KB `slices.bin` block test. The 5 GiB sparse-file figure in Part 45
-was measured with the deflate stream and is not re-measured under MOC-only, so a large file's encode
-rate with the new default is the corpus rate above (0.17 MB/s), not 230 MB/s. The C core would move
-the fast effort only a little: the range coder is Python in both copies.
+## Part 73 — the next-generation contract
+
+Part 72 ended with a clear result: the file is MOC's, the rulers are not. This part changes no code. It
+writes down the architecture the next work must fit, so the next change is a choice inside a structure
+instead of another feature.
+
+The contract is `docs/moc5_architecture.md`: five parts (prediction, residual, adaptive context,
+entropy coder, lossless decoder), one production boundary (`moc5_rc.production`), a mode table that
+says which containers production writes and which it only reads, six invariants (round trip, stored
+floor, no rival bytes, backward decode, one definition per context, distrust the header), and the order
+of work. The current files are the reference; a part may be rewritten for speed only when its output
+is byte-identical.
+
+The order of work is one item: remove the two rulers (the size gate and the geometry ranker) with a
+MOC-native score, then measure on the corpus against the Part 71/72 baseline. No new plan or model is
+added before that measurement exists.
+
+**Status.** No code changed, so there is nothing new to measure; the suite still reads 88 tests, OK.
+**Open.** The contract names the target shape; it does not claim the current code already meets it.
+

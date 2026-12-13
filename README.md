@@ -30,6 +30,11 @@ Every mode is verified to round-trip: `decompress(compress(x)) == x`.
 
 ## Recent changes
 
+- **Next-generation contract** (Part 73): [`docs/moc5_architecture.md`](docs/moc5_architecture.md)
+  fixes five parts (one prediction, one residual, one adaptive context, one entropy coder, one
+  decoder), one production boundary (`moc5_rc.production`), the container modes each side may write or
+  only read, and six invariants. It sets one item of work: replace the two deflate rulers, then
+  measure. No code changed.
 - **Strict isolation audit** (Part 72): nine production entry points ran on six inputs with the
   comparison choosers replaced by a stub that raises. Every container came out as MOC's own (modes 3,
   4, 6, stored, or a MOC record in the block stream), and old files still decoded with the rivals
@@ -343,6 +348,7 @@ board/             results browser: leaderboard page + live codec test (stdlib o
 moc5_lab.html      3D lab: load a file, see the volume, sweep it, measure deflate sizes
 lab/index.html     the served lab page: drop a file, run MOC 5.0 against gzip/deflate, download
 site/              the public build: Cloudflare Worker + the browser-only page (Omni's Core)
+docs/moc5_architecture.md  the contract: five parts, one production boundary, the invariants
 docs/moc5_report.md  full write-up: design, measurements, bugs found, next steps
 results/*.txt      raw output of the benchmarks (deflate, ROLZ, speed, codec comparison)
 ```

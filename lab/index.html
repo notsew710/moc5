@@ -902,9 +902,9 @@ $("run").addEventListener("click", async () => {
     const done = rows.filter(
       row => typeof row.size === "number"
     );
-    const best = done.reduce(
-      (a, b) => b.size < a.size ? b : a
-    );
+    // The file you keep is MOC's own container.  GZIP and Deflate are
+    // measured on the same bytes and never chosen (Part 71).
+    const best = rows[0].size === null ? done[0] : rows[0];
     const ratio =
       (1 - best.size / input.length) * 100;
     $("saved").textContent =
@@ -928,10 +928,10 @@ $("run").addEventListener("click", async () => {
     $("download").download =
       currentFile.name + "." + best.ext;
     $("download").textContent =
-      "Download " + best.name + " result";
+      "Download " + best.name + " container";
     $("resultbox").style.display = "block";
     setStatus(
-      "All codecs done; smallest was " + best.name + ".", 100
+      "All codecs done; the saved file is " + best.name + ".", 100
     );
   } catch (error) {
     setStatus("Benchmark error: " + error.message, 0);

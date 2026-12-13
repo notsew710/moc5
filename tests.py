@@ -404,7 +404,8 @@ class BehaviourTests(unittest.TestCase):
     def test_never_expands_past_header_on_random_data(self):
         data = os.urandom(20000)
         limit = len(zlib.compress(data, 9)) + V.HEADER.size
-        self.assertLessEqual(len(V.compress(data, "delta", axis=5)), limit)
+        self.assertLessEqual(len(V.compress(data, "delta", axis=5,
+                                           fallback=True)), limit)
         self.assertLessEqual(len(R.compress_rc(data, R.AXIS_NONE)), limit)
         self.assertLessEqual(len(R.compress_lz(data, R.AXIS_NONE)), limit)
 
@@ -500,7 +501,7 @@ class ChooserTests(unittest.TestCase):
         data = TEXT[:2000]
         real = V.pick_container
         with mock.patch.object(V, "pick_container", wraps=real) as vol:
-            blob = V.compress(data, "delta")
+            blob = V.compress(data, "delta", fallback=True)
         self.assertTrue(vol.called)
         self.assertEqual(V.decompress(blob), data)
         with mock.patch.object(R, "pick_container", wraps=real) as rc:
@@ -627,11 +628,19 @@ class StreamTests(unittest.TestCase):
         res, _ = self.round_trip(rng.randbytes(9000), block=4096)
         self.assertGreater(res["blocks"][S.TAG_STORED], 0)
 
-    def test_stream_moc5_never_loses_to_deflate(self):
+    def test_stream_moc5_never_loses_to_stored(self):
         data = TEXT * 2
-        plain, _ = self.round_trip(data, block=4096, codec="deflate")
-        mixed, _ = self.round_trip(data, block=4096, codec="moc5", moc5_limit=4096)
-        self.assertLessEqual(mixed["packed"], plain["packed"])
+        res, _ = self.round_trip(data, block=4096)
+        self.assertLessEqual(res["packed"], len(data) + 4096)
+
+    def test_stream_default_codec_is_moc_only(self):
+        data = TEXT * 2
+        res, mid = self.round_trip(data, block=4096)
+        self.assertEqual((res["codec"], res["effort"]), ("moc5", "fast"))
+        self.assertTrue(res.get("verified"))
+        tags = {t for t in res["blocks"] if res["blocks"][t]}
+        self.assertLessEqual(tags, {S.TAG_STORED, S.TAG_MOC5})
+        self.assertEqual(_read(mid)[S.HDR.size], S.TAG_MOC5)
 
     def test_stream_rejects_a_damaged_or_short_file(self):
         data = TEXT * 3
@@ -644,7 +653,7 @@ class StreamTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             S.decompress_stream(mid, out)
         bad = bytearray(good)
-        bad[S.HDR.size + S.REC.size + 10] ^= 0xFF  # one byte inside a record
+        bad[S.HDR.size + S.REC.size + 60] ^= 0xFF  # inside the coded body
         _write(mid, bytes(bad))
         with self.assertRaises(ValueError):
             S.decompress_stream(mid, out)
@@ -845,6 +854,117 @@ class LargeInputTests(unittest.TestCase):
             _write(src, data)
             S.compress_stream(src, mid, block=4096)
             self.assertEqual(S.declared_total(mid), len(data))
+
+
+class ProductionOnlyTests(unittest.TestCase):
+    """Part 71: MOC5 is the only encoder that writes a shipped file.
+
+    ZLIB, Brotli and LZMA stay in the comparison bench.  These tests fail if a
+    production path can reach them, and they check the one rule that must hold
+    for every input: decode(encode(F)) == F.
+    """
+
+    def setUp(self):
+        import tempfile
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.dir = self.tmp.name
+
+    def path(self, name):
+        return os.path.join(self.dir, name)
+
+    def kinds(self):
+        """One input of each kind the plan names, small enough for a test."""
+        return {
+            "text": TEXT[:6000],
+            "image": synth_raster(48, 48),
+            "csv": (b"id,value\n" + b"".join(b"%d,%d\n" % (i, i // 3)
+                                            for i in range(300))),
+            "volume": bytes(64) * 40 + bytes(range(256)) * 8,
+            "random": bytes(random.Random(11).randrange(256)
+                            for _ in range(4000)),
+            "empty": b"",
+        }
+
+    def test_every_kind_round_trips_through_the_stream(self):
+        for name, data in self.kinds().items():
+            with self.subTest(kind=name):
+                src, mid, out = (self.path(n) for n in ("a", "a.moc5s", "b"))
+                _write(src, data)
+                res = S.compress_stream(src, mid, block=4096)
+                S.decompress_stream(mid, out)
+                self.assertEqual(_read(out), data)
+                self.assertTrue(res.get("verified"))
+
+    def test_a_large_file_is_moc_or_stored_block_by_block(self):
+        src, mid = self.path("big"), self.path("big.moc5s")
+        _write(src, TEXT * 4)
+        res = S.compress_stream(src, mid, block=8192)
+        self.assertEqual(res["bytes"], len(TEXT) * 4)
+        for tag, count in res["blocks"].items():
+            if count:
+                self.assertIn(tag, (S.TAG_STORED, S.TAG_MOC5))
+        self.assertEqual(res["blocks"][S.TAG_DEFLATE], 0)
+
+    def test_the_stream_cannot_reach_the_comparison_chooser(self):
+        src, mid = self.path("a"), self.path("a.moc5s")
+        _write(src, TEXT[:4000])
+        boom = AssertionError("comparison chooser used")
+        with mock.patch.object(V, "pick_container", side_effect=boom), \
+                mock.patch.object(R, "pick_container", side_effect=boom):
+            S.compress_stream(src, mid, block=4096)
+        S.decompress_stream(mid, self.path("out"))
+        self.assertEqual(_read(self.path("out")), TEXT[:4000])
+
+    def test_the_deflate_codec_is_only_for_the_bench(self):
+        """It still works when named, and a reader still takes old files."""
+        src, mid, out = self.path("a"), self.path("a.moc5s"), self.path("b")
+        _write(src, TEXT[:4000])
+        res = S.compress_stream(src, mid, block=4096, codec="deflate")
+        self.assertGreater(res["blocks"][S.TAG_DEFLATE], 0)
+        S.decompress_stream(mid, out)
+        self.assertEqual(_read(out), TEXT[:4000])
+
+    def test_an_old_deflate_stream_still_decodes(self):
+        import hashlib
+        data = TEXT[:3000]
+        body = zlib.compress(data, 9)
+        raw = (S.HDR.pack(S.MAGIC, 4096, 0)
+               + S.REC.pack(S.TAG_DEFLATE, len(body)) + body
+               + S.TRAILER.pack(S.TAG_END, 0, len(data),
+                                hashlib.sha256(data).digest()))
+        src, out = self.path("old.moc5s"), self.path("old.out")
+        _write(src, raw)
+        S.decompress_stream(src, out)
+        self.assertEqual(_read(out), data)
+
+    def test_the_search_effort_cuts_its_block_to_the_limit(self):
+        src, mid = self.path("a"), self.path("a.moc5s")
+        _write(src, TEXT[:3000])
+        res = S.compress_stream(src, mid, block=1 << 20, effort="search",
+                                moc5_limit=4096)
+        self.assertEqual(res["block"], 4096)
+
+    def test_the_bench_ships_moc_only_and_keeps_rivals_as_numbers(self):
+        import serve_bench
+        data = TEXT[:1500]
+        boom = AssertionError("comparison chooser used")
+        with mock.patch.object(V, "pick_container", side_effect=boom), \
+                mock.patch.object(R, "pick_container", side_effect=boom):
+            res = serve_bench.run(data, fast=True)
+        self.assertEqual(R.decompress_lz(res["container"]), data)
+        mode = V.HEADER.unpack_from(res["container"], 0)[1] \
+            if res["container"][:1] != bytes([V.STORED_TAG]) else None
+        self.assertNotIn(mode, (V.BROTLI_MODE, V.FILTER_MODE))
+        self.assertGreater(res["zlib"], 0)
+        self.assertIn("lzma", res)
+
+    def test_the_page_and_launcher_use_the_production_encoder(self):
+        with open(os.path.join(HERE, "site", "public", "py", "engine.py"),
+                  encoding="utf-8") as fi:
+            self.assertIn("moc_only", fi.read())
+        with open(os.path.join(HERE, "launch.py"), encoding="utf-8") as fi:
+            self.assertIn("M.moc_only", fi.read())
 
 
 class HostileInputTests(unittest.TestCase):

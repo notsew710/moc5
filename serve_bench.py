@@ -46,6 +46,7 @@ from urllib.parse import parse_qs, quote, unquote, urlparse
 
 import moc5_rc as M
 import moc5_stream as S
+import moc5_volume as V
 
 MAX_BYTES = 4 << 20            # ~13 minutes of search at the top end: a demo cap
 READ_TIMEOUT = 120             # a client that stalls mid-body must not hold a thread
@@ -98,25 +99,48 @@ def search_seconds(spend: dict) -> float:
     return total + spend.get(M.PROBE_KEY, 0.0)
 
 
+def competitor_sizes(data: bytes) -> dict:
+    """What the outside compressors make of `data`: comparison numbers only.
+
+    Nothing here can enter a shipped container.  The production path is
+    `moc5_rc.moc_only`, and this function never touches it (Part 71).
+    """
+    out = {"zlib": len(zlib.compress(data, 9))}
+    br = V.brotli_blob(data)
+    out["brotli"] = len(br) if br is not None else None
+    try:
+        import lzma
+        out["lzma"] = len(lzma.compress(data, preset=9 | lzma.PRESET_EXTREME))
+    except (ImportError, MemoryError):
+        out["lzma"] = None
+    return out
+
+
 def run(data: bytes, grid: str = "default", top: int = 1, jobs: int = 1,
         fast: bool = False) -> dict:
     n = len(data)
-    zblob = zlib.compress(data, 9)
+    rivals = competitor_sizes(data)
     spend: dict = {}
     t0 = time.perf_counter()
-    entry = M.lz_best_file(data, top, M.GRIDS[grid], level=9, spend=spend,
-                           jobs=max(1, min(jobs, 8)), fast=fast)[0]
+    # The shipped container is MOC's own codec or the stored form.  Every
+    # outside number below is measured for comparison and goes nowhere near it.
+    blob, tag, entry = M.moc_only(data, top, M.GRIDS[grid], level=9,
+                                  fast=fast, jobs=max(1, min(jobs, 8)),
+                                  spend=spend)
     enc = time.perf_counter() - t0
     skipped = entry is None
-    blob, tag = M.pick_container(data, None if entry is None else entry[0], 9)
-    if tag == M.PICK_SEARCH:
+    if tag in (M.PICK_SEARCH, "delta+search", "table"):
+        # `entry` always describes the plain search over the raw bytes, so the
+        # combo is right for all three tags; the geometry belongs to "search".
         _b, (od, sb, lit, mm), shifts, (ax, gx, gy) = entry
         chosen = f"ROLZ order {od}, {1 << sb} slots, literal model {lit}, min match {mm}"
-        axis = "raw" if ax == M.AXIS_NONE else M.AXES[ax]
-        shape = f"{gx}x{gy}" if gx else "-"
+        if tag != M.PICK_SEARCH:
+            chosen = ("1-D delta, then " if tag == "delta+search" else "table, then ") + chosen
+            ax = None
+        axis = "-" if ax is None else ("raw" if ax == M.AXIS_NONE else M.AXES[ax])
+        shape = f"{gx}x{gy}" if ax is not None and gx else "-"
     else:
-        chosen = (f"brotli q{M.BROTLI_QUALITY}" if tag == M.PICK_BROTLI
-                  else tag)
+        chosen = tag
         axis = shape = shifts = None
     t1 = time.perf_counter()
     out = M.decompress_lz(blob)
@@ -139,7 +163,12 @@ def run(data: bytes, grid: str = "default", top: int = 1, jobs: int = 1,
         "fast": fast,
         "skipped": skipped,
         "ok": out == data,
-        "zlib": len(zblob) + M.HEADER.size,
+        "tag": tag,
+        "zlib": rivals["zlib"] + M.HEADER.size,
+        "brotli": (None if rivals["brotli"] is None
+                   else rivals["brotli"] + M.HEADER.size),
+        "lzma": (None if rivals["lzma"] is None
+                 else rivals["lzma"] + M.HEADER.size),
         "container": blob,
     }
 
@@ -169,6 +198,7 @@ def engine_info() -> dict:
     """What the page needs to say whether it is talking to the real engine."""
     return {
         "name": "MOC 5.0",
+        "codec": "moc_only (MOC's own codec or stored; no deflate, Brotli or LZMA)",
         "python": platform.python_version(),
         "workers": M.JOBS,              # CLI default; a request may ask for more
         "grids": {name: sum(len(g) for g in grids)
@@ -252,9 +282,12 @@ host and this file.</p>
 grid. <b>workers</b> splits the candidate encodes over processes and does not change
 the output by a single byte &mdash; on a 2-core host it is worth about 1.3&times;, and on
 inputs under 128 KB it is skipped because the hand-off costs more than it saves.
-A file deflate already handles better falls back to deflate, and the search is
-skipped entirely if deflate -1 finds it incompressible. Numbers are one run on a
-shared host: treat them as the shape of the cost, not a benchmark record.</p>
+The file you download is always MOC's own container or the bytes stored unchanged:
+no block is ever handed to deflate, Brotli or LZMA. Deflate, Brotli and LZMA appear
+here only as outside competitors, so you can see the size MOC ships next to theirs.
+A file whose bytes deflate level 1 cannot shrink skips the search, because MOC's
+search finds nothing there either. Numbers are one run on a shared host: treat them
+as the shape of the cost, not a benchmark record.</p>
 </main>
 <script>
 const drop=document.getElementById('drop'), input=document.getElementById('file'),
@@ -305,7 +338,9 @@ function card(d){
     +row('encode', d.enc_s.toFixed(2)+' s total, of which '+d.search_s.toFixed(2)+' s in the search')
     +row('decode', d.dec_s.toFixed(3)+' s')
     +row('grid / workers', d.grid+' / '+d.jobs)
-    +row('deflate -9 for comparison', fmt(d.zlib)+' B')
+    +row('deflate -9 (competitor)', fmt(d.zlib)+' B')
+    +row('brotli q11 (competitor)', d.brotli?fmt(d.brotli)+' B':'-')
+    +row('lzma -9e (competitor)', d.lzma?fmt(d.lzma)+' B':'-')
     +row('round trip', d.ok?'<span class="ok">byte-identical</span>':'<span class="bad">MISMATCH</span>')
     +'</table></div>';
 }
@@ -414,7 +449,8 @@ class Handler(BaseHTTPRequestHandler):
         back = UPLOAD_DIR / f"{sid}.back"
         try:
             t0 = time.perf_counter()
-            res = S.compress_stream(src, dst, block=STREAM_BLOCK, level=6)
+            res = S.compress_stream(src, dst, block=STREAM_BLOCK, codec="moc5",
+                                    effort=S.EFFORT_FAST, verify=False)
             enc = time.perf_counter() - t0
             t1 = time.perf_counter()
             S.decompress_stream(dst, back)    # the trailer hash covers the input
@@ -431,7 +467,8 @@ class Handler(BaseHTTPRequestHandler):
                 "dec_mbs": total / dec / 1e6 if dec > 0 else 0.0,
                 "block": STREAM_BLOCK,
                 "blocks": {str(k): v for k, v in res["blocks"].items()},
-                "config": f"block stream, deflate level 6, {STREAM_BLOCK} byte blocks",
+                "config": (f"block stream, MOC range coder, {res['block']} "
+                           "byte blocks"),
                 "ok": True,
                 "name": name + ".moc5s",
                 "download": "/api/download?" + f"sid={sid}&name={quote(name + '.moc5s')}",

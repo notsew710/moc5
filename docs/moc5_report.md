@@ -5259,3 +5259,92 @@ table is the only Pyodide measurement. This box's wall times move between runs o
 once, at 5.90x. The factors are trends, and the page's 4 and 6 are the measured maxima. The probe's accuracy on
 a file whose first 64 KiB is unlike the rest of it is not measured beyond `volume3d.bin`, whose probe
 factor (1.34) is the lowest of the seven.
+
+## Part 71 — MOC5 is the only encoder that writes a shipped file
+
+**The rule.** A file a visitor keeps comes from MOC's own codec or from the stored form. Deflate,
+Brotli and LZMA stay, but only as numbers in the comparison bench. No block and no file is handed to
+another compressor when MOC struggles: the bytes are stored instead. This closes the last path where
+the production output could be deflate or Brotli without saying so.
+
+**One production encoder.** `moc5_rc.production(data, effort)` is now the single authority.
+`effort="search"` runs `moc_only` (the search, the 1-D delta, the table transform, the stored form);
+`effort="fast"` runs the range coder over two geometry choices. Both are MOC's code, both are
+decoded by `decompress_lz`. The page (`engine.py`), `launch.py`, the block stream and the bench page
+all go through it. `moc5_stream.moc_block` compares its answer with the raw block, so a block MOC
+cannot shrink is stored unchanged, and `compress_stream` decodes its own output before it reports
+success (the writer's check, not only the trailer hash).
+
+**What stayed, and why.** `moc5_volume.pick_container`, `moc5_rc.ship_best` and
+`moc5_rc.cheap_best` can still answer with deflate, Brotli or LZMA. They are now marked
+benchmark-only in their docstrings, because the comparison boards need them. `moc5_volume.compress`
+defaults to `fallback=False`, so it no longer hands its result to Brotli or LZMA unless a benchmark
+asks. The reader is unchanged: modes 2, 5 and 7 still decode, and so does an old stream that carries
+deflate blocks (`TAG_DEFLATE`), so a file written by an earlier version still opens.
+
+**The block stream, measured.** `moc5_stream.py` used to default to `deflate`: its `moc5` codec ran
+defflate first and then tried MOC only on blocks under 256 KiB, which on the default 1 MiB block
+meant never. The default is now `codec="moc5"`, and every block is MOC's own codec. Same writer,
+same 1 MiB blocks, `MOC5_NO_C=1` on this host (no C core), encode only, no verify:
+
+| file | bytes | deflate stream | s | MOC-only fast | s | vs deflate |
+| --- | --- | --- | --- | --- | --- | --- |
+| `corpus/text.bin` | 161 752 | 43 985 | 0.0 | 90 856 | 0.9 | +106.6 % |
+| `corpus/table.csv` | 157 372 | 42 959 | 0.0 | 97 847 | 0.9 | +127.8 % |
+| `corpus/volume3d.bin` | 262 144 | 74 282 | 0.0 | 48 977 | 0.8 | −34.1 % |
+| `corpus/raster.bin` | 262 144 | 180 568 | 0.0 | 134 883 | 1.6 | −25.3 % |
+| `corpus/noise.bin` | 200 000 | 200 065 | 1.6 | 200 065 | 1.6 | 0.0 % |
+| `corpus3d/voxels.bin` | 262 144 | 35 321 | 0.5 | 28 064 | 0.5 | −20.5 % |
+| `corpus3d/slices.bin` | 884 736 | 441 855 | 0.1 | 621 637 | 5.9 | +40.7 % |
+| **total** | **2 190 292** | **1 019 035** | | **1 222 329** | **13 s** | **+19.9 %** |
+
+So the MOC-only block stream is 19.9 % larger than the deflate stream it replaces, and it encodes at
+about 0.17 MB/s instead of about 44 MB/s. That is the price of the rule, not a measurement error: on
+photo-like and volume data MOC wins by 20–34 %, on text and tables it loses by 2×. A large text file
+is therefore bigger than before. The old path is still there as `--codec deflate`, for the bench and
+for a reader to reproduce the numbers above.
+
+**Why the range coder and not the search.** The search is what makes MOC good on text (37 010 B on
+`text.bin`, 16 % under deflate) and unbeatable on a table (166 B), but its cost is minutes per MiB.
+Whole-file `moc_only` on this host, no C core:
+
+| file | bytes | MOC-only search | s | zlib -9 for reference |
+| --- | --- | --- | --- | --- |
+| `corpus/text.bin` | 161 752 | 37 010 (search) | 140.1 | 43 920 |
+| `corpus/table.csv` | 157 372 | 166 (table) | 198.1 | 42 894 |
+| `corpus/volume3d.bin` | 262 144 | 9 012 (delta+search) | 19.0 | 74 217 |
+
+The job was stopped after these three: `raster.bin` was still in its search after about 4.8 minutes.
+For scale, 140 s for 158 KiB is about 15 minutes per MiB, so the stream's `--effort search` cuts its
+blocks to `--moc5-limit` (256 KiB) and is meant for small inputs, not for a large file. The range
+coder's two geometry choices come from the same measurement: raw bytes win on text (90 791 vs
+137 422 for the median predictor), `table.csv` (97 782 vs 109 620) and `voxels.bin` (27 999 vs
+33 848), while the median predictor wins on `volume3d.bin` (48 912 vs 90 815) and `raster.bin`
+(134 818 vs 215 597). `slices.bin` keeps raw (621 572 vs 794 749). So both are tried and the smaller
+one ships.
+
+**The bench keeps its rivals.** `serve_bench.py` now ships `moc_only` and reports deflate, Brotli q11
+and LZMA -9e as separate numbers (`zlib`, `brotli`, `lzma` in the JSON, three "competitor" rows on
+the page). Those numbers never enter a container. The large-file endpoint uses the MOC-only stream.
+
+**The lab page.** `lab/index.html` used to download the smallest row, which could be GZIP or
+Deflate. It now shows those rows as competitors and saves MOC's container instead
+(`Download MOC 5.0 container`, `.moc5`). Live on the preview, a 300-byte text slice gave MOC 203 B,
+GZIP 200 B and Deflate 188 B, and the button offered `t2k71.bin.moc5`, not the smaller Deflate file.
+On `/simple` the same bytes gave 203 B with "deflate -9 (competitor) 213 B", "brotli q11
+(competitor) 222 B" and "lzma -9e (competitor) 288 B", and the round trip read byte-identical.
+
+**Tests.** Eight new checks in `ProductionOnlyTests`: one input of each kind the plan names (text,
+image, CSV, volume, random, empty) round-trips through the stream; a 50 KB file is MOC or stored,
+block by block; the comparison chooser raises if the stream or the bench calls it; `codec="deflate"`
+still works when named; an old deflate stream still decodes; `--effort search` cuts its block to the
+limit; and the page and the launcher use the production encoder. Two more in `StreamTests`: the
+default codec is `moc5`/`fast` and the first record is MOC, and the MOC stream never grows past the
+stored size. `python3 tests.py` reads 82 tests, OK, in 204.7 s (234.4 s while a second CPU-heavy job
+ran).
+
+**Not measured.** The stream table is the fast effort only; no large file was encoded with
+`--effort search` beyond the 882 KB `slices.bin` block test. The 5 GiB sparse-file figure in Part 45
+was measured with the deflate stream and is not re-measured under MOC-only, so a large file's encode
+rate with the new default is the corpus rate above (0.17 MB/s), not 230 MB/s. The C core would move
+the fast effort only a little: the range coder is Python in both copies.

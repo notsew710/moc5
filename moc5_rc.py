@@ -113,9 +113,17 @@ TOP = 1 << 24
 MASK32 = 0xFFFFFFFF
 
 # Container mode 5 (a bare Brotli payload, Part 42) lives in moc5_volume.py with
-# the one chooser, pick_container, that every CLI path uses (Part 43).  Quality
-# 11 is Brotli's smallest setting and its slowest: about 0.7 MB/s on this host.
+# pick_container, the comparison chooser.  Since Part 71 it is benchmark-only:
+# the production encoder is moc_only below, and nothing it ships can come from
+# deflate, Brotli or LZMA.  Quality 11 is Brotli's smallest setting and its
+# slowest: about 0.7 MB/s on this host.
 AXIS_NONE = 255          # container value for "no prediction, code raw bytes"
+
+# The range coder's geometry choices for one production block, cheap first:
+# raw bytes and the median predictor.  Measured on the corpus (Part 71): raw
+# wins on text, table and voxels, the median predictor on volume and raster, so
+# both are tried and the smaller one ships.
+PROD_RC_AXES = (AXIS_NONE, 4)
 
 HASH_BITS = 20
 HASH_SIZE = 1 << HASH_BITS
@@ -2221,7 +2229,12 @@ def _delta_hint(data: bytes) -> bool:
 
 def moc_only(data: bytes, top: int = 1, grids=None, level: int = 9,
              fast: bool = False, jobs: int | None = None, **kw):
-    """The smallest container MOC makes by itself: no deflate, Brotli or LZMA.
+    """The production encoder: the smallest container MOC makes by itself.
+
+    This is the one function a shipped file comes from (Part 71): the page, the
+    launcher and the block stream all call it or the range coder it sits on.
+    It cannot call deflate, Brotli or LZMA, so no file is ever handed off to
+    another compressor when MOC struggles.
 
     Candidates: the search over the bytes, the search over a narrow 1-D delta
     of them (only from 64 KiB up, and only when `_delta_hint` says the delta
@@ -2258,8 +2271,37 @@ def moc_only(data: bytes, top: int = 1, grids=None, level: int = 9,
     return best, tag, entry
 
 
+def production(data: bytes, effort: str = "search", top: int = 1, grids=None,
+               level: int = 9, fast: bool = False,
+               jobs: int | None = None) -> tuple[bytes, str]:
+    """The one encoder a shipped file comes from (Part 71).
+
+    `effort` "search" runs `moc_only`: the full search, the 1-D delta, the table
+    transform, the stored form.  "fast" runs the range coder over
+    `PROD_RC_AXES`, about a second per MiB, which is what a large file can pay.
+    Both are MOC's own codec.  Nothing here can reach deflate, Brotli or LZMA,
+    so a file MOC cannot shrink is stored, never handed to another compressor.
+    Returns (blob, tag).
+    """
+    if effort == "fast":
+        best = None
+        for axis in PROD_RC_AXES:
+            blob = compress_rc(data, axis, fallback=False)
+            if best is None or len(blob) < len(best):
+                best = blob
+        return best, "range coder"
+    blob, tag, _entry = moc_only(data, top, grids, level=level, fast=fast,
+                                jobs=jobs)
+    return blob, tag
+
+
 def cheap_best(data: bytes, level: int = 9) -> tuple[bytes, str]:
-    """The best container that needs no search: every cheap candidate.
+    """Comparison path: the best cheap container, competitors included.
+
+    Benchmark only: `pick_container` may answer with deflate, Brotli or LZMA, so
+    nothing a user keeps should come from here (Part 71).  Production is
+    `moc_only`.
+
 
     Same candidates `pick_container` offers (deflate, Brotli, stored, the delta
     and column filters) plus the column-major table transform, which also runs
@@ -2279,7 +2321,12 @@ def cheap_best(data: bytes, level: int = 9) -> tuple[bytes, str]:
 
 def ship_best(data: bytes, top: int = 1, grids=None, level: int = 9,
               fast: bool = False, jobs: int | None = None, **kw):
-    """The container a CLI or page ships for `data`, and how it was chosen.
+    """Comparison path: the smallest of MOC and the outside compressors.
+
+    Benchmark only.  It can ship deflate, Brotli or LZMA through
+    `pick_container`, which is exactly what a production file must not do, so it
+    stays for the comparison boards and never for a user's download (Part 71).
+
 
     Candidates: the search over `data`, deflate, brotli (when installed), the
     stored form, and, for rectangular comma-separated text, the search over its

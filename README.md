@@ -16,7 +16,7 @@ file bytes
 predictor:  x | y | z | avg | median | per-1KiB-block adaptive      → residual stream
    │
    ▼
-coder:      deflate (level 9)                     ← baseline / fallback
+coder:      deflate (level 9)                     ← comparison only (Part 71)
             range coder + local-activity context  ← layer 1
             + order-N context prediction          ← layer 2
             + ROLZ match tokens (len, candidate)   ← layer 3
@@ -29,6 +29,16 @@ Every mode is verified to round-trip: `decompress(compress(x)) == x`.
 
 ## Recent changes
 
+- **MOC5 is the only encoder that writes a shipped file** (Part 71): `moc5_rc.production` is the
+  single production authority (`moc_only` for the search, the range coder for a large file's blocks),
+  and the block stream stores a block MOC cannot shrink instead of handing it to deflate. The stream's
+  default codec is now `moc5`; `--codec deflate` still exists for the bench. On the corpus at 1 MiB
+  blocks the MOC-only stream is 19.9 % larger than the old deflate stream (1222 329 vs 1019 035 B),
+  because text costs +106.6 % and a CSV +127.8 %, while volume3d saves 34.1 %, a raster 25.3 % and
+  voxels 20.5 %. Brotli, LZMA and deflate now appear only as competitor numbers in `serve_bench.py`;
+  `pick_container`, `ship_best` and `cheap_best` are marked benchmark-only. The lab page still shows
+  GZIP and Deflate, but its download button now saves MOC's container, not the smallest row. A reader
+  still decodes the old deflate containers and streams.
 - **The page's byte limit is now a measured probe** (Part 70): above 64 KB the page times one
   candidate over every byte of the file (`engine.probe_file`) and shows it as a probe row, then runs
   the search only when 4x that time (6x when the table transform runs) fits 120 s. A small slice
@@ -188,10 +198,12 @@ container straight to a file you choose when the browser allows it (Chrome, Edge
 200 GB needs 200 GB of disk and about two hours of browser deflate, not memory. Firefox and Safari keep
 the old in-tab path and its 512 MiB stop.
 
-That choice is one function, `moc5_volume.pick_container`, and every path calls it: `moc5_volume.py
-compress`, `moc5_rc.py compress` and the lab page. So the two CLI commands never disagree about the
-container for the same bytes (Part 43). `moc5_volume.py decompress` also reads ROLZ and Brotli files now,
-so either command can decode what the other writes.
+That choice was one function, `moc5_volume.pick_container`, until Part 68/71. It is now the
+**comparison** chooser: it answers with the smallest of deflate, Brotli and LZMA, and the bench uses
+it to measure those codecs against MOC. Production is `moc5_rc.production` / `moc_only`, which
+cannot reach any of them, so a file MOC cannot shrink is stored, never handed off. `moc5_volume.py
+decompress` still reads ROLZ, Brotli and LZMA containers, so either command decodes what the other
+wrote.
 Refinement's 64 KiB screening encodes go to a pool of their own too, 1.4–1.6× on that phase (Part 35),
 and so does the size-grid prefix probe, 1.9–2.0× (Part 39).
 `serve_bench.py --port 8000` serves the lab page at `/` (`lab/index.html`; `/simple` is the plain card

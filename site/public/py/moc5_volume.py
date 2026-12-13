@@ -447,8 +447,15 @@ def compress(
     nx: int | None = None,
     ny: int | None = None,
     level: int = 9,
-    fallback: bool = True,
+    fallback: bool = False,
 ) -> bytes:
+    """A volumetric container: a 3-D predictor, then deflate.
+
+    Comparison path, not production: the bytes go through deflate.  The
+    production encoder is `moc5_rc.moc_only`.  `fallback` defaults to False so
+    this function never quietly hands the result to Brotli or LZMA; pass True
+    only from a benchmark.
+    """
     n = len(data)
     extra = b""
     if mode == "perm":
@@ -709,15 +716,20 @@ def check_input_size(n: int) -> None:
 
 def pick_container(data: bytes, search: bytes | None = None,
                   level: int = 9) -> tuple[bytes, str]:
-    """The one container choice: every CLI path calls this (Part 43).
+    """The comparison chooser: the smallest of deflate, Brotli and LZMA.
+
+    Benchmark path only.  It exists to measure MOC against the outside
+    compressors, and this module and `moc5_rc.ship_best` are the only callers
+    that may ship their bytes.  Production is `moc5_rc.moc_only`, which never
+    calls this function (Part 71).
 
     Raises ValueError for a file a single container cannot describe; the
     caller then has the block stream to fall back on.
 
     The candidates are the search's own container, a plain deflate container
     and, when the brotli module is installed, Brotli at quality 11.  The
-    smallest ships, so the container is never larger than deflate or Brotli
-    alone.  Returns (blob, tag) with tag in ("search", "deflate", "brotli").
+    smallest ships.  Returns (blob, tag) with tag in ("search", "deflate",
+    "brotli").
     """
     check_input_size(len(data))
     best, tag = deflate_blob(data, level), PICK_DEFLATE

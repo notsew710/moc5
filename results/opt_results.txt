@@ -405,3 +405,33 @@ PART 70 - the page's 64 KiB limit becomes a measured probe
   checks: python3 tests.py -> 73, OK (26.7 s); sync_py --check OK; node --check OK (page, worker)
   not measured: Pyodide against this host on the corpus; box wall times move (text full 130.5 /
     134.2 / 258.5 s in three runs)
+PART 71 - MOC5 is the only encoder that writes a shipped file
+  one authority: moc5_rc.production(data, effort): search -> moc_only, fast -> range coder
+    page (engine.py), launch.py, moc5_stream and serve_bench all use it; nothing can reach
+    deflate, Brotli or LZMA; a block MOC cannot shrink is stored
+  benchmark only and marked so: pick_container, ship_best, cheap_best; moc5_volume.compress
+    fallback now False; the reader still decodes modes 2/5/7 and old TAG_DEFLATE streams
+  stream default codec deflate -> moc5; --codec deflate kept for the bench; writer verifies
+  runs/stream71.py, 1 MiB blocks, this host, no C core:
+    text.bin    161752  deflate 43985 -> MOC 90856   +106.6%
+    table.csv   157372  deflate 42959 -> MOC 97847   +127.8%
+    volume3d    262144  deflate 74282 -> MOC 48977    -34.1%
+    raster.bin  262144  deflate 180568 -> MOC 134883  -25.3%
+    noise.bin   200000  deflate 200065 -> MOC 200065    0.0% (stored both)
+    voxels.bin  262144  deflate 35321 -> MOC 28064     -20.5%
+    slices.bin  884736  deflate 441855 -> MOC 621637   +40.7%
+    total      2190292  deflate 1019035 -> MOC 1222329 +19.9%, 13 s (0.17 MB/s)
+  runs/moconly_bench.py search (whole file, no C core):
+    text.bin   161752 -> 37010 search      140.1 s  (zlib 43920)
+    table.csv  157372 -> 166 table          198.1 s  (zlib 42894)
+    volume3d   262144 -> 9012 delta+search  19.0 s  (zlib 74217)
+    raster.bin still running after 4.8 min, job stopped
+  range coder picks raw or median, whichever is smaller: text 90791 vs 137422, table 97782 vs
+    109620, voxels 27999 vs 33848; volume 48912 vs 90815, raster 134818 vs 215597, slices
+    621572 vs 794749
+  serve_bench ships moc_only; deflate / brotli q11 / lzma -9e are competitor numbers only
+    /simple live: 300 B -> MOC 203 B, deflate 213, brotli 222, lzma 288, byte-identical
+  lab/index.html download is MOC's container, not the smallest row: live 300 B -> MOC 203 B,
+    GZIP 200 B, Deflate 188 B, and the button offered t2k71.bin.moc5
+  tests: 82, OK, 234.4 s under a second CPU-heavy job; 10 new checks in ProductionOnlyTests and
+    StreamTests

@@ -4,10 +4,11 @@
     python3 serve_bench.py --port 8000
 
 Nothing here is part of the codec.  The page POSTs the raw bytes, this process
-runs the same pipeline `compress` runs (ranked geometry + raw bytes, one grid),
-decodes the container it would ship, and answers with the measurements: packed
-and unpacked size, encode and decode seconds, MB/s, the winning configuration,
-and whether the round trip matched.
+runs `moc_only`, the production encoder (Part 71), decodes the container it
+would ship, and answers with the measurements: packed and unpacked size,
+encode and decode seconds, MB/s, the winning configuration, and whether the
+round trip matched.  Deflate, Brotli and LZMA are measured on the same bytes as
+separate competitor numbers and never enter the container.
 
 `/` serves `lab/index.html` (the 3D lab page) when it is present, `/simple` the
 single-page benchmark built into this file, and `/api/engine` reports what the
@@ -26,10 +27,11 @@ Bigger files take a second path, the one the lab page uses above 4 MiB:
     POST /api/stream?sid=<32 hex>&name=...  compress that upload, reply JSON
     GET  /api/download?sid=<32 hex>&name=...  stream the container to the client
 
-The stream endpoint runs `moc5_stream.compress_stream` (1 MiB blocks, deflate
-per block), decodes the result to check the trailer hash, and answers with the
-measurements and a download link.  The download sends the file in 256 KiB
-writes, so neither the server nor the browser holds the whole file in memory.
+The stream endpoint runs `moc5_stream.compress_stream` (1 MiB blocks, MOC's
+range coder per block), decodes the result to check the trailer hash, and
+answers with the measurements and a download link.  The download sends the file
+in 256 KiB writes, so neither the server nor the browser holds the whole file in
+memory.
 Finished containers and abandoned uploads are deleted after an hour.
 """
 from __future__ import annotations
@@ -91,14 +93,6 @@ def clean_uploads(now: float | None = None, keep: float = UPLOAD_KEEP) -> int:
     return gone
 
 
-def search_seconds(spend: dict) -> float:
-    """Everything the search spent: candidate encodes, refinement, probe, pool."""
-    total = sum(dt for key, dt in spend.items()
-                if isinstance(key, tuple)
-                and (len(key) == 4 or key[0] in (M.REFINE_KEY, M.PAR_KEY)))
-    return total + spend.get(M.PROBE_KEY, 0.0)
-
-
 def competitor_sizes(data: bytes) -> dict:
     """What the outside compressors make of `data`: comparison numbers only.
 
@@ -120,13 +114,11 @@ def run(data: bytes, grid: str = "default", top: int = 1, jobs: int = 1,
         fast: bool = False) -> dict:
     n = len(data)
     rivals = competitor_sizes(data)
-    spend: dict = {}
     t0 = time.perf_counter()
     # The shipped container is MOC's own codec or the stored form.  Every
     # outside number below is measured for comparison and goes nowhere near it.
     blob, tag, entry = M.moc_only(data, top, M.GRIDS[grid], level=9,
-                                  fast=fast, jobs=max(1, min(jobs, 8)),
-                                  spend=spend)
+                                  fast=fast, jobs=max(1, min(jobs, 8)))
     enc = time.perf_counter() - t0
     skipped = entry is None
     if tag in (M.PICK_SEARCH, "delta+search", "table"):
@@ -153,7 +145,7 @@ def run(data: bytes, grid: str = "default", top: int = 1, jobs: int = 1,
         "enc_mbs": n / enc / 1e6 if enc > 0 else 0.0,
         "dec_s": dec,
         "dec_mbs": n / dec / 1e6 if dec > 0 else 0.0,
-        "search_s": search_seconds(spend),
+        "search_s": enc,          # moc_only is the search; there is no other step
         "config": chosen,
         "axis": axis,
         "shape": shape,
@@ -335,7 +327,7 @@ function card(d){
     +row('container', d.config)
     +row('axis / shape', (d.axis||'-')+' / '+(d.shape||'-'))
     +row('shifts', d.shifts||'-')
-    +row('encode', d.enc_s.toFixed(2)+' s total, of which '+d.search_s.toFixed(2)+' s in the search')
+    +row('encode', d.enc_s.toFixed(2)+' s')
     +row('decode', d.dec_s.toFixed(3)+' s')
     +row('grid / workers', d.grid+' / '+d.jobs)
     +row('deflate -9 (competitor)', fmt(d.zlib)+' B')

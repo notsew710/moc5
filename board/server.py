@@ -53,11 +53,15 @@ def _reference_codecs() -> list[str]:
 
 
 def _moc5(data: bytes) -> dict:
-    """The shipped path: default grid, best geometry, deflate when smaller."""
+    """MOC's own codec (Part 71): the production encoder, nothing else.
+
+    The reference codecs are separate rows of this board, so the MOC5 column
+    must not quietly be deflate or Brotli when those are smaller.
+    """
     import moc5_rc as R
 
     t0 = time.perf_counter()
-    blob, tag, entry = R.ship_best(data)
+    blob, tag, entry = R.moc_only(data)
     secs = time.perf_counter() - t0
     chosen = None
     if tag == "search" and entry is not None:
@@ -66,7 +70,8 @@ def _moc5(data: bytes) -> dict:
                   "shifts": list(sh) if lit >= 2 else None,
                   "axis": "raw" if ax == R.AXIS_NONE else R.AXES[ax],
                   "shape": f"{gx}x{gy}"}
-    engine = {"search": "rolz", "table": "table+rolz"}.get(tag, tag)
+    engine = {"search": "rolz", "table": "table+rolz",
+              "delta+search": "delta+rolz", "stored": "stored"}.get(tag, tag)
     ok = R.decompress_lz(blob) == data
     return {"bytes": len(blob), "seconds": secs, "engine": engine,
             "config": chosen, "ok": ok}

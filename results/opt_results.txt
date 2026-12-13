@@ -433,5 +433,11 @@ PART 71 - MOC5 is the only encoder that writes a shipped file
     /simple live: 300 B -> MOC 203 B, deflate 213, brotli 222, lzma 288, byte-identical
   lab/index.html download is MOC's container, not the smallest row: live 300 B -> MOC 203 B,
     GZIP 200 B, Deflate 188 B, and the button offered t2k71.bin.moc5
-  tests: 82, OK, 234.4 s under a second CPU-heavy job; 10 new checks in ProductionOnlyTests and
-    StreamTests
+  review: moc5_rc.py compress called ship_best, so the README quickstart could write deflate or
+    Brotli; it calls moc_only now. board/server.py _moc5 did the same; it calls moc_only now.
+    production() refuses an unknown effort; compress_stream refuses moc5_limit < 1024; the CLI
+    closes its files (ResourceWarning in the test log).
+  stale text fixed: serve_bench (stream was 'deflate per block'), moc5_volume (compress 'always'
+    compared with a deflate fallback), README (smallest of search/deflate/Brotli, lab page saved
+    the smallest container, results table read as current)
+  tests: 84, OK, 169.9 s; 10 new checks in ProductionOnlyTests and StreamTests

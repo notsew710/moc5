@@ -125,6 +125,8 @@ def compress_stream(src, dst, block: int = BLOCK, level: int = 9,
     if block > BLOCK_MAX:
         raise ValueError(f"block size must be at most {BLOCK_MAX} bytes")
     if codec == "moc5" and effort == EFFORT_SEARCH:
+        if moc5_limit < 1024:
+            raise ValueError("moc5_limit must be at least 1024 bytes")
         block = min(block, moc5_limit)     # the search is minutes per MiB
     digest = hashlib.sha256()
     total = 0

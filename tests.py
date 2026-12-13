@@ -495,7 +495,7 @@ class BrotliTests(unittest.TestCase):
 
 
 class ChooserTests(unittest.TestCase):
-    """One chooser, shared by both CLI paths (Part 43)."""
+    """The comparison chooser, used by the bench only since Part 71."""
 
     def test_both_cli_paths_call_the_shared_chooser(self):
         data = TEXT[:2000]
@@ -958,6 +958,21 @@ class ProductionOnlyTests(unittest.TestCase):
         self.assertNotIn(mode, (V.BROTLI_MODE, V.FILTER_MODE))
         self.assertGreater(res["zlib"], 0)
         self.assertIn("lzma", res)
+
+    def test_the_compress_command_writes_moc_only(self):
+        src, dst = self.path("a.bin"), self.path("a.moc5r")
+        data = TEXT[:2000]
+        _write(src, data)
+        R.main(["compress", src, dst])
+        blob = _read(dst)
+        self.assertEqual(R.decompress_lz(blob), data)
+        if blob[:4] == R.MAGIC:
+            mode = V.HEADER.unpack_from(blob, 0)[1]
+            self.assertNotIn(mode, (2, V.BROTLI_MODE, V.FILTER_MODE))
+
+    def test_an_unknown_effort_is_refused(self):
+        with self.assertRaises(ValueError):
+            R.production(TEXT[:100], effort="fastest")
 
     def test_the_page_and_launcher_use_the_production_encoder(self):
         with open(os.path.join(HERE, "site", "public", "py", "engine.py"),

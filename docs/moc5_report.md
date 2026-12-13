@@ -5340,8 +5340,24 @@ block by block; the comparison chooser raises if the stream or the bench calls i
 still works when named; an old deflate stream still decodes; `--effort search` cuts its block to the
 limit; and the page and the launcher use the production encoder. Two more in `StreamTests`: the
 default codec is `moc5`/`fast` and the first record is MOC, and the MOC stream never grows past the
-stored size. `python3 tests.py` reads 82 tests, OK, in 204.7 s (234.4 s while a second CPU-heavy job
+stored size. `python3 tests.py` reads 84 tests, OK, in 169.9 s (204.7 s while a second CPU-heavy job
 ran).
+
+**Review fixes in the same part.** Two production paths still handed bytes to a competitor. The
+README's own quickstart, `python3 moc5_rc.py compress`, called `ship_best`, so it could write deflate or
+Brotli; it calls `moc_only` now. The results board's MOC5 column called the same function, so its "MOC5"
+size could be deflate when deflate was smaller; it calls `moc_only` too, and its docstring says why. The
+review also found three smaller faults: `production()` ran the search for an unknown `effort` instead of
+refusing it, `compress_stream` could write a `moc5_limit` below 1024 bytes that its own reader rejects,
+and the CLI left its files open (the test run printed `ResourceWarning`). All three are fixed, and a new
+test runs the `compress` command and checks the container mode.
+
+The stale text is corrected: `serve_bench.py` said the stream used deflate per block and that `/api/run`
+ran the old pipeline; `moc5_volume.py` said `compress` always compared against a deflate fallback;
+the README said the container was whichever of the search, deflate and Brotli was smallest, that the lab
+page downloads the smallest container, and printed a results table as if its deflate fallback were still
+current; and the chooser test was described as shared by both CLI paths. Those Parts (42, 48, 43) stay as
+they were written, because each records what was true then; Part 71 is where the change is stated.
 
 **Not measured.** The stream table is the fast effort only; no large file was encoded with
 `--effort search` beyond the 882 KB `slices.bin` block test. The 5 GiB sparse-file figure in Part 45

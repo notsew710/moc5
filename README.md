@@ -7,7 +7,8 @@
 
 A research codec. Bytes are laid out as a 3D volume, transformed by a volumetric predictor
 (differencing along x / y / z, a median predictor, or a per-block chosen axis), and then coded
-either by DEFLATE or by an adaptive binary range coder with three model layers:
+by an adaptive binary range coder with three model layers. DEFLATE is kept for comparison and for
+reading old containers; it does not produce a new file (Part 71):
 
 ```
 file bytes
@@ -123,8 +124,9 @@ and serves them as a page: the corpus total, the per-class leaderboard with the 
 row marked, encode/decode speed, and the configuration that shipped for each corpus file. It also
 runs a live test: drop a file (up to 256 KiB) or pick a corpus sample, and it compresses it with
 MOC5's default grid plus every reference codec installed here (zlib, lzma, bzip2, brotli), checks
-each round trip, and shows sizes and times. That is the same code path as
-`python3 moc5_rc.py compress`, so the page cannot disagree with the CLI.
+each round trip, and shows sizes and times. The MOC5 row comes from `moc_only`, the same production
+encoder as `python3 moc5_rc.py compress`, so the page cannot disagree with the CLI; the other rows are
+competitors and cannot enter a MOC5 file (Part 71).
 
 ```bash
 python3 board/server.py --port 3000     # then open http://127.0.0.1:3000
@@ -138,8 +140,9 @@ Nothing is cached or stored: `/api/board` re-parses `results/codec_compare.txt` 
 Corpus: Python stdlib text, a 4 000-row CSV, a 512×512 8-bit raster, a genuine 64³ scalar field,
 and a 200 000-byte file of seeded pseudo-random bytes. The corpus is fully deterministic (`NOISE_SEED` in
 `build_corpus`), so the sizes below replay byte for byte; only the elapsed times vary by host.
-Sizes in bytes, containers include the 24-byte header; every pipeline
-falls back to plain deflate when it would otherwise lose, so nothing expands by more than 24 bytes.
+Sizes in bytes, containers include the 24-byte header. This table is the record of a run before Part
+71, when a pipeline that would lose fell back to plain deflate; today's encoder stores the input
+instead, so nothing expands by more than the one-byte stored tag.
 
 | file | zlib | lzma | pred + deflate | engine (default) | engine (size mode) |
 |---|---|---|---|---|---|
@@ -147,7 +150,7 @@ falls back to plain deflate when it would otherwise lose, so nothing expands by 
 | table.csv | 42 894 | 16 980 | 42 918 | **15 442** | 15 442 |
 | raster.bin | 180 503 | 143 748 | 125 692 | **112 853** | 112 853 |
 | volume3d.bin | 74 217 | 26 556 | 10 654 | **10 089** | **8 303** |
-| noise.bin | 200 071 | 200 072 | 200 095 | 200 095 (falls back) | 200 095 (falls back) |
+| noise.bin | 200 071 | 200 072 | 200 095 | 200 095 (deflate, that run) | 200 095 (deflate, that run) |
 | **total** | 541 605 | 426 544 | 423 303 | **375 489** (11.3 % / 12.0 %) | **373 703** (11.7 % / 12.4 %) |
 
 Two grids: `LZ_COMBOS` (six candidates, what compression ships) and `LZ_COMBOS_SIZE` (twelve);
@@ -169,17 +172,18 @@ search would find there for an answer in about a second. At `?fast=1` the lab pa
 File size is a memory question, not a codec one: `moc5_stream.py` writes independent 1 MiB blocks with a
 sha256 trailer, so the input can be as large as the disk while the process holds one block. Measured on
 1.07 GB of text: 73.1 % smaller at 32.3 MB/s, 22–25 MiB peak RSS, rebuilt byte for byte. That path does not
-search (a few KB/s per block would never finish a large file); `--codec moc5` tries it on blocks up to
-256 KiB.
+search (a few KB/s per block would never finish a large file); the MOC-only stream codes each block with
+MOC's range coder, about a second per MiB, and stores a block MOC cannot shrink (Part 71).
 
-The container now carries Brotli as one more candidate (Part 42): mode 5 is a bare Brotli payload at
-quality 11, and the container is whichever of the search's winner, deflate and Brotli is smallest. Where
-Brotli wins, the container is Brotli plus its 24-byte header, and nothing more. Decoding mode 5 needs the
-`brotli` module; without it the rest of the codec is unchanged. The price is time: every encode that
-reaches the comparison pays about 0.7 MB/s for Brotli quality 11.
+Until Part 71 the container also carried Brotli as one more candidate (Part 42): mode 5 is a bare Brotli
+payload at quality 11, and `pick_container` shipped whichever of the search's winner, deflate, Brotli and
+LZMA was smallest. Mode 5 still decodes, and the bench still measures it, but the production encoder no
+longer writes it: a file MOC cannot shrink is stored. Decoding mode 5 needs the `brotli` module; without
+it the rest of the codec is unchanged. The price is time: every bench encode that reaches the comparison
+pays about 0.7 MB/s for Brotli quality 11.
 
-Since Part 48 the container also tries a reversible filter in front of Brotli or LZMA (mode 7): a byte
-delta, or a grouping by column for tables. A table repeats down a column and Brotli on the raw bytes
+Until Part 71 the comparison chooser also tried a reversible filter in front of Brotli or LZMA (mode 7):
+a byte delta, or a grouping by column for tables. A table repeats down a column and Brotli on the raw bytes
 cannot see that, so the filter is what wins there. Measured against bare Brotli quality 11 on the same
 files: table.csv 7 608 B against 14 599 B, raster.bin 111 555 against 148 342, volume3d.bin 5 048 against
 31 747, voxels.bin 14 082 against 16 575, slices.bin 302 188 against 349 507. On the six files where a
@@ -208,7 +212,8 @@ Refinement's 64 KiB screening encodes go to a pool of their own too, 1.4–1.6×
 and so does the size-grid prefix probe, 1.9–2.0× (Part 39).
 `serve_bench.py --port 8000` serves the lab page at `/` (`lab/index.html`; `/simple` is the plain card
 page from Part 33) where you drop a file of your own, run MOC 5.0 and the browser's gzip/deflate on the
-same bytes, and download the smallest container (Parts 33–36).
+same bytes, and download MOC's container; GZIP and Deflate are competitors on the same bytes (Parts
+33–36, 71).
 After the grid picks a winner, the encoder refines it: the min_match values (2, 4, 5, 7, 8) and order
 neighbours the winning candidate did not carry are screened on a 64 KB prefix, and the one that wins
 that prefix is full-encoded and kept only if the stream is smaller (report Part 31). That is what
@@ -341,8 +346,9 @@ results/*.txt      raw output of the benchmarks (deflate, ROLZ, speed, codec com
 magic "MOC5" | mode | axis | dx dy dz (int16) | n (uint32) | nx (uint32) | ny (uint32)
 ```
 
-`mode` is `0` volumetric sweep, `1` predictor + deflate, `2` plain deflate fallback, `3` predictor
-+ range coder, `4` predictor + range coder with ROLZ / literal model. For mode 4, `axis` is the
+`mode` is `0` volumetric sweep, `1` predictor + deflate, `2` plain deflate (comparison and old
+containers; still read), `3` predictor + range coder, `4` predictor + range coder with ROLZ / literal
+model. For mode 4, `axis` is the
 predictor, `dx` the match context length, `dy` the candidate-set index width, `dz` the literal
 model and minimum match length. `nz` is derived as `ceil(n / (nx·ny))`.
 

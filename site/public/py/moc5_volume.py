@@ -16,13 +16,13 @@ Modes
             med         LOCO-I median predictor on the x/y plane
             adapt       every 1 KiB block picks its own axis (pattern fusion)
 
-compress() always compares its result against a plain deflate fallback (mode
-2) and, when the brotli module is installed, against Brotli quality 11 (mode
-5), so the container can never be larger than either one.  It also tries a
-reversible filter in front of Brotli or LZMA (mode 7): a delta for flat data
-and a column grouping for tables, because a table repeats down a column and
-Brotli on the raw bytes cannot see that.  pick_container() is that one choice,
-and every CLI path uses it.
+This module is the comparison path.  pick_container() measures deflate (mode
+2), Brotli quality 11 (mode 5) and a reversible filter in front of Brotli or
+LZMA (mode 7) against MOC's own container, and the bench uses those numbers,
+but a shipped file no longer comes from here: production is
+`moc5_rc.production` / `moc_only` (Part 71).  compress() defaults to
+`fallback=False` for the same reason, so it cannot hand its result to Brotli
+or LZMA unless a benchmark asks.  Every mode this module writes still decodes.
 
 Container (24 bytes, little endian):
     magic "MOC5"  4 | mode 1 | axis 1 | dx,dy,dz int16 6 | n uint32 4

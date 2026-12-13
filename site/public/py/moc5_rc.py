@@ -2283,6 +2283,8 @@ def production(data: bytes, effort: str = "search", top: int = 1, grids=None,
     so a file MOC cannot shrink is stored, never handed to another compressor.
     Returns (blob, tag).
     """
+    if effort not in ("fast", "search"):
+        raise ValueError(f"unknown effort {effort!r}")
     if effort == "fast":
         best = None
         for axis in PROD_RC_AXES:
@@ -2805,12 +2807,17 @@ def main(argv: list[str]) -> int:
         bench(files, args.level, args.top)
         print(f"\ntotal bench time {time.time() - t0:.1f}s")
     elif args.cmd == "compress":
-        data = open(args.src, "rb").read()
+        with open(args.src, "rb") as fi:
+            data = fi.read()
         grids = GRIDS[args.grid]
-        blob, tag, entry = ship_best(data, args.top, grids, level=args.level,
-                                     fast=getattr(args, "fast", False))
+        # The production encoder: MOC's own codec or the stored form, never
+        # deflate, Brotli or LZMA (Part 71).  `ship_best` stays for the bench.
+        blob, tag, entry = moc_only(data, args.top, grids, level=args.level,
+                                    fast=getattr(args, "fast", False))
         if tag == "table":
             chosen = "column transform (moc5_tab) + search"
+        elif tag == "delta+search":
+            chosen = "1-D delta + search"
         elif tag == PICK_STORED:
             chosen = "stored"
         elif tag != PICK_SEARCH:
@@ -2821,7 +2828,8 @@ def main(argv: list[str]) -> int:
                       f"{'-' if not od else ('raw' if ax == AXIS_NONE else AXES[ax])} "
                       f"{gx or '-'}x{gy or '-'}"
                       + (f" shifts {'/'.join(str(v) for v in sh)}" if lit >= 2 else ""))
-        open(args.dst, "wb").write(blob)
+        with open(args.dst, "wb") as fo:
+            fo.write(blob)
         print(f"{len(data)} -> {len(blob)} bytes "
               f"({100 * (1 - len(blob) / max(1, len(data))):.1f}% smaller) [{chosen}]")
     elif args.cmd == "lzbench":
@@ -2830,9 +2838,11 @@ def main(argv: list[str]) -> int:
         lzbench(files, args.level, args.top, args.grid)
         print(f"\ntotal bench time {time.time() - t0:.1f}s")
     elif args.cmd == "decompress":
-        blob = open(args.src, "rb").read()
+        with open(args.src, "rb") as fi:
+            blob = fi.read()
         out = decompress_lz(blob)
-        open(args.dst, "wb").write(out)
+        with open(args.dst, "wb") as fo:
+            fo.write(out)
         print(f"{len(blob)} -> {len(out)} bytes")
     return 0
 

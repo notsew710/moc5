@@ -1,0 +1,33 @@
+# XcodeGen spec: on a Mac run `brew install xcodegen && xcodegen` in this folder,
+# open MOC5.xcodeproj, set your Team under Signing, pick your iPad, press Run.
+# Not tested here (no Xcode in the cloud workspace); fix-ups may be needed on first build.
+name: MOC5
+options:
+  bundleIdPrefix: com.example
+  deploymentTarget:
+    iOS: "16.0"
+targets:
+  MOC5:
+    type: application
+    platform: iOS
+    sources:
+      - path: MOC5App
+      - path: libmoc5
+        # libmoc5.c #includes moc5_lit.c and moc5_tab.c; compiling them too would duplicate symbols
+        excludes: ["moc5_lit.c", "moc5_tab.c", "moc5cli.c", "Makefile", "test_libmoc5.py"]
+      - path: moc5.h
+        buildPhase: none
+    settings:
+      base:
+        SWIFT_OBJC_BRIDGING_HEADER: MOC5App/MOC5-Bridging-Header.h
+        HEADER_SEARCH_PATHS: ["$(SRCROOT)", "$(SRCROOT)/libmoc5"]
+        OTHER_LDFLAGS: ["-lz"]
+        GCC_OPTIMIZATION_LEVEL: "2"
+        GCC_C_LANGUAGE_STANDARD: gnu99
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad: "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"
+        INFOPLIST_KEY_UIFileSharingEnabled: YES
+        INFOPLIST_KEY_LSSupportsOpeningDocumentsInPlace: YES
+        PRODUCT_BUNDLE_IDENTIFIER: com.example.moc5
+        TARGETED_DEVICE_FAMILY: "2"

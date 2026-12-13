@@ -1,128 +1,149 @@
-# MOC5 architecture — one core, five parts, one boundary
+# MOC5 Universal Architecture
 
-This page fixes the shape of the next generation and maps it to the code that
-already works (commit `4c51014`). It is a contract, not a rewrite: every part
-below exists today and stays where it is. New work plugs in behind these
-interfaces; it does not replace them.
+**One engine. Any file. Lossless.**
 
-## The rule
-
-One file in. One file out. Every compressed byte comes from MOC's own codec,
-or the input is stored unchanged. No outside compressor can write a shipped
-byte, and none may decide what MOC ships.
-
-Measured at Part 72: the shipped bytes meet this rule (nine production entry
-points, six inputs, rivals blocked). Two *rulers* do not yet: the size gate and
-the geometry ranker still score with deflate level 1. Section 6 is the plan for
-them, and it is the only work allowed before new modelling.
-
-## The five parts
-
-| part | job | code today | interface | must not change |
-| --- | --- | --- | --- | --- |
-| 1. Prediction engine | turn the file into a volume and a residual stream | `moc5_volume`: `delta_encode`, `med_encode`, `adaptive_encode`, `scan_order`; `delta1_encode`; `moc5_tab.encode`; `rank_predictors` | `residualise(data, axis, nx, ny) -> (choices, residuals)` | the inverse `restore` matches the forward call byte for byte |
-| 2. Residual engine | decide the stream's shape: raw, 1-D delta, table columns, or a geometry | `moc5_rc`: `residualise`, `restore`, `_delta_hint`, `moc_only`, the `moc5_tab` wrap | `moc_only(data) -> (blob, tag, entry)` | the stored form is always a candidate, so no file grows |
-| 3. Adaptive context engine | model the next bit from what both sides already decoded | `context_of`, `ResidualModel`, `MatchModel`, `LiteralModel`, `LiteralModel2`, `LiteralModel3`, APM and mixer tables | `encode_residuals` / `encode_lz` and their decoders | encoder and decoder share one definition of every context |
-| 4. Entropy coder | turn probabilities into bytes | `RangeEncoder`, `RangeDecoder` (carryless, 32-bit range, 11-bit probabilities) | `bit(probs, idx, bit)`; `bit_p(p, bit)`; `finish()` | the bit order and the update rule; a changed coder is a new container |
-| 5. Lossless decoder | rebuild the file, or refuse it | `decompress_lz`, `moc5_volume.decompress` (mode dispatch), `moc5_stream.decompress_stream` | `decompress(blob) -> bytes` | every mode ever shipped keeps decoding; bad input raises `ValueError`, never loops or over-allocates |
-
-Parts 1 and 2 are the place where the code is least tidy: prediction lives in
-three forms (volumetric in `moc5_volume`, 1-D in `moc5_volume.delta1_*`, table
-in `moc5_tab`). That is allowed — they are three plans of one engine, chosen by
-one function (`moc_only`) — but a new plan must present the same
-`residualise`/`restore` pair and must keep `moc5_tab.encode`'s self-check.
-
-## The flow
+This is the official standard (Part 73). Every future feature fits one of the six systems
+below, and only MOC5's own code may make a production decision or write a shipped byte.
 
 ```
-file bytes
-   │
-   ▼  plan choice: raw | 1-D delta | table columns | geometry (axis, gx, gy)
-   ▼  prediction: residuals + the plan's side bytes
-   ▼  adaptive context: activity, order-N, ROLZ matches, literal models
-   ▼  MOC range coder
-container: 24-byte header + plan + coded stream
+file bytes -> analysis -> transform -> MOC5 coding -> MOC5 container -> exact rebuild
 ```
 
-Decoding is the same path backwards, and the header is the only thing it
-trusts: every length, order and geometry is checked before a table is sized.
+The rule in one sentence: a file that MOC cannot shrink is stored, never handed to another
+compressor. ZLIB, Brotli and LZMA appear only in the bench, where they measure MOC.
+
+## The six systems
+
+| # | system | job | code today |
+| --- | --- | --- | --- |
+| A | universal intake | any bytes, any size; blocks for large files; empty and already-compressed input | `moc5_rc.production`, `moc5_stream`, the CLI and page callers |
+| B | analysis | size, entropy, runs, repeats, neighbour change, "is this worth compressing" | `_delta_hint`, `incompressible`, `not_worth_searching`, `rank_predictors` |
+| C | transformation | raw, 1-D delta, 2-D/3-D MED, directional, table columns | `residualise` / `restore`, `moc5_tab`, `moc5_volume` predictors |
+| D | coding | prediction, adaptive contexts, ROLZ, range coding | `context_of`, `ResidualModel`, `MatchModel`, `LiteralModel` 1–3, `RangeEncoder` |
+| E | container | magic, version, size, block layout, transform ID and parameters, payload, integrity | `moc5_volume.HEADER` (24 B), `moc5_stream` block records |
+| F | decoder | validate, decode, reverse the transform, reassemble, verify | `decompress_lz`, `moc5_volume.decompress`, `decompress_stream` |
+
+## The 3-D arrangement
+
+A block of `n` bytes is a volume `(nx, ny, nz)` with `nz = ceil(n / (nx*ny))` and
+
+```
+x = i mod nx        y = (i // nx) mod ny        z = i // (nx*ny)
+```
+
+`grid_shape` gives a cube; `candidate_shapes` adds strips (32/64/128/256/512/1024 wide) and
+square slabs. The chosen `gx, gy` are in the container header, and the decoder derives `nz`
+from `n`, so the mapping is deterministic and needs no extra bytes. 3-D is a mathematical
+arrangement of bytes; it is not a claim that the file is a real object.
+
+Neighbours used today: left (`-1`), up (`-nx`) and back (`-nx*ny`); the axis-4 MED predictor
+adds the left-up diagonal; axis 3 averages the neighbours that exist; axis 5 picks one of
+those predictors for each 1 KiB block. Axis 2 steps by `nx*ny`, so the third dimension is a
+real stride, not a renamed second. Production does **not** have a directional sweep: the
+permutation in `scan_order` belongs to mode 0, whose container deflate fills.
+
+**Caution, and it is measured:** an arrangement does not make data smaller. The engine must
+score a transform with its own model and keep raw storage when nothing wins. The deflate
+score used today is the exact failure this rule warns about: on `cloud.ply` the range coder
+put the first 64 KiB at 102.1 % while deflate -1 read 92.6 %, so a MOC-only gate would have
+skipped a search that saves the file.
 
 ## The production boundary
 
 One function is the authority:
 
 ```
-moc5_rc.production(data, effort)  ->  (blob, tag)
-     effort="search"  ->  moc_only: search, 1-D delta, table, stored
-     effort="fast"    ->  the range coder over two geometry choices
+moc5_rc.production(data, effort) -> (blob, tag)
+    effort "search" -> moc_only: search, 1-D delta, table, stored
+    effort "fast"   -> the range coder over two geometry choices
 ```
 
-Callers, and only these: `launch.py`, the `moc5_rc.py compress` command,
-`moc5_stream.moc_block`, `site/public/py/engine.py` (the page), `serve_bench.run`
-and `board/server._moc5` (both ship the container they measure).
+It has no codec parameter, so no caller can ask for a rival, and an unknown `effort` raises.
 
-The bench is separate and may call the rivals: `moc5_volume.pick_container`,
-`moc5_rc.ship_best`, `moc5_rc.cheap_best`, `serve_bench.competitor_sizes`, and
-the reference rows of the board. Nothing they return can reach a file: the
-`ProductionOnlyTests` and `IsolationTests` classes fail if it does.
+| entry point | file | reaches |
+| --- | --- | --- |
+| library | `moc5_rc.production` | `moc_only` / range coder |
+| CLI `compress` | `moc5_rc.py` | `production` |
+| launcher | `launch.py` | `production` |
+| block stream | `moc5_stream.moc_block` | `production` |
+| public page | `site/public/py/engine.py` | `production` |
+| bench preview | `serve_bench.run` | `moc_only` for the file, rivals for the columns |
+| board | `board/server.py` `_moc5` | `moc_only` |
+| lab page | `lab/index.html` | the page engine, one MOC container |
 
-## Container modes
+Bench-only and never in a shipped path: `moc5_volume.compress` (modes 0–2, 5, 7),
+`pick_container`, `moc5_rc.ship_best`, `cheap_best`, `serve_bench.competitor_sizes`, the
+board's reference rows. `ProductionOnlyTests` and `IsolationTests` fail if that changes.
 
-| mode | meaning | production writes it | decoder reads it |
+**Gap, and it is Phase 1's first task:** two rulers inside the production search still call
+zlib. 2 352 calls come from `rank_predictors` (which geometry to try), 14 from
+`incompressible` and 4 from `not_worth_searching` (whether to try at all). They decide what
+MOC ships, so under the strict reading of this rule they are not allowed.
+
+## Container
+
+```
+magic "MOC5" | mode u8 | axis u8 | dx i16 | dy i16 | dz i16 | n u32 | gx u32 | gy u32
+```
+
+24 bytes, then the payload. When the plan is `adaptive` (axis 5), one plan byte per 1 KiB
+block follows the header, so modes 3 and 4 carry it too.
+`stored` is a different shape: one `0xFF` tag byte, then the input.
+
+| mode | meaning | production writes | decoder reads |
 | --- | --- | --- | --- |
-| stored tag `0xFF` | one tag byte + the input | yes | yes |
-| 0 | volumetric permutation + deflate | no | yes |
+| `0xFF` | stored | yes | yes |
+| 0 | directional permutation + deflate | no | yes |
 | 1 | predictor + deflate | no | yes |
 | 2 | plain deflate | no | yes |
 | 3 | predictor + range coder | yes | yes |
-| 4 | predictor + ROLZ / literal model | yes | yes |
+| 4 | predictor + ROLZ and literal models | yes | yes |
 | 5 | bare Brotli payload | no | yes |
-| 6 | table transform, MOC inside | yes | yes |
+| 6 | table columns, MOC inside | yes | yes |
 | 7 | filter + Brotli or LZMA | no | yes |
 | 8 | 1-D delta, MOC inside | yes | yes |
 
-A mode byte is a format, not an implementation choice: 0, 1, 2, 5 and 7 stay in
-the decoder so old files open, and they are never written again.
+Missing today, and part of Phase 1: the single-file container has no checksum, no block
+index and no reserved version field; the block stream has both a checksum per block and a
+magic of its own (`MOC5S1\n`). A new field must arrive with an unused mode or a version that
+older decoders reject cleanly, never by changing a byte that existing files rely on.
 
 ## Invariants
 
-These hold today and every future part must keep them:
+1. `D(E(F)) = F` for every input, including empty files and block boundaries.
+2. A container is never larger than the input plus one tag byte.
+3. A shipped container is one of the modes marked "yes"; no rival bytes, ever.
+4. Every mode ever shipped keeps decoding, and so does every stream record.
+5. Encoder and decoder share one definition of every context and every geometry.
+6. The decoder bounds every declared length before it allocates; forged input fails fast.
+7. No file extension and no file-name hint may choose a transform.
 
-1. **Round trip.** `MOC5Decode(MOC5Encode(F)) = F` for every mode and every
-   input, including empty files and files at block boundaries.
-2. **Stored floor.** A MOC5 file is never larger than the input plus one tag
-   byte. No candidate can ship a larger result than the stored form.
-3. **No rival bytes.** A shipped container is one of the modes marked "yes"
-   above; the audit and its tests enforce it.
-4. **Backward decode.** Every mode in the table, and every block-stream record
-   ever written (including a deflate record), still decodes.
-5. **One definition per context.** `context_of` is the only place the residual
-   context formula lives; a second copy is a place for encoder and decoder to
-   disagree. The same holds for every model's context hash.
-6. **Distrust the header.** The decoder bounds every length, order and geometry
-   before it allocates; a forged container fails quickly (`HostileInputTests`).
+## Roadmap, with the real position
+
+| phase | deliverable | position at `e20811a` |
+| --- | --- | --- |
+| 1. Lock the foundation | one production encoder and decoder, no rival in a decision, standard container | shipped bytes already MOC-only (Part 72). Rulers, container integrity and versioning open. **Current work.** |
+| 2. 3-D byte-volume engine | deterministic mapping, X/Y/Z neighbours, 3-D prediction, directional transforms, metadata | mapping, X/Y/Z, MED, avg and per-block adaptive already ship in modes 3/4; the directional permutation (mode 0) is benchmark-only. Open. |
+| 3. Adaptive selection | candidates scored by MOC statistics, the smallest real container wins, raw fallback | four candidates already chosen by real encoded size; the geometry ranker still scores with deflate. Open. |
+| 4. Coding core | better models, contexts, ROLZ, residual coding, less overhead | order-1/5/8 mixing, five literal modes, APM, match model and the C literal core exist; no universal advantage is established. Open. |
+| 5. Large files and streaming | independent blocks, files over memory, index, integrity, partial recovery | 4 MiB blocks with a checksum per block and damage detection exist; no random-access index. Partly open. |
+| 6. Universal optimisation | broad gains, known weak categories, no file-specific compressors | not started. |
+| 7. Commercial release | fixed format, spec, demo, published comparisons, licence | not started. |
 
 ## Order of work
 
-Nothing new is added until step 1 is done and measured.
+1. Give the gate and the ranker a MOC-native score, then measure it on the corpus against
+   the Part 71/72 baseline (text 37 010 B, table 166 B, volume3d 9 012 B). If it loses a byte
+   on any file, it is not done.
+2. Add the container's integrity and version fields behind a new mode, and prove old files
+   still decode.
+3. Move the directional permutation into production mode space, chosen by the new score.
 
-1. **Remove the two rulers.** Give `rank_predictors` and the two size gates a
-   MOC-native score. A range-coder gate was measured and rejected on
-   `corpus3d/cloud.ply` (102.1 % of size against 92.6 % for deflate -1), so this
-   needs a stronger MOC-only test, not the first one that fits.
-2. **Measure it on the corpus.** The baseline is Part 71/72: text 37 010 B,
-   table 166 B, volume3d 9 012 B, and the seven-file stream totals. A new ranker
-   must not lose bytes on any file; if it wins, record the new numbers.
-3. **Only then** a new plan or model, behind the interfaces above, with its own
-   Part and its own measurement.
+Nothing in phase 4 starts before step 1 is measured.
 
-## What "preserve, do not replace" means
+## Preservation
 
-- The files `moc5_rc.py`, `moc5_volume.py` and `moc5_tab.py` are the reference
-  implementation. The next generation grows inside them.
-- A part may be rewritten for speed (the C literal core already is) only if its
-  output is byte-identical. The test for that is `cmp`, not a review.
-- A new container mode may be added; an old one is never repurposed. The mode
-  byte is the compatibility contract.
-- The site copy under `site/public/py/` is the same code, checked by
-  `python3 site/sync_py.py --check`. It is not a second implementation.
+`moc5_rc.py`, `moc5_volume.py` and `moc5_tab.py` are the reference. A part may be rewritten
+for speed (the C literal core already is) only when its output is byte-identical, checked
+with `cmp`. A mode byte is a format, not an implementation choice. `site/public/py/` is the
+same code, kept equal by `python3 site/sync_py.py --check`.

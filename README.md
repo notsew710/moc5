@@ -30,11 +30,12 @@ Every mode is verified to round-trip: `decompress(compress(x)) == x`.
 
 ## Recent changes
 
-- **Next-generation contract** (Part 73): [`docs/moc5_architecture.md`](docs/moc5_architecture.md)
-  fixes five parts (one prediction, one residual, one adaptive context, one entropy coder, one
-  decoder), one production boundary (`moc5_rc.production`), the container modes each side may write or
-  only read, and six invariants. It sets one item of work: replace the two deflate rulers, then
-  measure. No code changed.
+- **Universal architecture adopted** (Part 73): [`docs/moc5_architecture.md`](docs/moc5_architecture.md)
+  is now the official standard. One engine, any file, lossless: six systems (intake, analysis,
+  transformation, coding, container, decoder), one production boundary (`moc5_rc.production`), seven
+  invariants, and a seven-phase roadmap with the true position of each phase. The first task is named:
+  two deflate rulers inside the production search (2 352 calls from `rank_predictors`, 18 from the two
+  gates) must become MOC-native. No code changed.
 - **Strict isolation audit** (Part 72): nine production entry points ran on six inputs with the
   comparison choosers replaced by a stub that raises. Every container came out as MOC's own (modes 3,
   4, 6, stored, or a MOC record in the block stream), and old files still decoded with the rivals

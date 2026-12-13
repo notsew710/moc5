@@ -5433,23 +5433,29 @@ is not committed, so the suite carries the durable version of the check.
 comparison between deflate and the range coder is one file (`cloud.ply`) and one prefix. No full corpus
 run was made with a MOC-native ranker, because that would change shipped sizes and needs its own part.
 
-## Part 73 — the next-generation contract
+## Part 73 — the Universal architecture becomes the standard
 
 Part 72 ended with a clear result: the file is MOC's, the rulers are not. This part changes no code. It
-writes down the architecture the next work must fit, so the next change is a choice inside a structure
-instead of another feature.
+fixes the architecture that every later change must fit, so the next change is a choice inside a
+structure instead of another feature.
 
-The contract is `docs/moc5_architecture.md`: five parts (prediction, residual, adaptive context,
-entropy coder, lossless decoder), one production boundary (`moc5_rc.production`), a mode table that
-says which containers production writes and which it only reads, six invariants (round trip, stored
-floor, no rival bytes, backward decode, one definition per context, distrust the header), and the order
-of work. The current files are the reference; a part may be rewritten for speed only when its output
-is byte-identical.
+**Direction: Universal.** `docs/moc5_architecture.md` is now the official standard: one engine, any
+file, lossless. Six systems (universal intake, analysis, transformation, MOC5 coding, container,
+decoder), one production boundary (`moc5_rc.production`), seven invariants, the container mode table,
+and a seven-phase roadmap. The rule: every file goes through the MOC5 engine, and no external
+compressor makes a production decision or writes a shipped byte. Raw storage is the fallback.
 
-The order of work is one item: remove the two rulers (the size gate and the geometry ranker) with a
-MOC-native score, then measure on the corpus against the Part 71/72 baseline. No new plan or model is
-added before that measurement exists.
+The roadmap is recorded with the real position of each phase, and the first one is unfinished: shipped
+bytes are already MOC-only, but the search still uses two deflate rulers to decide *where* to search
+(2 352 calls in `rank_predictors`, 14 in `incompressible`, 4 in `not_worth_searching`). Phase 1 is
+locked to that and to the container's missing integrity and version fields.
+
+Two corrections to the starting picture, both from reading the code rather than assuming: the 3-D
+arrangement and X/Y/Z prediction already ship in production (modes 3 and 4 carry `gx, gy`, and the
+decoder derives `nz` from `n`), so Phase 2 starts from a working base; and the directional permutation
+(mode 0) is real but benchmark-only, because its container is deflate.
 
 **Status.** No code changed, so there is nothing new to measure; the suite still reads 88 tests, OK.
-**Open.** The contract names the target shape; it does not claim the current code already meets it.
+**Open.** The standard names the target shape. It does not claim the current code meets it: two rulers,
+no checksum in the single-file container, and no block index.
 

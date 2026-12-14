@@ -1,69 +1,37 @@
 #!/usr/bin/env python3
 """
-MOC 5.0 -- 3D volumetric compression engine (lossless, round-trip verified).
+MOC 5.0 -- 3D volumetric predictors (lossless, round-trip verified).
 
 A byte stream is laid out as a volume V(x, y, z) with an explicit shape
-(nx, ny, nz) that is stored in the container, then transformed before DEFLATE.
+(nx, ny, nz) that is stored in the container, then each byte is predicted from
+its causal neighbours and only the residual is coded.  The residual stream goes
+to moc5_rc's range coder (mode 3), its ROLZ layer (mode 4), the table transform
+(mode 6) or the 1-D delta (mode 8).
 
-Modes
-  perm    Volumetric sweep: emit bytes in the order of their projection onto a
-          spherical direction.  The order is regenerated from an integer
-          direction triple, so the header only carries 3 x int16.
-  delta   Prediction: each byte is replaced by its residue against an already
-          decoded neighbour.
-            x / y / z   single-axis DPCM (z is the true 3D neighbour)
-            avg         mean of the three causal neighbours
-            med         LOCO-I median predictor on the x/y plane
-            adapt       every 1 KiB block picks its own axis (pattern fusion)
+Predictors
+  x / y / z   single-axis DPCM (z steps by nx * ny: the true 3-D neighbour)
+  avg         mean of the three causal neighbours
+  med         LOCO-I median predictor on the x/y plane
+  adapt       every 1 KiB block picks its own axis (pattern fusion)
 
-This module is the comparison path.  pick_container() measures deflate (mode
-2), Brotli quality 11 (mode 5) and a reversible filter in front of Brotli or
-LZMA (mode 7) against MOC's own container, and the bench uses those numbers,
-but a shipped file no longer comes from here: production is
-`moc5_rc.production` / `moc_only` (Part 71).  compress() defaults to
-`fallback=False` for the same reason, so it cannot hand its result to Brotli
-or LZMA unless a benchmark asks.  Every mode this module writes still decodes.
+The module holds MOC's own transforms and nothing else.  It imports no outside
+compressor and no byte it returns comes from one.
 
 Container (24 bytes, little endian):
     magic "MOC5"  4 | mode 1 | axis 1 | dx,dy,dz int16 6 | n uint32 4
     nx uint32 4 | ny uint32 4        (nz = ceil(n / (nx*ny)))
-
-Usage
-    python3 moc5_volume.py verify
-    python3 moc5_volume.py bench [--step 30] [--level 9]
-    python3 moc5_volume.py compress in.bin out.moc5 [--mode delta --axis 5 --nx 512]
-    python3 moc5_volume.py decompress out.moc5 back.bin
 """
 
 from __future__ import annotations
 
-import argparse
-import lzma
 import math
-import os
-import random
 import struct
-import sys
-import time
-import zlib
 
 MAGIC = b"MOC5"
 HEADER = struct.Struct("<4sBBhhhIII")
 AXES = {0: "x", 1: "y", 2: "z", 3: "avg", 4: "med", 5: "adapt"}
 BLOCK = 1024
 ADAPT_RAW = 3
-DIR_SCALE = 1024
-NOISE_SEED = 2026
-
-# Container modes that carry no transform of their own.  Mode 2 is deflate on
-# the raw bytes, mode 5 is a bare Brotli payload (Part 42).  Brotli is optional.
-BROTLI_MODE = 5
-BROTLI_QUALITY = 11
-
-try:                      # optional: one more candidate for the container
-    import brotli as _brotli
-except Exception:         # pragma: no cover - the module is optional
-    _brotli = None
 
 
 # --------------------------------------------------------------------------
@@ -118,35 +86,6 @@ def candidate_shapes(n: int) -> list[tuple[int, int]]:
             seen.add(s)
             uniq.append(s)
     return uniq
-
-
-def direction(az: float, el: float, scale: int = DIR_SCALE) -> tuple[int, int, int]:
-    a = math.radians(az)
-    e = math.radians(el)
-    v = (math.cos(e) * math.cos(a), math.cos(e) * math.sin(a), math.sin(e))
-    d = [int(round(c * scale)) for c in v]
-    if d == [0, 0, 0]:
-        d = [0, 0, scale]
-    g = math.gcd(math.gcd(abs(d[0]), abs(d[1])), abs(d[2])) or 1
-    return (d[0] // g, d[1] // g, d[2] // g)
-
-
-def scan_order(n: int, d: tuple[int, int, int], shape=None) -> list[int]:
-    """Byte indices in volumetric sweep order (exact integer keys)."""
-    nx, ny, nz = shape or grid_shape(n)
-    dx, dy, dz = d
-    xy = nx * ny
-    offset = 1 << 24
-    keys = []
-    append = keys.append
-    for i in range(n):
-        x = i % nx
-        y = (i // nx) % ny
-        z = i // xy
-        append(((x * dx + y * dy + z * dz + offset) << 32) | i)
-    keys.sort()
-    mask = (1 << 32) - 1
-    return [k & mask for k in keys]
 
 
 # --------------------------------------------------------------------------
@@ -435,67 +374,7 @@ def adaptive_decode(resid: bytes, choices: bytes, nx: int, ny: int) -> bytes:
     return bytes(out)
 
 
-# --------------------------------------------------------------------------
-# container
-# --------------------------------------------------------------------------
-def compress(
-    data: bytes,
-    mode: str = "delta",
-    axis: int = 5,
-    az: float = 0.0,
-    el: float = 0.0,
-    nx: int | None = None,
-    ny: int | None = None,
-    level: int = 9,
-    fallback: bool = False,
-) -> bytes:
-    """A volumetric container: a 3-D predictor, then deflate.
-
-    Comparison path, not production: the bytes go through deflate.  The
-    production encoder is `moc5_rc.moc_only`.  `fallback` defaults to False so
-    this function never quietly hands the result to Brotli or LZMA; pass True
-    only from a benchmark.
-    """
-    n = len(data)
-    extra = b""
-    if mode == "perm":
-        d = direction(az, el)
-        gx, gy, _ = grid_shape(n)
-        order = scan_order(n, d, (gx, gy, 1))
-        transformed = bytes(data[i] for i in order)
-        head = HEADER.pack(MAGIC, 0, 0, d[0], d[1], d[2], n, gx, gy)
-    elif mode == "delta":
-        gx, gy, _ = shape_from(n, nx, ny) if nx else grid_shape(n)
-        if axis == 5:
-            extra, transformed = adaptive_encode(data, gx, gy)
-        elif axis == 4:
-            transformed = med_encode(data, gx, gy)
-        else:
-            transformed = delta_encode(data, axis, gx, gy)
-        head = HEADER.pack(MAGIC, 1, axis, 0, 0, 0, n, gx, gy)
-    else:
-        raise ValueError(f"unknown mode {mode!r}")
-    blob = head + extra + zlib.compress(transformed, level)
-    if not fallback:
-        return blob
-    return pick_container(data, blob, level)[0]
-
-
-def deflate_blob(data: bytes, level: int = 9) -> bytes:
-    """Container mode 2: deflate on the raw bytes, no transform."""
-    return HEADER.pack(MAGIC, 2, 0, 0, 0, 0, len(data), 0, 0) + zlib.compress(data, level)
-
-
-def brotli_blob(data: bytes, quality: int = BROTLI_QUALITY) -> bytes | None:
-    """Container mode 5: a bare Brotli payload, or None when brotli is absent."""
-    payload = _brotli_payload(data)
-    if payload is None:
-        return None
-    return (HEADER.pack(MAGIC, BROTLI_MODE, 0, 0, 0, 0, len(data), 0, 0)
-            + payload)
-
-
-PICK_SEARCH, PICK_DEFLATE, PICK_BROTLI = "search", "deflate", "brotli"
+PICK_SEARCH = "search"
 PICK_STORED = "stored"
 
 
@@ -505,24 +384,6 @@ STORED_TAG = 0xFF           # a MOC5 container starts with b"MOC5", never 0xFF
 def stored_blob(data: bytes) -> bytes:
     """The raw bytes behind one tag byte: the floor for incompressible input."""
     return bytes([STORED_TAG]) + data
-
-# --------------------------------------------------------------------------
-# mode 7: a reversible filter, then Brotli or LZMA (Part 48)
-# --------------------------------------------------------------------------
-# The filter is the win: Brotli on raw bytes cannot see that a CSV column, a
-# flat raster or a volume repeats along one axis, and every backend then reads
-# mostly-zero residues.  Measured on the corpus, the best candidate per class:
-#   tabular  columns + lzma   8 420 B  against Brotli 14 599 B
-#   raster   delta + brotli 111 531 B  against Brotli 148 342 B
-#   volume   delta + lzma     5 024 B  against Brotli  31 747 B
-FILTER_MODE = 7
-FILTER_NONE, FILTER_DELTA, FILTER_COLUMNS = 0, 1, 2
-FILTER_NAMES = {FILTER_NONE: "raw", FILTER_DELTA: "delta",
-                FILTER_COLUMNS: "columns"}
-BACKEND_BROTLI, BACKEND_LZMA = 0, 1
-BACKEND_NAMES = {BACKEND_BROTLI: "brotli", BACKEND_LZMA: "lzma"}
-BROTLI_MODE_SCAN_MAX = 1 << 20    # above this, only MODE_GENERIC pays its way
-FILTER_MAX = 4 << 20              # the filtered candidates stop here (seconds)
 
 
 def delta1_encode(data: bytes) -> bytes:
@@ -544,162 +405,6 @@ def delta1_decode(data: bytes) -> bytes:
     return bytes(out)
 
 
-def _varint(n: int) -> bytes:
-    out = bytearray()
-    while True:
-        byte = n & 0x7F
-        n >>= 7
-        out.append(byte | (0x80 if n else 0))
-        if not n:
-            return bytes(out)
-
-
-def _read_varint(buf: bytes, pos: int) -> tuple[int, int]:
-    n = shift = 0
-    while True:
-        if pos >= len(buf):
-            raise ValueError("truncated field length")
-        byte = buf[pos]
-        pos += 1
-        n |= (byte & 0x7F) << shift
-        if not byte & 0x80:
-            return n, pos
-        shift += 7
-        if shift > 35:
-            raise ValueError("field length is not a varint")
-
-
-def columns_encode(data: bytes) -> tuple[bytes, int, int]:
-    """Rows of comma-separated fields grouped by column; lengths in varints.
-
-    `data.split(b"\n")` keeps a trailing empty row, so joining the rebuilt rows
-    with a newline reproduces the input byte for byte, whatever the line ending
-    and however uneven the field counts are.
-    """
-    rows = [line.split(b",") for line in data.split(b"\n")]
-    ncols = max((len(fields) for fields in rows), default=0)
-    # Each row's own field count travels first: a short row must not come back
-    # with the empty fields that padded it to ncols.
-    out = bytearray()
-    for fields in rows:
-        out += _varint(len(fields))
-    for col in range(ncols):
-        for fields in rows:
-            field = fields[col] if col < len(fields) else b""
-            out += _varint(len(field))
-            out += field
-    return bytes(out), ncols, len(rows)
-
-
-def columns_decode(stream: bytes, ncols: int, nrows: int) -> bytes:
-    counts = []
-    pos = 0
-    for _row in range(nrows):
-        count, pos = _read_varint(stream, pos)
-        counts.append(count)
-    cols = []
-    for _col in range(ncols):
-        fields = []
-        for _row in range(nrows):
-            size, pos = _read_varint(stream, pos)
-            fields.append(stream[pos:pos + size])
-            pos += size
-        cols.append(fields)
-    if pos != len(stream):
-        raise ValueError(f"{len(stream) - pos} bytes left after the columns")
-    rows = []
-    for row in range(nrows):
-        rows.append(b",".join(cols[col][row] for col in range(counts[row])))
-    return b"\n".join(rows)
-
-
-def _brotli_payload(data: bytes) -> bytes | None:
-    """Brotli at quality 11 in whichever mode is smallest.
-
-    The mode is a hint to the encoder only, so the decoder needs nothing to undo
-    it: a stream says which mode made it.
-    """
-    if _brotli is None:
-        return None
-    modes = (0, 1, 2) if len(data) <= BROTLI_MODE_SCAN_MAX else (0,)
-    best = None
-    for mode in modes:
-        try:
-            payload = _brotli.compress(data, quality=BROTLI_QUALITY,
-                                       lgwin=24, mode=mode)
-        except TypeError:      # an older binding without `mode`
-            payload = _brotli.compress(data, quality=BROTLI_QUALITY, lgwin=24)
-            modes = (0,)
-        if best is None or len(payload) < len(best):
-            best = payload
-    return best
-
-
-def _backend_payload(data: bytes, backend: int) -> bytes | None:
-    if backend == BACKEND_BROTLI:
-        return _brotli_payload(data)
-    return lzma.compress(data, format=lzma.FORMAT_XZ,
-                         preset=9 | lzma.PRESET_EXTREME)
-
-
-def filtered_blob(data: bytes, filter_id: int,
-                  backend: int = BACKEND_LZMA) -> bytes | None:
-    """Mode 7, or None when the filter does not apply or the backend is absent."""
-    gx = gy = 0
-    if filter_id == FILTER_DELTA:
-        stream = delta1_encode(data)
-    elif filter_id == FILTER_COLUMNS:
-        if not _looks_columns(data):
-            return None
-        stream, gx, gy = columns_encode(data)
-    else:
-        stream = data
-    payload = _backend_payload(stream, backend)
-    if payload is None:
-        return None
-    return (HEADER.pack(MAGIC, FILTER_MODE, filter_id, backend, 0, 0, len(data),
-                        gx, gy) + payload)
-
-
-def _looks_columns(data: bytes) -> bool:
-    """Cheap test for a row-and-comma table: enough rows, steady field count."""
-    if len(data) < 64 or b"\n" not in data or b"," not in data:
-        return False
-    lines = data.split(b"\n")
-    if len(lines) < 16:
-        return False
-    counts = {line.count(b",") for line in lines[:512] if line}
-    return len(counts) <= 2
-
-
-def filtered_decode(blob: bytes) -> bytes:
-    magic, _mode, filter_id, backend, _dz, _a, n, gx, gy = HEADER.unpack_from(blob, 0)
-    payload = blob[HEADER.size:]
-    if filter_id not in FILTER_NAMES:
-        raise ValueError(f"unknown filter {filter_id}")
-    if backend not in BACKEND_NAMES:
-        raise ValueError(f"unknown backend {backend}")
-    # The filtered stream is the input plus one length byte per field (and one
-    # field count per row) for the columns filter, so it can pass n but not
-    # twice it.  A forged body stops at that bound, as the deflate path does.
-    limit = n if filter_id != FILTER_COLUMNS else 2 * n + 1024
-    if backend == BACKEND_LZMA:
-        stream = lzma_bounded(payload, limit)
-    else:
-        stream = brotli_bounded(payload, limit)
-    if filter_id == FILTER_DELTA:
-        out = delta1_decode(stream)
-    elif filter_id == FILTER_COLUMNS:
-        out = columns_decode(stream, gx, gy)
-    elif filter_id == FILTER_NONE:
-        out = stream
-    else:
-        raise ValueError(f"unknown filter {filter_id}")
-    if len(out) != n:
-        raise ValueError(f"decoded {len(out)} bytes, expected {n}")
-    return out
-
-
 def check_input_size(n: int) -> None:
     """Refuse a file too large for one container, and name the way out.
 
@@ -714,402 +419,28 @@ def check_input_size(n: int) -> None:
             "use moc5_stream.py, which compresses the file in blocks")
 
 
-def pick_container(data: bytes, search: bytes | None = None,
-                  level: int = 9) -> tuple[bytes, str]:
-    """The comparison chooser: the smallest of deflate, Brotli and LZMA.
-
-    Benchmark path only.  It exists to measure MOC against the outside
-    compressors, and this module and `moc5_rc.ship_best` are the only callers
-    that may ship their bytes.  Production is `moc5_rc.moc_only`, which never
-    calls this function (Part 71).
-
-    Raises ValueError for a file a single container cannot describe; the
-    caller then has the block stream to fall back on.
-
-    The candidates are the search's own container, a plain deflate container
-    and, when the brotli module is installed, Brotli at quality 11.  The
-    smallest ships.  Returns (blob, tag) with tag in ("search", "deflate",
-    "brotli").
-    """
-    check_input_size(len(data))
-    best, tag = deflate_blob(data, level), PICK_DEFLATE
-    if search is not None and len(search) < len(best):
-        best, tag = search, PICK_SEARCH
-    br = brotli_blob(data)
-    if br is not None and len(br) < len(best):
-        best, tag = br, PICK_BROTLI
-    if len(data) + 1 < len(best):
-        best, tag = stored_blob(data), PICK_STORED
-    # The filtered candidates go last because they are the slow ones, and they
-    # only have to beat what the plain paths already found.
-    if len(data) <= FILTER_MAX:
-        for filter_id in (FILTER_NONE, FILTER_DELTA, FILTER_COLUMNS):
-            for backend in (BACKEND_BROTLI, BACKEND_LZMA):
-                blob = filtered_blob(data, filter_id, backend)
-                if blob is not None and len(blob) < len(best):
-                    best, tag = blob, f"{FILTER_NAMES[filter_id]}+{BACKEND_NAMES[backend]}"
-    return best, tag
-
-
-DECODE_CHUNK = 1024      # the brotli binding has no max-length argument
-
-
-def brotli_bounded(payload: bytes, limit: int) -> bytes:
-    """Brotli-decode `payload`, refusing to produce more than `limit` bytes.
-
-    `brotli.decompress` takes no max-length argument, so the body goes in
-    through a streaming decoder in small chunks and the output is checked after
-    each one.  A forged bomb therefore stops within one chunk of the declared
-    length instead of filling memory, which is what `inflate_bounded` gives the
-    deflate path.
-    """
-    if _brotli is None:
-        raise ValueError("brotli container: install the brotli module to decode it")
-    dec = _brotli.Decompressor()
-    out = bytearray()
-    try:
-        for i in range(0, len(payload), DECODE_CHUNK):
-            out += dec.process(payload[i:i + DECODE_CHUNK])
-            if len(out) > limit:
-                raise ValueError(
-                    f"brotli payload expands past the declared {limit} bytes")
-    except _brotli.error as exc:
-        raise ValueError(f"damaged brotli payload: {exc}") from exc
-    if not dec.is_finished:
-        raise ValueError("truncated brotli payload")
-    return bytes(out)
-
-
-def lzma_bounded(payload: bytes, limit: int) -> bytes:
-    """LZMA-decode `payload`, refusing to produce more than `limit` bytes."""
-    dec = lzma.LZMADecompressor()
-    try:
-        out = dec.decompress(payload, limit + 1)
-    except lzma.LZMAError as exc:
-        raise ValueError(f"damaged lzma payload: {exc}") from exc
-    if len(out) > limit or not dec.eof:
-        raise ValueError(f"lzma payload expands past the declared {limit} bytes")
-    return out
-
-
-def brotli_decode(payload: bytes, n: int) -> bytes:
-    """The mode 5 payload, checked against the declared length."""
-    out = brotli_bounded(payload, n)
-    if len(out) != n:
-        raise ValueError(f"decoded {len(out)} bytes, expected {n}")
-    return out
-
-
 MAX_DECLARED = 1 << 30      # largest length a container header may declare (1 GiB)
 
 
-def inflate_bounded(payload: bytes, limit: int) -> bytes:
-    """zlib-decode `payload`, refusing to produce more than `limit` bytes.
-
-    A tiny deflate body can expand a thousandfold; the declared length in the
-    header is the bound, so a forged body fails here instead of filling memory.
-    """
-    d = zlib.decompressobj()
-    try:
-        out = d.decompress(payload, limit + 1)
-    except zlib.error as exc:
-        raise ValueError(f"damaged deflate payload: {exc}") from exc
-    if len(out) > limit or d.unconsumed_tail:
-        raise ValueError(f"deflate payload expands past the declared {limit} bytes")
-    return out
-
-
 def decompress(blob: bytes) -> bytes:
+    """Rebuild a MOC5 container, or refuse it.
+
+    This build reads the four containers MOC writes -- the range coder (3), the
+    ROLZ layer (4), the table transform (6) and the 1-D delta (8) -- plus the
+    stored form.  Any other mode byte is refused by name, never guessed at.
+    """
     if blob[:1] == bytes([STORED_TAG]):
         return blob[1:]
     if len(blob) < HEADER.size:
         raise ValueError("truncated container")
-    magic, mode, axis, dx, dy, dz, n, gx, gy = HEADER.unpack_from(blob, 0)
+    magic, mode, _axis, _dx, _dy, _dz, n, _gx, _gy = HEADER.unpack_from(blob, 0)
     if magic != MAGIC:
         raise ValueError("not a MOC5 container")
     if n > MAX_DECLARED:
         raise ValueError(f"container declares {n} bytes, over the {MAX_DECLARED} limit")
-    if mode == BROTLI_MODE:
-        return brotli_decode(blob[HEADER.size:], n)
-    if mode == FILTER_MODE:
-        return filtered_decode(blob)
-    if mode in (3, 4, 6, 8):          # the ROLZ, table and delta containers live in moc5_rc
-        from moc5_rc import decompress_lz
-        return decompress_lz(blob)
-    skip = -(-n // BLOCK) if (mode == 1 and axis == 5) else 0
-    choices = blob[HEADER.size : HEADER.size + skip]
-    payload = inflate_bounded(blob[HEADER.size + skip :], n)
-    if n == 0:
-        return b""
-    if len(payload) != n:
-        raise ValueError(f"payload length {len(payload)} != declared {n}")
-    if not gx or not gy:
-        gx, gy, _ = grid_shape(n)
-    if mode == 0:
-        order = scan_order(n, (dx, dy, dz), (gx, gy, -(-n // (gx * gy))))
-        out = bytearray(n)
-        for pos, i in enumerate(order):
-            out[i] = payload[pos]
-        return bytes(out)
-    if mode == 2:
-        return payload
-    if mode == 1:
-        if axis == 5:
-            return adaptive_decode(payload, choices, gx, gy)
-        if axis == 4:
-            return med_decode(payload, gx, gy)
-        return delta_decode(payload, axis, gx, gy)
-    raise ValueError(f"unknown mode byte {mode}")
+    if mode not in (3, 4, 6, 8):
+        raise ValueError(f"mode {mode} is not a container this build reads")
+    from moc5_rc import decompress_lz
+    return decompress_lz(blob)
 
 
-# --------------------------------------------------------------------------
-# 360 search over directions AND geometry
-# --------------------------------------------------------------------------
-def candidate_directions(step: int = 30) -> list[tuple[float, float]]:
-    out = []
-    for el in range(-90, 91, step):
-        azimuths = [0] if abs(el) == 90 else range(0, 360, step)
-        for az in azimuths:
-            out.append((float(az), float(el)))
-    return out
-
-
-def search(data: bytes, step: int = 30, level: int = 9, modes=("perm", "delta")):
-    baseline = len(zlib.compress(data, level))
-    trials = []
-    n = len(data)
-    unique_dirs = 0
-    if "perm" in modes:
-        seen = set()
-        for az, el in candidate_directions(step):
-            d = direction(az, el)
-            if d in seen:
-                continue
-            seen.add(d)
-            blob = compress(data, "perm", az=az, el=el, level=level, fallback=False)
-            trials.append({"mode": "perm", "az": az, "el": el, "vec": d,
-                           "size": len(blob), "blob": blob, "shape": ""})
-        unique_dirs = len(seen)
-    if "delta" in modes:
-        for gx, gy in candidate_shapes(n):
-            for axis in (0, 1, 2, 3, 4, 5):
-                blob = compress(data, "delta", axis=axis, nx=gx, ny=gy,
-                                level=level, fallback=False)
-                trials.append({"mode": "delta", "axis": AXES[axis], "axis_id": axis,
-                               "nx": gx, "ny": gy, "size": len(blob), "blob": blob,
-                               "shape": f"{gx}x{gy}"})
-    trials.sort(key=lambda t: t["size"])
-    win = trials[0]
-    if win["mode"] == "perm":
-        delivered = compress(data, "perm", az=win["az"], el=win["el"], level=level)
-    else:
-        delivered = compress(data, "delta", axis=win["axis_id"], nx=win["nx"],
-                             ny=win["ny"], level=level)
-    best = dict(win, blob=delivered, size=len(delivered))
-    return {
-        "baseline": baseline,
-        "best": best,
-        "transform_best": win,
-        "fallback_used": best["size"] < win["size"],
-        "trials": trials,
-        "unique_directions": unique_dirs,
-        "gain": baseline - best["size"],
-        "gain_pct": 100.0 * (baseline - best["size"]) / baseline if baseline else 0.0,
-    }
-
-
-# --------------------------------------------------------------------------
-# corpus + benchmark
-# --------------------------------------------------------------------------
-def build_corpus(outdir: str) -> list[str]:
-    os.makedirs(outdir, exist_ok=True)
-    paths = []
-
-    chunks, size = [], 0
-    for root in (os.path.join(sys.base_prefix, "lib", "python" + sys.version[:3]),
-                 os.path.join(sys.base_prefix, "lib")):
-        if not os.path.isdir(root):
-            continue
-        for dirpath, _, files in os.walk(root):
-            for name in sorted(files):
-                if not name.endswith(".py"):
-                    continue
-                try:
-                    with open(os.path.join(dirpath, name), "rb") as fh:
-                        blob = fh.read()
-                except OSError:
-                    continue
-                chunks.append(blob)
-                size += len(blob)
-                if size > 160_000:
-                    break
-            if size > 160_000:
-                break
-        if chunks:
-            break
-    text = b"\n".join(chunks)[:262144] or (b"moc volumetric scan engine. " * 10_000)[:262144]
-    p = os.path.join(outdir, "text.bin")
-    open(p, "wb").write(text)
-    paths.append(p)
-
-    rows = ["id,name,city,amount,ts"]
-    for i in range(4000):
-        rows.append(f"{i},user{i:05d},city{i % 37},{i * 3 % 997}.{i % 100:02d},1700{i:06d}")
-    p = os.path.join(outdir, "table.csv")
-    open(p, "wb").write("\n".join(rows).encode())
-    paths.append(p)
-
-    # photo-like 8-bit raster: smooth gradients + shapes + sensor noise
-    w, h = 512, 512
-    raster = bytearray(w * h)
-    seed = 12345
-    for y in range(h):
-        for x in range(w):
-            seed = (seed * 1103515245 + 12345) & 0x7FFFFFFF
-            v = (x * 255 // w + y * 255 // h) // 2
-            if (x - 200) ** 2 + (y - 300) ** 2 < 90 ** 2:
-                v = 220
-            if 320 < x < 460 and 80 < y < 220:
-                v = 40
-            raster[y * w + x] = max(0, min(255, v + ((seed >> 16) % 7) - 3))
-    p = os.path.join(outdir, "raster.bin")
-    open(p, "wb").write(bytes(raster))
-    paths.append(p)
-
-    # genuinely 3D scalar field: 64^3 smooth interference volume
-    side = 64
-    vol = bytearray(side ** 3)
-    for z in range(side):
-        for y in range(side):
-            for x in range(side):
-                v = (math.sin(x / 9.0) + math.cos(y / 11.0) + math.sin(z / 7.0) + 3) / 6 * 255
-                vol[(z * side + y) * side + x] = int(max(0, min(255, v)))
-    p = os.path.join(outdir, "volume3d.bin")
-    open(p, "wb").write(bytes(vol))
-    paths.append(p)
-
-    # incompressible stand-in, drawn from a fixed seed so the corpus is identical
-    # on every run (os.urandom here made noise.bin differ bench to bench, which
-    # flipped the tie-broken axis/shape reported for it)
-    p = os.path.join(outdir, "noise.bin")
-    open(p, "wb").write(random.Random(NOISE_SEED).randbytes(200_000))
-    paths.append(p)
-
-    return paths
-
-
-def bench(files: list[str], step: int = 30, level: int = 9) -> None:
-    print(f"level={level}  sweep step={step}deg  (sizes include the 24 byte header)")
-    print()
-    head = (f"{'file':<14}{'bytes':>9}{'zlib':>8}{'sweep':>8}{'dir':>10}"
-            f"{'predict':>9}{'axis':>7}{'shape':>10}{'shipped':>9}{'gain':>8}")
-    print(head)
-    print("-" * len(head))
-    tot = {"raw": 0, "zlib": 0, "best": 0}
-    for path in files:
-        data = open(path, "rb").read()
-        t0 = time.time()
-        res = search(data, step=step, level=level)
-        dt = time.time() - t0
-        perm = [t for t in res["trials"] if t["mode"] == "perm"]
-        delta = [t for t in res["trials"] if t["mode"] == "delta"]
-        bp = min(perm, key=lambda t: t["size"]) if perm else None
-        bd = min(delta, key=lambda t: t["size"]) if delta else None
-        best = res["best"]
-        ok = decompress(best["blob"]) == data
-        tot["raw"] += len(data)
-        tot["zlib"] += res["baseline"]
-        tot["best"] += best["size"]
-        dir_txt = f"{bp['az']:.0f}/{bp['el']:.0f}" if bp else ""
-        axis_txt = bd["axis"] if bd else "-"
-        shape_txt = bd["shape"] if bd else ""
-        print(
-            f"{os.path.basename(path):<14}{len(data):>9}{res['baseline']:>8}"
-            f"{(bp['size'] if bp else 0):>8}{dir_txt:>10}"
-            f"{(bd['size'] if bd else 0):>9}{axis_txt:>7}{shape_txt:>10}"
-            f"{best['size']:>9}{res['gain']:>8}"
-            f"  roundtrip={'ok' if ok else 'FAIL'}"
-            f"{'+fallback' if res['fallback_used'] else ''} {dt:.1f}s"
-        )
-        better = sum(1 for t in perm if t["size"] < res["baseline"])
-        worst = max(t["size"] for t in perm) if perm else 0
-        print(
-            f"{'':<14}sweeps beating original order: {better}/{len(perm)}"
-            f"  worst sweep +{worst - res['baseline']}"
-            f"  shapes tested: {len(set(t['shape'] for t in delta))}"
-        )
-        if not ok:
-            raise SystemExit(f"ROUND TRIP FAILED for {path}")
-    print("-" * len(head))
-    print(f"{'TOTAL':<14}{tot['raw']:>9}{tot['zlib']:>8}{'':>8}{'':>10}"
-          f"{'':>9}{'':>7}{'':>10}{tot['best']:>8}{tot['zlib'] - tot['best']:>8}")
-
-
-def verify() -> None:
-    samples = [b"", b"a", b"ab" * 997, bytes(range(256)) * 40, os.urandom(5000),
-               b"The quick brown fox. " * 3000, bytes(3000)]
-    for data in samples:
-        for az, el in [(0, 0), (37, 21), (180, -90), (300, 45)]:
-            if decompress(compress(data, "perm", az=az, el=el)) != data:
-                raise SystemExit(f"perm round trip failed: n={len(data)} az={az} el={el}")
-        for axis in range(6):
-            for gx, gy in candidate_shapes(len(data)) or [(1, 1)]:
-                if decompress(compress(data, "delta", axis=axis, nx=gx, ny=gy)) != data:
-                    raise SystemExit(
-                        f"delta round trip failed: n={len(data)} axis={axis} shape={gx}x{gy}")
-    print("round trip OK: perm 4 directions, delta 6 axes x every candidate shape")
-    for n in (1, 7, 63, 64, 65, 262143, 262144, 262145):
-        nx, ny, nz = grid_shape(n)
-        print(f"n={n:<8} cube={nx}x{ny}x{nz}  cells={nx * ny * nz}  waste={nx * ny * nz - n}")
-
-
-def main(argv: list[str]) -> int:
-    ap = argparse.ArgumentParser(description="MOC 5.0 3D volumetric compression engine")
-    sub = ap.add_subparsers(dest="cmd", required=True)
-    sub.add_parser("verify")
-
-    b = sub.add_parser("bench")
-    b.add_argument("--step", type=int, default=30)
-    b.add_argument("--level", type=int, default=9)
-    b.add_argument("--corpus", default="corpus")
-    b.add_argument("files", nargs="*")
-
-    c = sub.add_parser("compress")
-    c.add_argument("src")
-    c.add_argument("dst")
-    c.add_argument("--mode", default="delta", choices=["perm", "delta"])
-    c.add_argument("--axis", type=int, default=5)
-    c.add_argument("--az", type=float, default=0.0)
-    c.add_argument("--el", type=float, default=0.0)
-    c.add_argument("--nx", type=int, default=None)
-    c.add_argument("--ny", type=int, default=None)
-    c.add_argument("--level", type=int, default=9)
-
-    d = sub.add_parser("decompress")
-    d.add_argument("src")
-    d.add_argument("dst")
-
-    args = ap.parse_args(argv)
-    if args.cmd == "verify":
-        verify()
-    elif args.cmd == "bench":
-        bench(args.files or build_corpus(args.corpus), args.step, args.level)
-    elif args.cmd == "compress":
-        data = open(args.src, "rb").read()
-        blob = compress(data, args.mode, args.axis, args.az, args.el,
-                        args.nx, args.ny, args.level)
-        open(args.dst, "wb").write(blob)
-        tag = {BROTLI_MODE: "brotli", 2: "deflate"}.get(
-            HEADER.unpack_from(blob, 0)[1], "volumetric")
-        print(f"{len(data)} -> {len(blob)} bytes "
-              f"({100 * (1 - len(blob) / max(1, len(data))):.1f}% smaller) [{tag}]")
-    elif args.cmd == "decompress":
-        blob = open(args.src, "rb").read()
-        out = decompress(blob)
-        open(args.dst, "wb").write(out)
-        print(f"{len(blob)} -> {len(out)} bytes")
-    return 0
-
-
-if __name__ == "__main__":
-    raise SystemExit(main(sys.argv[1:]))

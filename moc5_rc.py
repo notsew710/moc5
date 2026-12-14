@@ -2,14 +2,14 @@
 """
 MOC 5.0 -- adaptive-context entropy coder for the residual stream.
 
-The volumetric predictor turns a byte stream into residuals; deflate then codes
-those residuals as generic bytes.  This module replaces deflate with a binary
-range coder driven by two model layers.
+The volumetric predictor turns a byte stream into residuals; a binary range
+coder driven by two model layers codes those residuals.  This is MOC's only
+entropy coder: no outside compressor is imported here or reachable from here.
 
 Coder
-    LZMA-style carryless binary range coder: 32-bit range, 11-bit
-    probabilities, adaptive shift 5.  No tables are transmitted -- every counter
-    starts at p = 1/2 and adapts, so model cost is zero for small blocks.
+    Carryless binary range coder: 32-bit range, 11-bit probabilities,
+    adaptive shift 5.  No tables are transmitted -- every counter starts at
+    p = 1/2 and adapts, so model cost is zero for small blocks.
 
 Layer 1 -- local activity (always on)
     residual byte -> signed s in [-128, 127], magnitude m = |s|
@@ -43,7 +43,7 @@ Parameter refinement (after the grid, always on)
     is full-encoded, and it is kept only if the full stream is smaller.  Two
     rounds at most, and a containing grid starts from the smaller grid's refined
     container.  The header records the winner, so the decoder is unchanged.
-    Part 31 of the report has the measurement.
+
 
 Layer 2 -- order-N context prediction (default N = 8)
     A 20-bit hash of the previous N residuals indexes a table holding the byte
@@ -54,56 +54,50 @@ Layer 2 -- order-N context prediction (default N = 8)
     reliably on repetitive data, which is what supplies the long-range matching
     a local context model cannot.
 
-Container (same 24-byte header as the deflate engine, mode 3):
-    magic "MOC5" | mode 3 | predictor axis | order-4 flag | 0,0 | n | nx | ny
-    [block axis choices if predictor axis == 5]
+Container (24-byte header, little endian):
+    magic "MOC5" | mode | predictor axis | order | (mode 4) slot bits |
+    (mode 4) packed match/literal flags | n | nx | ny
+    [one plan byte per 1 KiB block if predictor axis == 5]
     range-coded residual stream
+
+Modes this module writes: 3 (range coder), 4 (ROLZ and literal models),
+6 (table transform, MOC inside) and 8 (1-D delta, MOC inside).  It reads those
+four and the stored form.
 
 Usage
     python3 moc5_rc.py selfcheck
-    python3 moc5_rc.py bench [--corpus corpus] [--top 2]
-    python3 moc5_rc.py compress in.bin out.moc5r [--grid default|size] [--top N]
-    python3 moc5_rc.py decompress out.moc5r back.bin
+    python3 moc5_rc.py compress in.bin out.moc5 [--grid default|size] [--top N]
+    python3 moc5_rc.py decompress out.moc5 back.bin
 """
 
 from __future__ import annotations
 
 import argparse
-import lzma
 import math
 import os
 import sys
 import time
-import zlib
 from array import array
 
 from moc5_volume import (
     AXES,
     BLOCK,
-    BROTLI_MODE,
-    BROTLI_QUALITY,
     HEADER,
     MAGIC,
+    MAX_DECLARED,
+    PICK_SEARCH,
+    PICK_STORED,
+    STORED_TAG,
     adaptive_decode,
     adaptive_encode,
-    brotli_blob,
-    brotli_decode,
     candidate_shapes,
-    compress as deflate_pipeline,
     delta_decode,
     delta_encode,
     delta1_decode,
     delta1_encode,
     grid_shape,
-    inflate_bounded,
-    MAX_DECLARED,
     med_decode,
     med_encode,
-    pick_container,
-    PICK_BROTLI,
-    PICK_SEARCH,
-    PICK_STORED,
-    STORED_TAG,
     shape_from,
     stored_blob,
 )
@@ -111,16 +105,10 @@ from moc5_volume import (
 NCTX = 16
 TOP = 1 << 24
 MASK32 = 0xFFFFFFFF
-
-# Container mode 5 (a bare Brotli payload, Part 42) lives in moc5_volume.py with
-# pick_container, the comparison chooser.  Since Part 71 it is benchmark-only:
-# the production encoder is moc_only below, and nothing it ships can come from
-# deflate, Brotli or LZMA.  Quality 11 is Brotli's smallest setting and its
-# slowest: about 0.7 MB/s on this host.
 AXIS_NONE = 255          # container value for "no prediction, code raw bytes"
 
 # The range coder's geometry choices for one production block, cheap first:
-# raw bytes and the median predictor.  Measured on the corpus (Part 71): raw
+# raw bytes and the median predictor.  Measured on the corpus: raw
 # wins on text, table and voxels, the median predictor on volume and raster, so
 # both are tried and the smaller one ships.
 PROD_RC_AXES = (AXIS_NONE, 4)
@@ -148,30 +136,26 @@ LAZY_FULL_MAX = 4 << 20  # under this both parse modes are encoded and compared
 # model, 1 = order-N byte context model (see LiteralModel), 2 = mixed contexts
 # + APM (see LiteralModel2).
 #
-# LZ_COMBOS is the default grid, and since Part 32 it does not carry literal
-# model 2.  Mode 3 beat mode 2 at the same combo on every file it was ever
-# measured on (text -4.4 %, table.csv -25.5 %, volume3d -3.9 %, raster -0.6 %),
-# so those candidates cost pure search time: they were 6 of the 16 encodes the
-# grid runs and never won.  Dropping them leaves every shipped size identical on
-# the corpus and both holdouts (Part 32, results/opt_results.txt) and cuts the
-# search by 49-70 %: text 45.4 -> 19.3 s, raster 154.2 -> 46.9 s.
+# LZ_COMBOS is the default grid, and it does not carry literal model 2: mode 3
+# beat it at the same combo on every file it was measured on (text -4.4 %,
+# table.csv -25.5 %, volume3d -3.9 %, raster -0.6 %), so those candidates cost
+# pure search time.  Dropping them kept every shipped size and cut the search by
+# 49-70 % (text 45.4 -> 19.3 s, raster 154.2 -> 46.9 s).
 #
 # That is a demotion, not a deletion: LZ_COMBOS_FULL is the original eight with
-# mode 2 in it, and `--grid full` runs it.  It is opt-in for the same reason
-# `--grid size` is -- seven files are evidence, not proof, and the mode-2 prefix
-# measured 1.6-8 % worse than mode 3 on text, table.csv and raster, so the
-# candidate loses its own 64 KiB screen as well as the full comparison.  Anyone
-# with a file that disagrees can measure it in one flag.
+# mode 2 in it, and `--grid full` runs it.  It stays opt-in, next to the size
+# grid, because a measurement on a few files is evidence, not proof; a file that
+# disagrees can be tested with one flag.
 #
 # `_refine` then searches min_match values and order neighbours that the grid
-# does not carry, which is where most of the current CSV win comes from (report,
-# Part 31): table.csv 20 654 -> 17 087 with the default grid, no extra slots.
+# does not carry, which is where most of the CSV win comes from: table.csv
+# 20 654 -> 17 087 with the default grid, no extra slots.
 #
-# LZ_COMBOS_SIZE adds order 8.  Since Part 31 it buys 1 188 bytes on volume3d
-# (10 513 -> 9 325, -11.3 %) and nothing else: the default grid plus refinement
-# already reproduces its table.csv result, so it stays opt-in -- pass
-# combos=LZ_COMBOS_SIZE, or run `lzbench --grid size`, and pay +39 % of candidate
-# encoding for the one file (report, Parts 17-18, 30, 31).
+# LZ_COMBOS_SIZE adds order 8.  It buys 1 188 bytes on volume3d (10 513 ->
+# 9 325, -11.3 %) and nothing else: the default grid plus refinement already
+# reproduces its table.csv result, so it stays opt-in -- pass
+# combos=LZ_COMBOS_SIZE, or use `--grid size`, and pay +39 % of candidate
+# encoding for the one file.
 #
 # Mode 3 is what the shipped grid selects on text, table.csv and raster; mode 0
 # still wins on volume3d there, because that file's residual is nearly all
@@ -201,7 +185,7 @@ LIT_SHIFT = 64 - LIT_BITS  # take index bits from the TOP of the product:
 # binary range coder
 # --------------------------------------------------------------------------
 class RangeEncoder:
-    """Carryless range encoder (LZMA SDK layout)."""
+    """Carryless binary range encoder."""
 
     __slots__ = ("low", "range", "cache", "cache_size", "out")
 
@@ -470,7 +454,7 @@ def restore(resid: bytes, axis: int, nx: int, ny: int, choices: bytes = b"") -> 
 # container
 # --------------------------------------------------------------------------
 def compress_rc(data: bytes, axis: int = 4, nx: int | None = None,
-                ny: int | None = None, level: int = 9, fallback: bool = True,
+                ny: int | None = None,
                 order: int = ORDER_DEFAULT,
                 orders: tuple[int, ...] | None = None) -> bytes:
     n = len(data)
@@ -486,10 +470,7 @@ def compress_rc(data: bytes, axis: int = 4, nx: int | None = None,
         blob = head + choices + encode_residuals(resid, gx, gy, od)
         if best is None or len(blob) < len(best):
             best = blob
-    if not fallback:
-        return best
-    plain = HEADER.pack(MAGIC, 2, 0, 0, 0, 0, n, 0, 0) + zlib.compress(data, level)
-    return best if len(best) <= len(plain) else plain
+    return best
 
 
 def decompress_rc(blob: bytes) -> bytes:
@@ -498,8 +479,6 @@ def decompress_rc(blob: bytes) -> bytes:
     magic, mode, axis, order, _dy, _dz, n, gx, gy = HEADER.unpack_from(blob, 0)
     if magic != MAGIC:
         raise ValueError("not a MOC5 container")
-    if mode == 2:
-        return zlib.decompress(blob[HEADER.size:])
     if mode != 3:
         raise ValueError(f"not a range-coded container (mode {mode})")
     if n == 0:
@@ -658,9 +637,6 @@ DEFAULT_SHIFTS = (CTR_SHIFT, APM1_SHIFT, APM2_SHIFT, MIX_SHIFT)
 # the same search shape as LZ_COMBOS: try them, keep the smallest.
 LZ_SHIFTS = ((1, 5, 4, 17), (2, 4, 4, 17), (1, 4, 5, 17))
 
-# Two gates that stop the search early when its answer is already known.
-# Part 24 has the measurements; both are size-neutral on the corpus.
-INCOMPRESSIBLE_MIN = 1 << 14   # below this the deflate probe costs more than it saves
 PROBE_BYTES = 1 << 16          # prefix used to predict the extra candidates
 JOBS = max(1, int(os.environ.get("MOC5_JOBS", "1") or 1))   # parallel search workers
 PARALLEL_MIN = 1 << 17         # break-even measured at ~100 KB: below it the hand-off costs more
@@ -683,43 +659,6 @@ REFINE_MM = (2, 4, 5, 7, 8)    # min_match values the grid does not carry
 REFINE_ORDERS = (-1, 1)        # order neighbours of the grid's winner
 REFINE_ROUNDS = 2
 
-
-def incompressible(data: bytes) -> bool:
-    """True when deflate level 1 cannot take a single byte out of `data`.
-
-    A 32 KiB-window LZ with Huffman coding finding no redundancy is a strong
-    signal that the ROLZ search finds none either: it would have to beat
-    deflate by the 24 header bytes it costs, on data where nothing compressed.
-
-    Part 72 audited this call.  It is the one outside codec a production path
-    still runs, and it is a ruler, not an encoder: it can only skip the search,
-    never write a deflate byte.  A range-coder gate was measured and rejected:
-    the first 64 KiB of corpus3d/cloud.ply is 102 % under the range coder but
-    92.6 % under deflate -1, so the MOC-only gate would skip a search that
-    saves the file.
-    """
-    return len(data) >= INCOMPRESSIBLE_MIN and len(zlib.compress(data, 1)) >= len(data)
-
-
-# Fast mode (opt-in, Part 40).  A file that deflate barely shrinks is either
-# already packed (PNG, JPEG, ZIP, MP4) or close to random.  The search still
-# wins a little there, but it pays for it: on a 180 KB PNG it took 52.8 s to
-# finish 1.2 % smaller than deflate -9.  This gate trades that 1.2 % for a
-# search that costs a second, so it stays off unless the caller asks for it.
-FAST_GAIN = 0.10
-
-
-def not_worth_searching(data: bytes, gain: float = FAST_GAIN) -> bool:
-    """True when deflate level 1 takes less than `gain` of `data`.
-
-    One zlib pass at level 1, about 30 ms on a 4 MiB file, so it is cheap
-    enough to run before every fast-mode search.  Only fast mode calls it: the
-    default path still searches every file whose bytes deflate can touch.
-
-    Same audit note as `incompressible` (Part 72): a ruler, not an encoder.
-    """
-    n = len(data)
-    return n >= INCOMPRESSIBLE_MIN and len(zlib.compress(data, 1)) > n * (1.0 - gain)
 
 # Literal-model shift set: 2 control bytes, four 4-bit fields, present only when
 # lit_mode is 2 or 3.  The fixed header has no room (mode 4 uses all three shorts), so
@@ -770,7 +709,7 @@ def _apm_table(contexts: int, bins: int) -> array:
     No counter depends on the file, so this table is identical for every model
     and every input: it is built once per process (72 ms of Python for both
     stages on this host) and copied into each model, where the copy costs
-    3.7 ms, so a model's tables come to 5.1 ms instead of 72 (Part 28).
+    3.7 ms, so a model's tables come to 5.1 ms instead of 72.
     """
     out = array("H", [0]) * (contexts * bins)
     for c in range(contexts):
@@ -836,7 +775,7 @@ def _lit2_encode(lm, enc, hist: int, byte: int, sh,
     # The module constants this loop touches are default arguments on purpose:
     # LOAD_FAST instead of LOAD_GLOBAL. Measured: ~7 % off a text encode over
     # six interleaved pairs, nothing resolvable on raster or on decode, all of
-    # it inside this host's A/A spread (Part 28).
+    # it inside this host's A/A spread.
     m0, m1, m2, m3, w = lm.m0, lm.m1, lm.m2, lm.m3, lm.w
     apm, apm2 = lm.apm, lm.apm2
     shc, sA1, sA2, shm = sh
@@ -1004,7 +943,7 @@ def _lit2_decode(lm, dec, hist: int, sh,
     return byte
 
 
-# --- literal model 3: nine contexts, two mixer layers (Part 29) -------------
+# --- literal model 3: nine contexts, two mixer layers -------------
 CM3_INPUTS = 10
 CM3_W0 = 25               # layer 1 starts as an average: 10 x 25 = 250
 CM3_WF = 85               # layer 2 starts as an average: 3 x 85 = 255
@@ -1027,7 +966,7 @@ class LiteralModel3:
     coarse global one).  Layer 2 mixes their three outputs.  One layer of
     weights cannot let different models dominate in different contexts, and with
     nine inputs its weights are pulled nine ways at once; the second layer is
-    what makes a wider context set usable (Part 29).
+    what makes a wider context set usable.
     """
 
     __slots__ = ("m0", "m1", "m2", "m3", "m4", "m5", "m6", "m7", "m8", "m9",
@@ -1058,7 +997,7 @@ class LiteralModel3:
 # probability in its top bits and a 4-bit hit count in its low bits; the update
 # rate is 1/(count + 1.5), so a context seen once learns fast and a settled one
 # slows down to a floor set by the file's counter shift: limit = min(15, 3 + 2 * shc).
-# moc5_lit.c does the same integer arithmetic, and tests.py checks the bytes agree.
+# moc5_lit.c does the same integer arithmetic, and a check compares the bytes.
 ADAPT_INIT = 2048 << 4
 ADAPT_RATE = tuple(131072 // (2 * n + 3) for n in range(16))
 
@@ -1337,7 +1276,7 @@ def _lit_c_lib():
 
     Built on first use into build/moc5_lit.so; MOC5_NO_C=1 skips it, which is
     how the pure-Python path gets tested against it.  The two must produce the
-    same bytes (tests.py checks that): a size that depends on whether a compiler
+    same bytes (a check compares them): a size that depends on whether a compiler
     was present is not reproducible.
     """
     global _LITC, _LITC_TRIED
@@ -1385,7 +1324,7 @@ def _lit_c_lib():
                                      ctypes.POINTER(ctypes.c_uint8),
                                      ctypes.c_size_t]
     lib.moc5_free.argtypes = [ctypes.c_void_p]
-    # the whole ROLZ loop in C (Part 54); absent in a stale build, so guarded
+    # the whole ROLZ loop in C; absent in a stale build, so guarded
     try:
         lib.moc5_lz_encode.restype = ctypes.c_int
         lib.moc5_lz_encode.argtypes = [
@@ -1395,7 +1334,7 @@ def _lit_c_lib():
             ctypes.c_int]
     except AttributeError:
         pass
-    # the whole ROLZ decode loop in C (Part 64); also guarded for stale builds
+    # the whole ROLZ decode loop in C; also guarded for stale builds
     try:
         lib.moc5_lz_decode.restype = ctypes.c_int
         lib.moc5_lz_decode.argtypes = [
@@ -1864,7 +1803,7 @@ def _lz_search(resid: bytes, choices: bytes, axis: int, n: int, gx: int, gy: int
     grid returns the same container byte for byte.  Below PARALLEL_MIN the
     process hand-off costs more than it saves, so short inputs stay sequential.
     Each call starts and shuts down one pool for its own grid: sharing one across
-    a file was measured as a wash and reverted (report Part 34).
+    a file was measured as a wash and reverted (an earlier measurement).
     """
     allowed = _screen_keys(resid, axis, n, gx, gy, combos, shift_tries, ctxs, spend)
     specs = []
@@ -2096,7 +2035,7 @@ def _lazy_entry(resid: bytes, choices: bytes, axis: int, n: int, gx: int, gy: in
 
 def lz_best(data: bytes, axis: int = AXIS_NONE, nx: int | None = None,
             ny: int | None = None, grids=(LZ_COMBOS, LZ_COMBOS_SIZE),
-            level: int = 9, shifts=None, spend: dict | None = None,
+            shifts=None, spend: dict | None = None,
             gate: dict | None = None, refine: bool = True, jobs: int | None = None):
     """Best entry of each grid in `grids`, for one predictor geometry.
 
@@ -2164,15 +2103,12 @@ def lz_best(data: bytes, axis: int = AXIS_NONE, nx: int | None = None,
 
 
 def compress_lz(data: bytes, axis: int = 4, nx: int | None = None,
-                ny: int | None = None, level: int = 9, fallback: bool = True,
+                ny: int | None = None,
                 order: int = LZ_ORDER_DEFAULT,
                 orders: tuple[int, ...] | None = None,
                 combos: tuple[tuple[int, int], ...] | None = None,
                 shifts: tuple[tuple[int, int, int, int], ...] | None = None) -> bytes:
     n = len(data)
-    plain = HEADER.pack(MAGIC, 2, 0, 0, 0, 0, n, 0, 0) + zlib.compress(data, level)
-    if fallback and len(plain) >= n + HEADER.size:
-        return plain                # deflate took nothing out: nothing else will
     if axis == AXIS_NONE:
         gx, gy, _ = grid_shape(n)
         choices, resid = b"", data
@@ -2185,24 +2121,18 @@ def compress_lz(data: bytes, axis: int = 4, nx: int | None = None,
     shift_tries = tuple(shifts) if shifts else LZ_SHIFTS
     blob, combo, sh = _lz_search(resid, choices, axis, n, gx, gy, tries,
                                  shift_tries)
-    best = _lazy_entry(resid, choices, axis, n, gx, gy,
+    return _lazy_entry(resid, choices, axis, n, gx, gy,
                        (blob, combo, sh, (axis, gx, gy)), None)[0]
-    if not fallback:
-        return best
-    return pick_container(data, best, level)[0]
 
 
 TABLE_MODE = 6       # a MOC5 container of a column-major transform of a CSV (moc5_tab)
-DELTA_MODE = 8       # a MOC5 container of a 1-D delta of the data, MOC inside (Part 68)
+DELTA_MODE = 8       # a MOC5 container of a 1-D delta of the data, MOC inside
 
 
-# Cheap first (Part 67): the page's phase one.  Deflate, Brotli, LZMA, the delta
-# and column filters and the table transform all need no search, so they answer
-# in about a second even on 32 KiB.  The page shows this container at once, then
-# runs `ship_best` in the background and keeps whichever is smaller; every cheap
-# candidate is also a candidate of `ship_best`, so the search result can only
-# replace the cheap one when it is smaller.
-DELTA_MIN = 1 << 16     # the delta candidate starts here: below it the pass costs more than it finds
+# The 1-D delta candidate starts here: below this the pass costs more than it
+# finds.  `_delta_hint` is MOC's own statistic (two byte histograms), so the
+# decision to try the delta never leaves the codec.
+DELTA_MIN = 1 << 16
 
 
 def _delta_hint(data: bytes) -> bool:
@@ -2236,25 +2166,25 @@ def _delta_hint(data: bytes) -> bool:
     return entropy(dif) + 0.25 < entropy(raw)
 
 
-def moc_only(data: bytes, top: int = 1, grids=None, level: int = 9,
-             fast: bool = False, jobs: int | None = None, **kw):
+def moc_only(data: bytes, top: int = 1, grids=None,
+             jobs: int | None = None, **kw):
     """The production encoder: the smallest container MOC makes by itself.
 
-    This is the one function a shipped file comes from (Part 71): the page, the
-    launcher and the block stream all call it or the range coder it sits on.
-    It cannot call deflate, Brotli or LZMA, so no file is ever handed off to
-    another compressor when MOC struggles.
+    This is the one function a shipped file comes from: the launcher and the
+    block stream both call it or the range coder it sits on.
+    It cannot hand a byte to another compressor, so a file MOC cannot shrink
+    keeps its bytes and carries one tag byte in front of them.
 
     Candidates: the search over the bytes, the search over a narrow 1-D delta
     of them (only from 64 KiB up, and only when `_delta_hint` says the delta
     reads better), the search over a column-major table transform, and the
     stored form.  Every one is a MOC5 container that MOC's own codec fills, so
-    the page has one method to show and one container to save (Part 68).
+    the page has one method to show and one container to save.
     Returns (blob, tag, entry), `entry` being the plain search's own entry.
     """
     import moc5_tab
     grids = grids if grids is not None else (LZ_COMBOS,)
-    args = dict(level=level, fast=fast, **kw)
+    args = dict(**kw)
     if jobs is not None:
         args["jobs"] = jobs
     entry = lz_best_file(data, top, grids, **args)[0]
@@ -2264,8 +2194,7 @@ def moc_only(data: bytes, top: int = 1, grids=None, level: int = 9,
     if (entry is not None and len(data) >= DELTA_MIN
             and _delta_hint(data)):
         delta = delta1_encode(data)
-        inner = lz_best(delta, AXIS_NONE, grids=((entry[1],),), level=level,
-                        jobs=jobs)[0]
+        inner = lz_best(delta, AXIS_NONE, grids=((entry[1],),), jobs=jobs)[0]
         wrapped = HEADER.pack(MAGIC, DELTA_MODE, 0, 0, 0, 0, len(data), 0, 0) + inner[0]
         if len(wrapped) < len(best):
             best, tag = wrapped, "delta+search"
@@ -2281,88 +2210,27 @@ def moc_only(data: bytes, top: int = 1, grids=None, level: int = 9,
 
 
 def production(data: bytes, effort: str = "search", top: int = 1, grids=None,
-               level: int = 9, fast: bool = False,
                jobs: int | None = None) -> tuple[bytes, str]:
-    """The one encoder a shipped file comes from (Part 71).
+    """The one encoder a shipped file comes from.
 
     `effort` "search" runs `moc_only`: the full search, the 1-D delta, the table
     transform, the stored form.  "fast" runs the range coder over
     `PROD_RC_AXES`, about a second per MiB, which is what a large file can pay.
-    Both are MOC's own codec.  Nothing here can reach deflate, Brotli or LZMA,
-    so a file MOC cannot shrink is stored, never handed to another compressor.
+    Both are MOC's own codec, and both compare the result with the stored form,
+    so a file MOC cannot shrink is stored and never comes back larger.
     Returns (blob, tag).
     """
     if effort not in ("fast", "search"):
         raise ValueError(f"unknown effort {effort!r}")
     if effort == "fast":
-        best = None
+        best, tag = stored_blob(data), PICK_STORED
         for axis in PROD_RC_AXES:
-            blob = compress_rc(data, axis, fallback=False)
-            if best is None or len(blob) < len(best):
-                best = blob
-        return best, "range coder"
-    blob, tag, _entry = moc_only(data, top, grids, level=level, fast=fast,
-                                jobs=jobs)
+            blob = compress_rc(data, axis)
+            if len(blob) < len(best):
+                best, tag = blob, "range coder"
+        return best, tag
+    blob, tag, _entry = moc_only(data, top, grids, jobs=jobs)
     return blob, tag
-
-
-def cheap_best(data: bytes, level: int = 9) -> tuple[bytes, str]:
-    """Comparison path: the best cheap container, competitors included.
-
-    Benchmark only: `pick_container` may answer with deflate, Brotli or LZMA, so
-    nothing a user keeps should come from here (Part 71).  Production is
-    `moc_only`.
-
-
-    Same candidates `pick_container` offers (deflate, Brotli, stored, the delta
-    and column filters) plus the column-major table transform, which also runs
-    without the search here.  The page shows this result first, then replaces it
-    with the search's container when that one is smaller (Part 67).
-    """
-    import moc5_tab
-    blob, tag = pick_container(data, None, level)
-    t = moc5_tab.encode(data)
-    if t is not None:
-        inner, _ = pick_container(t, None, level)
-        wrapped = HEADER.pack(MAGIC, TABLE_MODE, 0, 0, 0, 0, len(data), 0, 0) + inner
-        if len(wrapped) < len(blob):
-            blob, tag = wrapped, "table"
-    return blob, tag
-
-
-def ship_best(data: bytes, top: int = 1, grids=None, level: int = 9,
-              fast: bool = False, jobs: int | None = None, **kw):
-    """Comparison path: the smallest of MOC and the outside compressors.
-
-    Benchmark only.  It can ship deflate, Brotli or LZMA through
-    `pick_container`, which is exactly what a production file must not do, so it
-    stays for the comparison boards and never for a user's download (Part 71).
-
-
-    Candidates: the search over `data`, deflate, brotli (when installed), the
-    stored form, and, for rectangular comma-separated text, the search over its
-    column-major transform (moc5_tab).  Returns (blob, tag, entry) where `entry`
-    is the search's own entry for `data` (None when it was skipped).
-
-    Every candidate of `cheap_best` is one of these, so this container is never
-    larger than the cheap one; the page runs `cheap_best` first for speed and
-    replaces its answer only when this is smaller (Part 67).
-    """
-    import moc5_tab
-    grids = grids if grids is not None else (LZ_COMBOS,)
-    args = dict(level=level, fast=fast, **kw)
-    if jobs is not None:
-        args["jobs"] = jobs
-    entry = lz_best_file(data, top, grids, **args)[0]
-    blob, tag = pick_container(data, None if entry is None else entry[0], level)
-    t = moc5_tab.encode(data)
-    if t is not None:
-        inner_entry = lz_best_file(t, top, grids, **args)[0]
-        inner, _ = pick_container(t, None if inner_entry is None else inner_entry[0], level)
-        wrapped = HEADER.pack(MAGIC, TABLE_MODE, 0, 0, 0, 0, len(data), 0, 0) + inner
-        if len(wrapped) < len(blob):
-            blob, tag = wrapped, "table"
-    return blob, tag, entry
 
 
 def decompress_lz(blob: bytes) -> bytes:
@@ -2393,13 +2261,6 @@ def decompress_lz(blob: bytes) -> bytes:
         if inner[:4] == MAGIC and inner[4:5] == bytes([TABLE_MODE]):
             raise ValueError("nested table containers are not allowed")
         return moc5_tab.decode(decompress_lz(inner), n)
-    if mode == 2:
-        out = inflate_bounded(blob[HEADER.size:], n)
-        if len(out) != n:
-            raise ValueError(f"decoded {len(out)} bytes, expected {n}")
-        return out
-    if mode == BROTLI_MODE:
-        return brotli_decode(blob[HEADER.size:], n)
     if n == 0:
         return b""
     if mode in (3, 4):
@@ -2428,9 +2289,8 @@ def decompress_lz(blob: bytes) -> bytes:
         else:
             resid = decode_lz(body, n, gx, gy, order, slot_bits, lit_mode, min_match,
                               axis=axis)
-    else:                          # modes 0 and 1: a volumetric container
-        from moc5_volume import decompress as decompress_volume
-        return decompress_volume(blob)
+    else:
+        raise ValueError(f"mode {mode} is not a container this build reads")
     out = restore(resid, axis, gx, gy, choices)
     if len(out) != n:
         raise ValueError(f"decoded {len(out)} bytes, expected {n}")
@@ -2471,8 +2331,7 @@ def selfcheck() -> None:
         for axis in axes:
             for gx, gy in shapes:
                 for order in (0, 8):
-                    blob = compress_rc(data, axis, gx, gy, fallback=False,
-                                       order=order)
+                    blob = compress_rc(data, axis, gx, gy, order=order)
                     if decompress_rc(blob) != data:
                         raise SystemExit(
                             f"container round trip FAILED: n={len(data)} axis={axis} "
@@ -2487,7 +2346,7 @@ def selfcheck() -> None:
         for order, slot_bits, lit_mode, min_match in LZ_COMBOS:
             for axis in (0, 3, 4, 5, AXIS_NONE):
                 for gx, gy in (candidate_shapes(len(data))[:2] or [(1, 1)]):
-                    blob = compress_lz(data, axis, gx, gy, fallback=False,
+                    blob = compress_lz(data, axis, gx, gy,
                                        combos=((order, slot_bits, lit_mode, min_match),))
                     if decompress_lz(blob) != data:
                         raise SystemExit(
@@ -2498,121 +2357,42 @@ def selfcheck() -> None:
           f"(context, candidate-set) combos x 5 axes x 2 shapes")
 
 
-# --------------------------------------------------------------------------
-# benchmark
-# --------------------------------------------------------------------------
-def rank_predictors(data: bytes):
-    """Cheap proxy ranking: score configurations with the deflate pipeline."""
-    scored = []
-    for gx, gy in candidate_shapes(len(data)):
-        for axis in range(6):
-            size = len(deflate_pipeline(data, "delta", axis=axis, nx=gx, ny=gy,
-                                        fallback=False))
-            scored.append((size, axis, gx, gy))
-    scored.sort()
-    return scored
-
-
-def bench(files, level: int = 9, top: int = 1) -> None:
-    print(f"level={level}  predictor chosen by deflate proxy (top {top}) + raw bytes; "
-          f"rc context length chosen per file from {ORDERS_TRIED}")
-    print("sizes are containers including the 24 byte header; the plain-deflate "
-          "fallback is applied to both pipelines\n")
-    head = (f"{'file':<14}{'bytes':>9}{'zlib':>8}{'lzma':>8}{'pred+deflate':>13}"
-            f"{'rc N=0':>8}{'rc auto':>9}{'N':>3}{'axis':>6}{'shape':>10}"
-            f"{'vs defl':>9}{'vs zlib':>9}")
-    print(head)
-    print("-" * len(head))
-    tot = {"raw": 0, "zlib": 0, "lzma": 0, "df": 0, "loc": 0, "rc": 0}
-    for path in files:
-        data = open(path, "rb").read()
-        n = len(data)
-        zl = len(zlib.compress(data, level))
-        lz = len(lzma.compress(data))
-        ranked = rank_predictors(data)
-
-        df_x = len(deflate_pipeline(data, "delta", axis=ranked[0][1], nx=ranked[0][2],
-                                    ny=ranked[0][3], level=level, fallback=False))
-        best_df = min(df_x, zl + HEADER.size)
-
-        best_rc = None
-        for _s, axis, gx, gy in ranked[:top]:
-            blob = compress_rc(data, axis, gx, gy, level=level, fallback=False,
-                               orders=ORDERS_TRIED)
-            if best_rc is None or len(blob) < best_rc[0]:
-                best_rc = (len(blob), axis, (gx, gy), blob)
-        raw_blob = compress_rc(data, AXIS_NONE, level=level, fallback=False,
-                               orders=ORDERS_TRIED)
-        if len(raw_blob) < best_rc[0]:
-            best_rc = (len(raw_blob), AXIS_NONE, grid_shape(n)[:2], raw_blob)
-
-        chosen_order = HEADER.unpack_from(best_rc[3], 0)[3]
-        local = compress_rc(data, best_rc[1], best_rc[2][0], best_rc[2][1],
-                            level=level, fallback=False, order=0)
-        shipped = min(best_rc[0], zl + HEADER.size)
-        shipped_local = min(len(local), zl + HEADER.size)
-        ok = decompress_rc(best_rc[3]) == data
-        tot["raw"] += n
-        tot["zlib"] += zl
-        tot["lzma"] += lz
-        tot["df"] += best_df
-        tot["loc"] += shipped_local
-        tot["rc"] += shipped
-        axis_txt = "raw" if best_rc[1] == AXIS_NONE else AXES[best_rc[1]]
-        shape_txt = f"{best_rc[2][0]}x{best_rc[2][1]}"
-        print(f"{os.path.basename(path):<14}{n:>9}{zl:>8}{lz:>8}{best_df:>13}"
-              f"{shipped_local:>8}{shipped:>9}{chosen_order:>3}{axis_txt:>6}{shape_txt:>10}"
-              f"{100.0 * (1 - shipped / best_df):>8.1f}%"
-              f"{100.0 * (1 - shipped / zl):>8.1f}%"
-              f"  roundtrip={'ok' if ok else 'FAIL'}")
-        if not ok:
-            raise SystemExit(f"ROUND TRIP FAILED for {path}")
-    print("-" * len(head))
-    print(f"{'TOTAL':<14}{tot['raw']:>9}{tot['zlib']:>8}{tot['lzma']:>8}{tot['df']:>13}"
-          f"{tot['loc']:>8}{tot['rc']:>9}{'':>3}{'':>6}{'':>10}"
-          f"{100.0 * (1 - tot['rc'] / tot['df']):>8.1f}%"
-          f"{100.0 * (1 - tot['rc'] / tot['zlib']):>8.1f}%")
-    print(f"\nreference: lzma (xz container) total {tot['lzma']} bytes; "
-          f"rc+predict total {tot['rc']} bytes "
-          f"({100.0 * (1 - tot['rc'] / tot['lzma']):+.1f}% vs lzma)")
-
-
-GRID_MODES = (("default", LZ_COMBOS), ("size", LZ_COMBOS_SIZE),
-              ("full", LZ_COMBOS_FULL))
 GRIDS = {"default": (LZ_COMBOS,), "size": (LZ_COMBOS_SIZE,),
          "full": (LZ_COMBOS_FULL,)}
 
 
-def best_time(fn, repeat: int = 3):
-    """(seconds, result) of the fastest of `repeat` calls of `fn`."""
-    secs, out = float("inf"), None
-    for _ in range(repeat):
-        t0 = time.perf_counter()
-        out = fn()
-        secs = min(secs, time.perf_counter() - t0)
-    return secs, out
+GEOM_SHAPES = 3         # shapes the geometry order scores (the rest are not tried)
+GEOM_PROBE = 1 << 12   # bytes of the file the geometry order reads (4 KiB)
+
+
+def geometry_order(data: bytes) -> list[tuple[int, int, int]]:
+    """Order the predictor geometries by MOC's own encode of a short prefix.
+
+    The score is a MOC container's size: `_geometry_prefix_size` runs MOC's own
+    ROLZ layer over at most PROBE_BYTES of the residual for one axis and shape.
+    The best-ranked geometry is tried first, and `top` decides how many are
+    encoded in full.  No other compressor takes part in this decision.
+    """
+    sample = data[:GEOM_PROBE] if len(data) > GEOM_PROBE else data
+    shapes = candidate_shapes(len(sample))[:GEOM_SHAPES] or [(1, 1)]
+    scored = [(_geometry_prefix_size(sample, axis, gx, gy), axis, gx, gy)
+              for axis in range(6) for gx, gy in shapes]
+    scored.sort()
+    return [(axis, gx, gy) for _size, axis, gx, gy in scored]
 
 
 def lz_best_file(data: bytes, top: int = 1, grids=(LZ_COMBOS, LZ_COMBOS_SIZE),
-                 level: int = 9, spend: dict | None = None,
-                 ranked: list | None = None, jobs: int | None = None,
-                 fast: bool = False):
+                 spend: dict | None = None,
+                 ranked: list | None = None, jobs: int | None = None):
     """Best entry of each grid in `grids`, over the top-ranked geometry and raw bytes.
 
-    Returns `None` for every grid when `incompressible(data)`: no candidate is
-    tried, and the caller ships the deflate fallback it would have chosen anyway.
-    `fast` adds the second gate, `not_worth_searching(data)`: already-packed
-    files skip the search too, at the cost of the last 1-2 % the search would
-    have found on them (Part 40).
-    `ranked` hands in an existing `rank_predictors` result, so a caller that has
-    already ranked the file does not pay for the proxy sweep a second time.
+    `ranked` hands in an existing `geometry_order` result, so a caller that has
+    already ranked the file does not pay for the prefix sweep a second time.
     With `jobs` > 1 each grid hands its own encodes to a pool of workers.
     """
-    if incompressible(data) or (fast and not_worth_searching(data)):
-        return [None] * len(grids)
     if ranked is None:
-        ranked = rank_predictors(data)
-    geoms = [(axis, gx, gy) for _s, axis, gx, gy in ranked[:top]]
+        ranked = geometry_order(data)
+    geoms = [tuple(g) for g in ranked[:top]]
     geoms.append((AXIS_NONE, None, None))
     if len(data) >= PRUNE_MIN and len(geoms) > 1:
         # A geometry that loses the first 64 KiB by more than PRUNE_SLACK does not
@@ -2626,181 +2406,28 @@ def lz_best_file(data: bytes, top: int = 1, grids=(LZ_COMBOS, LZ_COMBOS_SIZE),
     best = [None] * len(grids)
     gate: dict = {}             # filled with "keep" by the first geometry probed
     for axis, gx, gy in geoms:
-        for i, entry in enumerate(lz_best(data, axis, gx, gy, grids, level=level,
+        for i, entry in enumerate(lz_best(data, axis, gx, gy, grids,
                                           spend=spend, gate=gate, jobs=jobs)):
             if best[i] is None or len(entry[0]) < len(best[i][0]):
                 best[i] = entry
     return best
 
 
-def lzbench(files, level: int = 9, top: int = 1, grid: str = "both") -> None:
-    modes = ([m for m in GRID_MODES if m[0] in ("default", "size")]
-             if grid == "both" else [m for m in GRID_MODES if m[0] == grid])
-    grids = [c for _name, c in modes]
-    print(f"level={level}  predictor geometry (top {top} ranked + raw bytes) and "
-          f"(N, candidates, literal model) are chosen per file")
-    print(f"grid default = {len(LZ_COMBOS)} candidates (LZ_COMBOS), what compression "
-          f"ships; size = {len(LZ_COMBOS_SIZE)} (LZ_COMBOS_SIZE); "
-          f"full = {len(LZ_COMBOS_FULL)} (LZ_COMBOS_FULL, the pre-Part-32 default)")
-    print("literal model 0 = residual magnitude, 1 = order-N byte context model, "
-          "2 = mixed contexts + APM, 3 = nine contexts + two mixer layers + LZP; "
-          "shifts (counter, apm1, apm2, mix) are stored per file")
-    print("sizes include the 24 byte header; a pipeline that would lose falls back to deflate")
-    print("a '-' configuration, or 0 sd of search, means the input was incompressible "
-          "by deflate -1: the search was skipped")
-    print("enc s is the time spent encoding this grid's candidates; ranking and the deflate "
-          "proxy are per file, not per grid")
-    if JOBS > 1:
-        print(f"search runs on {JOBS} worker processes (--jobs); enc s is wall time, "
-              f"and the container is unchanged")
-    print("dec MB/s is the fastest of three decodes of the container that actually ships\n")
-    head = (f"{'file':<14}{'grid':>8}{'bytes':>9}{'zlib':>8}{'lzma':>8}{'pred+deflate':>13}"
-            f"{'rolz':>9}{'enc s':>7}{'dec MB/s':>9}{'N/K/L/M':>9}{'shifts':>12}{'axis':>6}"
-            f"{'shape':>10}{'vs defl':>9}{'vs lzma':>9}")
-    print(head)
-    print("-" * len(head))
-    tot = {name: {"raw": 0, "zlib": 0, "lzma": 0, "df": 0, "lz": 0, "dec_sec": 0.0,
-                  "enc_sec": 0.0}
-           for name, _c in modes}
-    rows = []
-    for path in files:
-        data = open(path, "rb").read()
-        n = len(data)
-        zblob = zlib.compress(data, level)
-        zl, lz = len(zblob), len(lzma.compress(data))
-        ranked = rank_predictors(data)
-        best_df = min(len(deflate_pipeline(data, "delta", axis=ranked[0][1],
-                                          nx=ranked[0][2], ny=ranked[0][3],
-                                          level=level, fallback=False)),
-                      zl + HEADER.size)
-
-        plain = None            # only built when a mode loses to deflate
-        previous, previous_secs, previous_ok = None, 0.0, True
-        seen = {}
-        spend: dict = {}
-        for gi, ((name, combos), entry) in enumerate(zip(
-                modes, lz_best_file(data, top, grids, level=level, spend=spend,
-                                    ranked=ranked))):
-            if entry is None:               # incompressible: no candidate was tried
-                od = sb = lit = mm = 0
-                sh, ax, gx, gy = (), AXIS_NONE, 0, 0
-                blob = None
-            else:
-                blob, (od, sb, lit, mm), sh, (ax, gx, gy) = entry
-            if blob is None or len(blob) > zl + HEADER.size:
-                if plain is None:
-                    plain = HEADER.pack(MAGIC, 2, 0, 0, 0, 0, n, 0, 0) + zblob
-                shipped, container = zl + HEADER.size, plain
-            else:
-                shipped, container = len(blob), blob
-            if container != previous:       # the two grids usually ship the same bytes
-                previous_secs, out = best_time(lambda: decompress_lz(container))
-                previous, previous_ok = container, out == data
-            dec = n / previous_secs / 1e6
-            enc = sum(dt for combo, dt in spend.items()
-                      if isinstance(combo, tuple) and len(combo) == 4 and combo in combos)
-            enc += spend.get((REFINE_KEY, gi), 0.0)
-            enc += spend.get((PAR_KEY, gi), 0.0)
-            if any(c not in LZ_COMBOS for c in combos):     # probe serves the extra grid
-                enc += spend.get(PROBE_KEY, 0.0)
-
-            seen[name] = (shipped, previous_secs)
-            t = tot[name]
-            t["enc_sec"] += enc
-            t["raw"] += n
-            t["zlib"] += zl
-            t["lzma"] += lz
-            t["df"] += best_df
-            t["lz"] += shipped
-            t["dec_sec"] += previous_secs
-            print(f"{os.path.basename(path):<14}{name:>8}{n:>9}{zl:>8}{lz:>8}{best_df:>13}"
-                  f"{shipped:>9}{enc:>7.1f}{dec:>9.2f}"
-                  f"{(f'{od}/{1 << sb}/{lit}/{mm}' if od else '-'):>9}"
-                  f"{('/'.join(str(v) for v in sh) if lit >= 2 else '-'):>12}"
-                  f"{('- ' if not od else ('raw' if ax == AXIS_NONE else AXES[ax])):>6}"
-                  f"{(f'{gx}x{gy}' if gx else '-'):>10}"
-                  f"{100.0 * (1 - shipped / best_df):>8.1f}%"
-                  f"{100.0 * (1 - shipped / lz):>8.1f}%"
-                  f"  roundtrip={'ok' if previous_ok else 'FAIL'}", flush=True)
-            if not previous_ok:
-                raise SystemExit(f"ROUND TRIP FAILED for {path} [{name}]")
-        rows.append((os.path.basename(path), n, seen))
-    print("-" * len(head))
-    for name, _c in modes:
-        t = tot[name]
-        print(f"{'TOTAL':<14}{name:>8}{t['raw']:>9}{t['zlib']:>8}{t['lzma']:>8}{t['df']:>13}"
-              f"{t['lz']:>9}{t['enc_sec']:>7.0f}{t['raw'] / t['dec_sec'] / 1e6:>9.2f}"
-              f"{'':>9}{'':>12}{'':>6}{'':>10}"
-              f"{100.0 * (1 - t['lz'] / t['df']):>8.1f}%"
-              f"{100.0 * (1 - t['lz'] / t['lzma']):>8.1f}%")
-    if len(modes) != 2:
-        return
-    dname, sname = (nm for nm, _c in modes)
-    a, b = tot[dname], tot[sname]
-    print(f"\nsearch: {a['enc_sec']:.0f} s of candidate encoding for the default grid, "
-          f"{b['enc_sec']:.0f} s for the size grid "
-          f"({100.0 * (b['enc_sec'] / a['enc_sec'] - 1):+.0f} % for its extra candidates)")
-    moved = [(f, n, r) for f, n, r in rows if r[dname][0] != r[sname][0]]
-    if not moved:
-        print("\nsize mode changes nothing on these files: both grids pick the same "
-              "containers, so there is no size/decode trade to report")
-        return
-    t0 = sum(r[dname][1] for _f, _n, r in moved)
-    t1 = sum(r[sname][1] for _f, _n, r in moved)
-    print(f"\nsize mode saves {a['lz'] - b['lz']} bytes "
-          f"({100.0 * (a['lz'] - b['lz']) / a['lz']:.1f} %); on the {len(moved)} file(s) "
-          f"it changes, decode time goes up {100.0 * (t1 / t0 - 1):+.0f} % (corpus-wide "
-          f"only {100.0 * (b['dec_sec'] / a['dec_sec'] - 1):+.0f} %, the other files are "
-          f"identical)")
-    for fname, n, r in moved:
-        (s0, q0), (s1, q1) = (r[nm] for nm, _c in modes)
-        print(f"  {fname:<14}{s0:>9} -> {s1:<9}({s1 - s0:+d} B, "
-              f"{100.0 * (s1 - s0) / s0:+.1f} %)   decode {n / q0 / 1e6:.2f} -> "
-              f"{n / q1 / 1e6:.2f} MB/s ({q1 / q0:.2f}x slower)")
-
-
 def main(argv: list[str]) -> int:
-    from moc5_volume import build_corpus
-
-    ap = argparse.ArgumentParser(description="MOC 5.0 adaptive-context residual coder")
+    ap = argparse.ArgumentParser(description="MOC 5.0 lossless compressor")
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("selfcheck")
-
-    b = sub.add_parser("bench")
-    b.add_argument("--corpus", default="corpus")
-    b.add_argument("--level", type=int, default=9)
-    b.add_argument("--top", type=int, default=1)
-    b.add_argument("files", nargs="*")
-
-    lb = sub.add_parser("lzbench")
-    lb.add_argument("--corpus", default="corpus")
-    lb.add_argument("--level", type=int, default=9)
-    lb.add_argument("--top", type=int, default=1)
-    lb.add_argument("--grid", choices=("both", "default", "size", "full"),
-                    default="both",
-                    help="candidate grid: the default 6, the size-mode 12, the "
-                         "pre-Part-32 8 (literal model 2 included), or both")
-    lb.add_argument("--jobs", type=int, default=None,
-                    help="worker processes for the candidate search (default MOC5_JOBS, or 1)")
-    lb.add_argument("files", nargs="*")
 
     c = sub.add_parser("compress")
     c.add_argument("src")
     c.add_argument("dst")
     c.add_argument("--grid", choices=("default", "size", "full"), default="default",
-                   help="candidate grid: the default 6 (what ships), the 12 of size "
-                        "mode, or the full 8 with literal model 2")
+                   help="candidate grid: 4 combos (default), 8 (size), or the full "
+                        "set with literal model 2")
     c.add_argument("--top", type=int, default=1,
                    help="ranked predictor geometries to try, plus the raw bytes")
-    c.add_argument("--level", type=int, default=9,
-                   help="deflate level of the fallback container")
     c.add_argument("--jobs", type=int, default=None,
                    help="worker processes for the candidate search (default MOC5_JOBS, or 1)")
-    c.add_argument("--fast", action="store_true",
-                   help="skip the search when deflate level 1 takes less than "
-                        "%d %% of the file (packed formats); the container is then "
-                        "the deflate fallback, at most 1-2 %% larger (Part 40)"
-                        % int(FAST_GAIN * 100))
     d = sub.add_parser("decompress")
     d.add_argument("src")
     d.add_argument("dst")
@@ -2810,19 +2437,11 @@ def main(argv: list[str]) -> int:
         globals()["JOBS"] = max(1, args.jobs)
     if args.cmd == "selfcheck":
         selfcheck()
-    elif args.cmd == "bench":
-        files = args.files or build_corpus(args.corpus)
-        t0 = time.time()
-        bench(files, args.level, args.top)
-        print(f"\ntotal bench time {time.time() - t0:.1f}s")
     elif args.cmd == "compress":
         with open(args.src, "rb") as fi:
             data = fi.read()
         grids = GRIDS[args.grid]
-        # The production encoder: MOC's own codec or the stored form, never
-        # deflate, Brotli or LZMA (Part 71).  `ship_best` stays for the bench.
-        blob, tag, entry = moc_only(data, args.top, grids, level=args.level,
-                                    fast=getattr(args, "fast", False))
+        blob, tag, entry = moc_only(data, args.top, grids, jobs=args.jobs)
         if tag == "table":
             chosen = "column transform (moc5_tab) + search"
         elif tag == "delta+search":
@@ -2841,11 +2460,6 @@ def main(argv: list[str]) -> int:
             fo.write(blob)
         print(f"{len(data)} -> {len(blob)} bytes "
               f"({100 * (1 - len(blob) / max(1, len(data))):.1f}% smaller) [{chosen}]")
-    elif args.cmd == "lzbench":
-        files = args.files or build_corpus(args.corpus)
-        t0 = time.time()
-        lzbench(files, args.level, args.top, args.grid)
-        print(f"\ntotal bench time {time.time() - t0:.1f}s")
     elif args.cmd == "decompress":
         with open(args.src, "rb") as fi:
             blob = fi.read()

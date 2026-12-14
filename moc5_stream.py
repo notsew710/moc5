@@ -10,9 +10,7 @@ large as the disk and the process keeps one block in RAM (1 MiB by default).
     python3 moc5_stream.py decompress big.moc5s back.bin
 
 Every block is MOC's own codec (`moc_only` or the range coder) or the input
-bytes stored unchanged.  No block is ever handed to deflate, Brotli or LZMA:
-the `deflate` codec exists only to compare against, and a reader still decodes
-old files that carry deflate blocks.
+bytes stored unchanged.  No block is ever handed to an outside compressor.
 
 Format ("MOC5S1"):
 
@@ -20,7 +18,7 @@ Format ("MOC5S1"):
     u32        block size the writer used
     u32        flags (0)
     records    until the trailer:
-        u8     tag: 0 stored, 1 deflate (old files only), 2 MOC5 container
+        u8     tag: 0 stored, 2 MOC5 container
         u32    body length
         bytes  body
     trailer    tag 0xFF, u32 0, u64 total input bytes, sha256 of the whole input
@@ -37,23 +35,19 @@ import os
 import struct
 import sys
 import time
-import zlib
 
-from moc5_volume import MAX_DECLARED, inflate_bounded
+from moc5_volume import MAX_DECLARED
 
 MAGIC = b"MOC5S1\n"
 HDR = struct.Struct("<7sII")
 REC = struct.Struct("<BI")
 TRAILER = struct.Struct("<BIQ32s")
-TAG_STORED, TAG_DEFLATE, TAG_MOC5, TAG_END = 0, 1, 2, 0xFF
+TAG_STORED, TAG_MOC5, TAG_END = 0, 2, 0xFF
 
 BLOCK = 1 << 20            # 1 MiB: 500 GB is 512 000 blocks, 2.5 MB of framing
 BLOCK_MAX = MAX_DECLARED   # the decoder's own bound on one record
 MOC5_LIMIT = 1 << 18       # the search runs at a few KB/s; only small blocks get it
 
-# codec "moc5" is the production path; "deflate" is the outside reference the
-# benchmark uses, and it never runs unless a caller asks for it by name.
-CODECS = ("moc5", "deflate")
 EFFORT_FAST, EFFORT_SEARCH = "fast", "search"
 EFFORTS = (EFFORT_FAST, EFFORT_SEARCH)
 
@@ -92,45 +86,39 @@ def moc_block(data: bytes, effort: str = EFFORT_FAST, jobs: int = 1) -> tuple[by
     Both efforts go through `moc5_rc.production`, the one production encoder.
     "fast" is the range coder, about a second per MiB; "search" is the full
     search, minutes per MiB, so only blocks up to `MOC5_LIMIT` should ask for
-    it.  Nothing here can call deflate, Brotli or LZMA.
+    it.  Nothing here can hand a block to another compressor.
     """
     import moc5_rc as R
     blob, _tag = R.production(data, EFFORT_SEARCH if effort == EFFORT_SEARCH
-                              else "fast", grids=(R.LZ_COMBOS,), fast=True,
-                              jobs=jobs)
+                              else "fast", grids=(R.LZ_COMBOS,), jobs=jobs)
     if len(blob) < len(data):
         return blob, TAG_MOC5
     return data, TAG_STORED
 
 
-def compress_stream(src, dst, block: int = BLOCK, level: int = 9,
-                    codec: str = "moc5", effort: str = EFFORT_FAST,
+def compress_stream(src, dst, block: int = BLOCK, effort: str = EFFORT_FAST,
                     moc5_limit: int = MOC5_LIMIT, jobs: int = 1,
                     verify: bool = True, progress=None) -> dict:
     """Compress `src` into `dst`, one block at a time, with MOC's codec alone.
 
-    `codec` "moc5" (the production default) never calls an outside compressor;
-    "deflate" is the benchmark's reference and must be asked for by name.
     `effort` "fast" uses the range coder, "search" runs the full search on
     blocks up to `moc5_limit` (a larger `block` is cut down to it, and the
     header records the size actually used).  `verify` decodes the result and
     compares it with the input before this returns.
     """
-    if codec not in CODECS:
-        raise ValueError(f"unknown codec {codec!r}")
     if effort not in EFFORTS:
         raise ValueError(f"unknown effort {effort!r}")
     if block < 1024:
         raise ValueError("block size must be at least 1024 bytes")
     if block > BLOCK_MAX:
         raise ValueError(f"block size must be at most {BLOCK_MAX} bytes")
-    if codec == "moc5" and effort == EFFORT_SEARCH:
+    if effort == EFFORT_SEARCH:
         if moc5_limit < 1024:
             raise ValueError("moc5_limit must be at least 1024 bytes")
         block = min(block, moc5_limit)     # the search is minutes per MiB
     digest = hashlib.sha256()
     total = 0
-    counts = {TAG_STORED: 0, TAG_DEFLATE: 0, TAG_MOC5: 0}
+    counts = {TAG_STORED: 0, TAG_MOC5: 0}
     t0 = time.perf_counter()
     with open(src, "rb") as fi, open(dst, "wb") as fo:
         fo.write(HDR.pack(MAGIC, block, 0))
@@ -140,12 +128,7 @@ def compress_stream(src, dst, block: int = BLOCK, level: int = 9,
                 break
             digest.update(chunk)
             total += len(chunk)
-            if codec == "moc5":
-                body, tag = moc_block(chunk, effort, jobs)
-            else:
-                body, tag = zlib.compress(chunk, level), TAG_DEFLATE
-                if len(body) >= len(chunk):
-                    body, tag = chunk, TAG_STORED
+            body, tag = moc_block(chunk, effort, jobs)
             counts[tag] += 1
             fo.write(REC.pack(tag, len(body)))
             fo.write(body)
@@ -154,7 +137,7 @@ def compress_stream(src, dst, block: int = BLOCK, level: int = 9,
         fo.write(TRAILER.pack(TAG_END, 0, total, digest.digest()))
     res = {"bytes": total, "packed": os.path.getsize(dst),
            "secs": time.perf_counter() - t0, "blocks": counts,
-           "codec": codec, "effort": effort, "block": block}
+           "effort": effort, "block": block}
     if verify:
         _verify(dst, digest.digest(), total)
         res["verified"] = True
@@ -241,13 +224,11 @@ def _decode_into(src, dst, digest, R, progress) -> None:
             try:
                 if tag == TAG_STORED:
                     chunk = body
-                elif tag == TAG_DEFLATE:
-                    chunk = inflate_bounded(body, block)
                 elif tag == TAG_MOC5:
                     chunk = R.decompress_lz(body)
                 else:
                     raise ValueError(f"unknown record tag {tag}")
-            except (zlib.error, ValueError, MemoryError) as exc:
+            except (ValueError, MemoryError) as exc:
                 raise ValueError(
                     f"block at {total} bytes does not decode: {exc}") from exc
             if len(chunk) > block:
@@ -289,11 +270,6 @@ def main(argv: list[str]) -> int:
     c.add_argument("dst")
     c.add_argument("--block", type=int, default=BLOCK,
                    help="payload block size in bytes (default 1 MiB)")
-    c.add_argument("--level", type=int, default=9,
-                   help="deflate level; used by --codec deflate only (default 9)")
-    c.add_argument("--codec", choices=CODECS, default="moc5",
-                   help="moc5 compresses every block with MOC's own codec "
-                        "(default); deflate is the benchmark reference only")
     c.add_argument("--effort", choices=EFFORTS, default=EFFORT_FAST,
                    help="fast = range coder, about a second per MiB (default); "
                         "search = the full search, minutes per MiB, blocks "
@@ -309,19 +285,17 @@ def main(argv: list[str]) -> int:
 
     mb = lambda n: n / 1e6
     if args.cmd == "compress":
-        res = compress_stream(args.src, args.dst, args.block, args.level,
-                              args.codec, args.effort, args.moc5_limit,
+        res = compress_stream(args.src, args.dst, args.block,
+                              args.effort, args.moc5_limit,
                               args.jobs, verify=not args.no_verify,
                               progress=reporter(os.path.getsize(args.src)))
         b, p, s = res["bytes"], res["packed"], res["secs"]
-        blocks = [f"stored {res['blocks'][TAG_STORED]}"]
-        if res["blocks"][TAG_DEFLATE]:
-            blocks.append(f"deflate {res['blocks'][TAG_DEFLATE]}")
-        blocks.append(f"moc5 {res['blocks'][TAG_MOC5]}")
+        blocks = [f"stored {res['blocks'][TAG_STORED]}",
+                  f"moc5 {res['blocks'][TAG_MOC5]}"]
         check = ", verified" if res.get("verified") else ""
         print(f"{b} -> {p} bytes ({100 * (1 - p / max(1, b)):.1f}% smaller) in "
               f"{s:.1f} s, {mb(b) / s:.1f} MB/s, peak RSS {peak_mb():.0f} MiB, "
-              f"block {res['block']}, codec {res['codec']}/{res['effort']}"
+              f"block {res['block']}, effort {res['effort']}"
               f"{check} [{', '.join(blocks)}]")
     else:
         res = decompress_stream(args.src, args.dst,

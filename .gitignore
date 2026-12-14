@@ -1,15 +1,11 @@
 __pycache__/
 *.pyc
-corpus/
 *.moc5
 *.moc5r
-.DS_Store
-holdout/
+*.moc5s
 build/
 *.so
-runs/
+.DS_Store
 
 # local secrets
 .env
-corpus3d/*
-!corpus3d/make3d.py

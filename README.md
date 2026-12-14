@@ -82,15 +82,17 @@ whole input. Every block is independent and is MOC's codec or the stored bytes.
 
 ## Speed and limits
 
-The full search is slow: it encodes several candidate models of the residual, so
+The `fast` effort gives 4 775 bytes on the same file in 0.05 s. The full
+search is slow: it encodes several candidate models of the residual, so
 a block can take minutes per MiB. The `fast` effort (the range coder over two
 geometries) costs about a second per MiB. The block stream defaults to `fast`.
 
-One small check on this host, with the C core off:
+One small check on this host, with the C core on. The first row was measured on
+this commit; the other three are earlier runs on the same host:
 
 | input | bytes | container | plan | time |
 | --- | --- | --- | --- | --- |
-| this README | 5 077 | 2 291 | search | 1.0 s |
+| docs/moc5_architecture.md | 6 061 | 2 714 | search | 1.1 s |
 | synthetic 3-column CSV | 9 234 | 101 | table | 2.0 s |
 | synthetic 3-D pattern | 2 400 | 320 | search | 0.6 s |
 | random bytes | 1 024 | 1 025 | stored | 0.5 s |
@@ -98,6 +100,22 @@ One small check on this host, with the C core off:
 There is no incompressible-data gate, so random input pays for the search before
 it is stored. The single-file container carries no checksum; the block stream
 does. There is no random-access index yet.
+
+## Not done yet
+
+Three things are open. None of them blocks the codec.
+
+1. **Speed is not measured against other compressors.** The times above are
+   MOC's own, measured on this host. The repository has no comparison code, so
+   there is no ratio against another format to quote, and MOC is slower than
+   conventional compressors on some data. Do not read these numbers as a speed
+   win.
+2. **There is no page to open in a browser.** The repository holds no website,
+   so the codec has not been checked in a browser. The only front ends are the
+   command line and `launch.py`.
+3. **There is no automatic launch.** There is no GitHub Actions workflow, so no
+   launch runs on a commit. To check a build, run `python3 moc5_rc.py selfcheck`
+   and `python3 launch.py` by hand.
 
 ## Files
 

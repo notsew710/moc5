@@ -109,6 +109,20 @@ gate that skips the search for incompressible input, so random data pays for the
 search and is then stored. The 24-byte single-file header has no checksum. These
 are known costs, not hidden ones.
 
+## Known gaps
+
+These three are open and stated here so no one has to guess.
+
+1. **No speed ratio.** No comparison code exists in the repository, so speed is
+   not measured against another compressor. Only MOC's own wall times are
+   recorded. On some data MOC is slower than a conventional compressor; nothing
+   here shows otherwise.
+2. **No browser check.** There is no site in the repository, so nothing is
+   verified in a browser. The exposed surfaces are the two command lines and
+   `launch.py`.
+3. **No automatic launch.** No workflow runs on a commit. A build is checked by
+   hand with `selfcheck` and `launch.py`.
+
 ## Preservation
 
 `moc5_rc.py`, `moc5_volume.py`, `moc5_tab.py` and `moc5_stream.py` are the
